@@ -27,6 +27,7 @@ interface CustomTitleBarProps {
     onSave: () => void;
     onToggleTerminal: () => void;
     onRunCode?: () => void;
+    onOpenTaskRunner?: () => void;
     onCloseWindow: () => void;
     onOpenSettings?: () => void;
 }
@@ -41,6 +42,7 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
     onSave,
     onToggleTerminal,
     onRunCode,
+    onOpenTaskRunner,
     onCloseWindow,
     onOpenSettings
 }) => {
@@ -303,13 +305,43 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
                         </div>
 
                         {/* Run */}
-                        <button
-                            onClick={() => { onRunCode?.(); setActiveMenu(null); }}
-                            className="px-2.5 py-1 rounded-md hover:bg-black/[0.05] dark:hover:bg-white/[0.05] hover:text-[#16151f] transition-colors flex items-center gap-1 text-[#0f9d74]"
-                        >
-                            <Play size={11} fill="currentColor" />
-                            <span>Run</span>
-                        </button>
+                        <div className="relative">
+                            <button
+                                onClick={() => setActiveMenu(activeMenu === 'run' ? null : 'run')}
+                                className={`px-2.5 py-1 rounded-md hover:bg-black/[0.05] dark:hover:bg-white/[0.05] hover:text-[#16151f] transition-colors flex items-center gap-1 text-[#0f9d74] ${
+                                    activeMenu === 'run' ? 'bg-black/[0.06] dark:bg-white/[0.08]' : ''
+                                }`}
+                            >
+                                <Play size={11} fill="currentColor" />
+                                <span>Run</span>
+                            </button>
+                            {activeMenu === 'run' && (
+                                <div className="absolute left-0 top-full mt-1 w-52 rounded-xl bg-white/95 dark:bg-[#141320]/95 backdrop-blur-xl border border-[rgba(22,21,40,0.10)] dark:border-[rgba(255,255,255,0.10)] shadow-xl py-1 text-xs text-[#16151f] dark:text-[#f3f2f8] z-50 animate-in fade-in slide-in-from-top-1 font-mono">
+                                    <button
+                                        onClick={() => { onRunCode?.(); setActiveMenu(null); }}
+                                        className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] flex items-center justify-between"
+                                    >
+                                        <span>Start Debugging</span>
+                                        <span className="text-[10px] text-[#8a879c]">F5</span>
+                                    </button>
+                                    <button
+                                        onClick={() => { onRunCode?.(); setActiveMenu(null); }}
+                                        className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] flex items-center justify-between"
+                                    >
+                                        <span>Run Without Debugging</span>
+                                        <span className="text-[10px] text-[#8a879c]">Ctrl+F5</span>
+                                    </button>
+                                    <div className="h-px bg-[rgba(22,21,40,0.06)] dark:bg-[rgba(255,255,255,0.06)] my-1" />
+                                    <button
+                                        onClick={() => { onOpenTaskRunner?.(); setActiveMenu(null); }}
+                                        className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] flex items-center justify-between"
+                                    >
+                                        <span>Run Task…</span>
+                                        <span className="text-[10px] text-[#8a879c]">Alt+T</span>
+                                    </button>
+                                </div>
+                            )}
+                        </div>
                     </div>
                 </div>
 

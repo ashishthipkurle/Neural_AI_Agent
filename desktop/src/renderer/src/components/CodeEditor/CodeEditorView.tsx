@@ -23,6 +23,9 @@ import { SettingsModal } from './SettingsModal';
 import { QuickOpenModal, QuickFileItem, PaletteCommand } from './QuickOpenModal';
 import { UnsavedChangesModal } from './UnsavedChangesModal';
 import { LanguageSelectorModal } from './LanguageSelectorModal';
+import { TaskRunnerModal } from './TaskRunnerModal';
+import type { ProblemItem, OutputLogItem } from './TerminalPanel';
+import type { DetectedTask } from '../../types/electron';
 import { openTab, closeTab, closeOtherTabs, closeTabsToRight, reorderTabs, markTabModified } from './tabManager';
 import { registerMonacoThemes } from '../../theme/monacoThemes';
 import type { ThemeMode } from '../../theme/tokens';
@@ -147,6 +150,11 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
         return localStorage.getItem('neural_code_minimap') === 'true';
     });
     const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+    const [showTaskRunnerModal, setShowTaskRunnerModal] = useState<boolean>(false);
+    const [detectedTasks, setDetectedTasks] = useState<DetectedTask[]>([]);
+    const [problems, setProblems] = useState<ProblemItem[]>([]);
+    const [outputLogs, setOutputLogs] = useState<OutputLogItem[]>([]);
+    const [breakpoints, setBreakpoints] = useState<Array<{ filePath: string; line: number; enabled: boolean }>>([]);
 
     const [isDraggingSidebar, setIsDraggingSidebar] = useState<boolean>(false);
     const [isDraggingAgent, setIsDraggingAgent] = useState<boolean>(false);
@@ -348,6 +356,50 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
         });
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => {
             if (activeFile) handleRequestCloseTab(activeFile);
+        });
+
+        // Register Task Runner (Alt+T)
+        editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.KeyT, () => {
+            setShowTaskRunnerModal(true);
+        });
+
+        // Gutter Breakpoint Toggle
+        editor.onMouseDown((e) => {
+            if (e.target.type === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) {
+                const line = e.target.position?.lineNumber;
+                if (line && activeFile) {
+                    handleToggleBreakpoint(activeFile, line);
+                }
+            }
+        });
+    };
+
+    const breakpointDecorationsRef = useRef<string[]>([]);
+    useEffect(() => {
+        if (!editorRef.current || !activeFile) return;
+        const fileBps = breakpoints.filter(b => b.filePath === activeFile && b.enabled);
+        const newDecorations = fileBps.map(b => ({
+            range: new monaco.Range(b.line, 1, b.line, 1),
+            options: {
+                isWholeLine: false,
+                glyphMarginClassName: 'neural-breakpoint-glyph',
+                glyphMarginHoverMessage: { value: `Breakpoint on line ${b.line}` }
+            }
+        }));
+        breakpointDecorationsRef.current = editorRef.current.deltaDecorations(
+            breakpointDecorationsRef.current,
+            newDecorations
+        );
+    }, [breakpoints, activeFile]);
+
+    const handleToggleBreakpoint = (filePath: string, line: number) => {
+        setBreakpoints(prev => {
+            const exists = prev.find(b => b.filePath === filePath && b.line === line);
+            if (exists) {
+                return prev.filter(b => !(b.filePath === filePath && b.line === line));
+            } else {
+                return [...prev, { filePath, line, enabled: true }];
+            }
         });
     };
 
@@ -902,6 +954,79 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
             console.error('Failed to open git diff:', err);
         }
     };
+
+    const refreshTasks = React.useCallback(async () => {
+        if (!rootPath || !api?.tasks?.detect) return;
+        try {
+            const list = await api.tasks.detect(rootPath);
+            setDetectedTasks(list);
+        } catch (err) {
+            console.error('Failed to detect tasks:', err);
+        }
+    }, [rootPath]);
+
+    useEffect(() => {
+        refreshTasks();
+    }, [refreshTasks]);
+
+    const handleRunTask = (task: DetectedTask) => {
+        setTerminalOpen(true);
+        const logItem: OutputLogItem = {
+            id: Date.now().toString(),
+            channel: 'tasks',
+            text: `[Task] Starting "${task.name}": ${task.command}`,
+            timestamp: Date.now()
+        };
+        setOutputLogs(prev => [...prev, logItem]);
+
+        const activeTabs = localStorage.getItem('terminal-tabs');
+        if (activeTabs) {
+            try {
+                const parsed = JSON.parse(activeTabs);
+                if (parsed.length > 0) {
+                    api.terminal.input({ id: parsed[0].id, data: `${task.command}\r\n` });
+                    return;
+                }
+            } catch {
+                // Fallback
+            }
+        }
+        if (window.electronAPI?.system?.runCommand) {
+            window.electronAPI.system.runCommand(task.command);
+        }
+    };
+
+    useEffect(() => {
+        const updateMarkers = () => {
+            try {
+                const markers = monaco.editor.getModelMarkers({});
+                const items: ProblemItem[] = markers.map(m => {
+                    const sev: 'error' | 'warning' | 'info' =
+                        m.severity === monaco.MarkerSeverity.Error ? 'error' :
+                        m.severity === monaco.MarkerSeverity.Warning ? 'warning' : 'info';
+                    const fsPath = (m.resource as any)?.fsPath || m.resource.path || '';
+                    return {
+                        id: `${fsPath}-${m.startLineNumber}-${m.startColumn}-${m.message}`,
+                        filePath: fsPath,
+                        message: m.message,
+                        severity: sev,
+                        startLineNumber: m.startLineNumber,
+                        startColumn: m.startColumn,
+                        endLineNumber: m.endLineNumber,
+                        endColumn: m.endColumn,
+                        source: m.source
+                    };
+                });
+                setProblems(items);
+            } catch {
+                // Ignore before monaco init
+            }
+        };
+
+        const disposable = monaco.editor.onDidChangeMarkers(updateMarkers);
+        updateMarkers();
+        return () => disposable.dispose();
+    }, []);
 
     // Handle folder selection - uses Electron IPC for proper file system access
     const handleSelectFolder = async () => {
@@ -2666,6 +2791,7 @@ USER REQUEST: ${originalMessage}`,
                 onRunCode={() => {
                     api.terminal.input({ id: 'primary', data: 'npm run dev\r\n' }).catch(() => {});
                 }}
+                onOpenTaskRunner={() => setShowTaskRunnerModal(true)}
                 onCloseWindow={onClose}
                 onOpenSettings={() => setShowSettingsModal(true)}
             />
@@ -2956,6 +3082,7 @@ USER REQUEST: ${originalMessage}`,
                                             if (value !== undefined) handleEditorChange(value);
                                         }}
                                         options={{
+                                            glyphMargin: true,
                                             minimap: { enabled: minimap },
                                             fontSize: fontSize,
                                             tabSize: tabSize,
@@ -3024,7 +3151,10 @@ USER REQUEST: ${originalMessage}`,
                             onToggle={() => setTerminalOpen(prev => !prev)}
                             cwd={rootPath || undefined}
                             hideHeader={false}
-                            onOpenFile={(filePath, line) => handleOpenSearchMatch(filePath, line || 1)}
+                            onOpenFile={(filePath, line, col) => handleOpenSearchMatch(filePath, line || 1, col)}
+                            problems={problems}
+                            outputLogs={outputLogs}
+                            agentLogs={timeline.map(t => ({ id: t.id, role: t.role, content: t.content || '', timestamp: t.timestamp }))}
                         />
                     </div>
                 </div>
@@ -3241,6 +3371,14 @@ USER REQUEST: ${originalMessage}`,
                     </button>
                 </div>
             )}
+
+            {/* Task Runner Modal */}
+            <TaskRunnerModal
+                open={showTaskRunnerModal}
+                tasks={detectedTasks}
+                onClose={() => setShowTaskRunnerModal(false)}
+                onRunTask={handleRunTask}
+            />
         </div>
     );
 }

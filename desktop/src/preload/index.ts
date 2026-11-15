@@ -111,6 +111,12 @@ const agentAPI = {
     cancel: (): void => ipcRenderer.send('agent:cancel')
 }
 
+// Tasks API
+const tasksAPI = {
+    detect: (rootPath: string) =>
+        ipcRenderer.invoke('tasks:detect', rootPath)
+}
+
 // System API
 const systemAPI = {
     runCommand: (cmd: string): Promise<{ approved: boolean; output?: string; error?: string }> =>
@@ -157,6 +163,7 @@ if (process.contextIsolated) {
             terminal: terminalAPI,
             fs: fsAPI,
             git: gitAPI,
+            tasks: tasksAPI,
             agent: agentAPI,
             system: systemAPI,
             menu: menuAPI,
@@ -165,6 +172,7 @@ if (process.contextIsolated) {
             terminal: terminalAPI,
             fs: fsAPI,
             git: gitAPI,
+            tasks: tasksAPI,
             agent: agentAPI,
             system: systemAPI,
             menu: menuAPI,
@@ -178,7 +186,7 @@ if (process.contextIsolated) {
     // @ts-ignore
     window.terminalAPI = terminalAPI
     // @ts-ignore
-    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, git: gitAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
+    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
     // @ts-ignore
-    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, git: gitAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI }
+    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI }
 }

@@ -93,3 +93,15 @@
   background: rgba(239, 68, 68, 0.08);
   border-left: 3px solid rgba(239, 68, 68, 0.5);
 }
+
+/* Breakpoint gutter glyph */
+.neural-breakpoint-glyph {
+  background: #e5484d !important;
+  width: 9px !important;
+  height: 9px !important;
+  border-radius: 50% !important;
+  margin-left: 6px !important;
+  margin-top: 6px !important;
+  box-shadow: 0 0 6px rgba(229, 72, 77, 0.7) !important;
+  cursor: pointer !important;
+}

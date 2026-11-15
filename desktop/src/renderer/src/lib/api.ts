@@ -49,6 +49,13 @@ const webAPI: Partial<ElectronAPI> = {
         sync: async () => ({ success: true }),
         init: async () => ({ success: true })
     },
+    tasks: {
+        detect: async () => [
+            { id: 'npm:build', name: 'npm run build', command: 'npm run build', source: 'npm' },
+            { id: 'npm:dev', name: 'npm run dev', command: 'npm run dev', source: 'npm' },
+            { id: 'npm:test', name: 'npm run test', command: 'npm run test', source: 'npm' }
+        ]
+    },
     agent: {
         sendCommand: async () => { },
         onResponse: () => { },

@@ -11,6 +11,7 @@ import { TerminalWebSocketServer } from './terminal/terminalServer'
 import { registerTerminalHandlers } from './ipc/terminal.ipc'
 import { registerFileSystemHandlers } from './ipc/filesystem.ipc'
 import { registerGitHandlers } from './ipc/git.ipc'
+import { registerTasksHandlers } from './ipc/tasks.ipc'
 import { registerAgentHandlers } from './ipc/agent.ipc'
 import { registerSystemHandlers } from './ipc/system.ipc'
 
@@ -262,6 +263,7 @@ app.whenReady().then(() => {
     registerTerminalHandlers(ipcMain, ptyManager, mainWindow)
     registerFileSystemHandlers(ipcMain)
     registerGitHandlers(ipcMain)
+    registerTasksHandlers(ipcMain)
     registerAgentHandlers(ipcMain, mainWindow)
     registerSystemHandlers(ipcMain, mainWindow)
 

@@ -44,6 +44,14 @@ export interface AvailableShell {
     path: string
 }
 
+export interface DetectedTask {
+    id: string
+    name: string
+    command: string
+    source: 'npm' | 'vscode' | 'python' | 'custom'
+    description?: string
+}
+
 export interface ElectronAPI {
     terminal: {
         create: (data: { id: string; cwd: string; shell: string }) => Promise<any>
@@ -121,6 +129,9 @@ export interface ElectronAPI {
         sync: (params: { rootPath: string; action: 'push' | 'pull' | 'fetch' }) => Promise<{ success: boolean; stdout?: string; error?: string }>
         init: (rootPath: string) => Promise<{ success: boolean; stdout?: string; error?: string }>
     }
+    tasks?: {
+        detect: (rootPath: string) => Promise<DetectedTask[]>
+    }
     agent: {
         sendCommand: (text: string, context?: string) => Promise<void>
         onResponse: (callback: (chunk: string, done: boolean) => void) => void
@@ -152,6 +163,7 @@ declare global {
             terminal: ElectronAPI['terminal']
             fs: ElectronAPI['fs']
             git: ElectronAPI['git']
+            tasks?: ElectronAPI['tasks']
             agent: ElectronAPI['agent']
             system: ElectronAPI['system']
             menu: ElectronAPI['menu']
