@@ -38,12 +38,30 @@ const fsAPI = {
         ipcRenderer.invoke('fs:openFolder'),
     listDir: (dirPath: string): Promise<Array<{ name: string; path: string; type: 'file' | 'directory' }>> =>
         ipcRenderer.invoke('fs:listDir', dirPath),
+    listFilesRecursive: (rootPath: string, maxDepth?: number): Promise<Array<{ name: string; relativePath: string; absolutePath: string; isDirectory: boolean }>> =>
+        ipcRenderer.invoke('fs:listFilesRecursive', rootPath, maxDepth),
     readFile: (filePath: string): Promise<string> =>
         ipcRenderer.invoke('fs:readFile', filePath),
     writeFile: (filePath: string, content: string): Promise<void> =>
         ipcRenderer.invoke('fs:writeFile', filePath, content),
+    createFile: (filePath: string, initialContent?: string): Promise<void> =>
+        ipcRenderer.invoke('fs:createFile', filePath, initialContent),
+    createFolder: (dirPath: string): Promise<void> =>
+        ipcRenderer.invoke('fs:createFolder', dirPath),
+    rename: (oldPath: string, newPath: string): Promise<void> =>
+        ipcRenderer.invoke('fs:rename', oldPath, newPath),
+    delete: (targetPath: string): Promise<boolean> =>
+        ipcRenderer.invoke('fs:delete', targetPath),
+    reveal: (targetPath: string): Promise<void> =>
+        ipcRenderer.invoke('fs:reveal', targetPath),
     exists: (filePath: string): Promise<boolean> =>
-        ipcRenderer.invoke('fs:exists', filePath)
+        ipcRenderer.invoke('fs:exists', filePath),
+    searchWorkspace: (params: any): Promise<any[]> =>
+        ipcRenderer.invoke('fs:searchWorkspace', params),
+    replaceInFile: (filePath: string, searchPattern: string, replacement: string, isRegex?: boolean, isCaseSensitive?: boolean, isWholeWord?: boolean): Promise<number> =>
+        ipcRenderer.invoke('fs:replaceInFile', filePath, searchPattern, replacement, isRegex, isCaseSensitive, isWholeWord),
+    replaceAll: (params: any): Promise<{ filesModified: number; totalReplacements: number }> =>
+        ipcRenderer.invoke('fs:replaceAll', params)
 }
 
 // Agent API
@@ -71,6 +89,23 @@ const systemAPI = {
         ipcRenderer.invoke('system:openUrl', url)
 }
 
+// Window control API (for custom title bar)
+const windowAPI = {
+    minimize: (): Promise<void> => ipcRenderer.invoke('window:minimize'),
+    maximize: (): Promise<void> => ipcRenderer.invoke('window:maximize'),
+    toggleMaximize: (): Promise<void> => ipcRenderer.invoke('window:maximize'),
+    toggleFullScreen: (): Promise<void> => ipcRenderer.invoke('window:toggleFullScreen'),
+    close: (): Promise<void> => ipcRenderer.invoke('window:close'),
+    getState: (): Promise<{ isMaximized: boolean; isFullScreen: boolean }> => ipcRenderer.invoke('window:getState'),
+    onState: (cb: (state: { isMaximized: boolean; isFullScreen: boolean }) => void): (() => void) => {
+        const handler = (_: any, state: { isMaximized: boolean; isFullScreen: boolean }) => cb(state)
+        ipcRenderer.on('window:state', handler)
+        return () => {
+            ipcRenderer.removeListener('window:state', handler)
+        }
+    }
+}
+
 // Menu API
 const menuAPI = {
     onNewFile: (cb: () => void): void => { ipcRenderer.on('menu:newFile', () => cb()) },
@@ -85,12 +120,22 @@ const menuAPI = {
 if (process.contextIsolated) {
     try {
         contextBridge.exposeInMainWorld('terminalAPI', terminalAPI)
+        contextBridge.exposeInMainWorld('api', {
+            win: windowAPI,
+            terminal: terminalAPI,
+            fs: fsAPI,
+            agent: agentAPI,
+            system: systemAPI,
+            menu: menuAPI,
+        })
         contextBridge.exposeInMainWorld('electronAPI', {
             terminal: terminalAPI,
             fs: fsAPI,
             agent: agentAPI,
             system: systemAPI,
-            menu: menuAPI
+            menu: menuAPI,
+            window: windowAPI,
+            win: windowAPI,
         })
     } catch (error) {
         console.error(error)
@@ -99,5 +144,7 @@ if (process.contextIsolated) {
     // @ts-ignore
     window.terminalAPI = terminalAPI
     // @ts-ignore
-    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
+    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
+    // @ts-ignore
+    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI }
 }

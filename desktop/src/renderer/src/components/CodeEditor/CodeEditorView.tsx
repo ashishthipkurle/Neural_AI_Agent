@@ -20,6 +20,10 @@ import { StatusBar } from './StatusBar';
 import { SearchSidebar } from './SearchSidebar';
 import { SourceControlSidebar } from './SourceControlSidebar';
 import { SettingsModal } from './SettingsModal';
+import { QuickOpenModal, QuickFileItem, PaletteCommand } from './QuickOpenModal';
+import { UnsavedChangesModal } from './UnsavedChangesModal';
+import { LanguageSelectorModal } from './LanguageSelectorModal';
+import { openTab, closeTab, closeOtherTabs, closeTabsToRight, reorderTabs, markTabModified } from './tabManager';
 import { registerMonacoThemes } from '../../theme/monacoThemes';
 import type { ThemeMode } from '../../theme/tokens';
 import type { AgentStatus, TimelineEntry, DiffSummary, PlanStep, FileSnapshot } from './codeAgentTypes';
@@ -255,6 +259,22 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
     const [askBeforeEditing, setAskBeforeEditing] = useState<boolean>(true);
     const preEditSnapshotsRef = useRef<Map<string, { content: string; isNew: boolean }>>(new Map());
 
+    // Phase 2: Core Workspace & Editor state
+    const [workspaceFiles, setWorkspaceFiles] = useState<QuickFileItem[]>([]);
+    const [quickOpenState, setQuickOpenState] = useState<{ isOpen: boolean; mode: 'files' | 'commands' }>({
+        isOpen: false,
+        mode: 'files'
+    });
+    const [closingTabPrompt, setClosingTabPrompt] = useState<{ isOpen: boolean; tab: OpenFile | null }>({
+        isOpen: false,
+        tab: null
+    });
+    const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; tabPath: string } | null>(null);
+    const [isLanguageModalOpen, setIsLanguageModalOpen] = useState(false);
+    const [wordWrap, setWordWrap] = useState<'on' | 'off'>(() => {
+        return (localStorage.getItem('neural_code_word_wrap') as 'on' | 'off') || 'on';
+    });
+
     // Register 'neural-light' theme
     useEffect(() => {
         try {
@@ -306,7 +326,21 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
         // Register Ctrl+S / Cmd+S
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
             console.log('💾 Ctrl+S triggered');
-            saveFunctionRef.current();
+            handleSaveActiveFile();
+        });
+
+        // Register Quick Open & Command Palette inside Monaco
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyP, () => {
+            setQuickOpenState({ isOpen: true, mode: 'files' });
+        });
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, () => {
+            setQuickOpenState({ isOpen: true, mode: 'commands' });
+        });
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyP, () => {
+            setQuickOpenState({ isOpen: true, mode: 'commands' });
+        });
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => {
+            if (activeFile) handleRequestCloseTab(activeFile);
         });
     };
 
@@ -511,6 +545,16 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
 
                         setFileTree(items);
                         console.log('✅ Loaded', items.length, 'items from', folderPath);
+
+                        // Load recursive files for quick open (Ctrl+P)
+                        if (window.electronAPI?.fs?.listFilesRecursive) {
+                            window.electronAPI.fs.listFilesRecursive(folderPath).then(files => {
+                                setWorkspaceFiles(files.filter(f => !f.isDirectory));
+                            }).catch(err => console.warn('Failed to load recursive files:', err));
+                        }
+
+                        // Restore saved tabs for this workspace
+                        restoreSavedTabs(folderPath);
                         return;
                     } catch (error) {
                         lastError = error;
@@ -539,11 +583,259 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
 
                 setFileTree(nodes);
                 console.log('✅ Loaded', nodes.length, 'items from backend fallback for', folderPath);
+                restoreSavedTabs(folderPath);
             }
         } catch (err) {
             console.error('Failed to open folder:', err);
             setFileTree([]);
         }
+    };
+
+    const restoreSavedTabs = async (folderPath: string) => {
+        try {
+            const saved = localStorage.getItem(`neural_code_tabs_${folderPath}`);
+            if (saved) {
+                const paths: string[] = JSON.parse(saved);
+                for (const p of paths) {
+                    if (window.electronAPI?.fs) {
+                        const exists = await window.electronAPI.fs.exists(p);
+                        if (exists) {
+                            const content = await window.electronAPI.fs.readFile(p);
+                            const name = p.split(/[\\/]/).pop() || '';
+                            setOpenFiles(prev => {
+                                if (prev.some(f => f.path === p)) return prev;
+                                return [...prev, {
+                                    path: p,
+                                    name,
+                                    content,
+                                    language: getLanguage(name),
+                                    modified: false
+                                }];
+                            });
+                            setActiveFile(p);
+                        }
+                    }
+                }
+            }
+        } catch (e) {
+            console.warn('Failed to restore tabs:', e);
+        }
+    };
+
+    function updateNodeChildrenHelper(nodes: FileNode[], targetPath: string, newChildren: FileNode[]): FileNode[] {
+        return nodes.map(node => {
+            if (node.path === targetPath) {
+                return { ...node, children: newChildren, expanded: true };
+            }
+            if (node.children && node.children.length > 0) {
+                return { ...node, children: updateNodeChildrenHelper(node.children, targetPath, newChildren) };
+            }
+            return node;
+        });
+    }
+
+    const handleLoadDirectory = async (dirPath: string) => {
+        if (!window.electronAPI?.fs) return;
+        try {
+            const entries = await window.electronAPI.fs.listDir(dirPath);
+            const children: FileNode[] = entries.map(entry => ({
+                name: entry.name,
+                path: entry.path,
+                type: entry.type === 'directory' ? 'folder' : 'file',
+                children: entry.type === 'directory' ? [] : undefined,
+                expanded: false,
+            }));
+            setFileTree(prev => updateNodeChildrenHelper(prev, dirPath, children));
+        } catch (err) {
+            console.error('Failed to load directory:', dirPath, err);
+        }
+    };
+
+    const refreshWorkspaceFiles = async () => {
+        if (!rootPath) return;
+        try {
+            if (window.electronAPI?.fs) {
+                const entries = await window.electronAPI.fs.listDir(rootPath);
+                const items: FileNode[] = entries.map(entry => ({
+                    name: entry.name,
+                    path: entry.path,
+                    type: entry.type === 'directory' ? 'folder' : 'file',
+                    children: entry.type === 'directory' ? [] : undefined,
+                    expanded: false,
+                }));
+                items.sort((a, b) => {
+                    if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
+                    return a.name.localeCompare(b.name);
+                });
+                setFileTree(items);
+
+                if (window.electronAPI?.fs?.listFilesRecursive) {
+                    const all = await window.electronAPI.fs.listFilesRecursive(rootPath);
+                    setWorkspaceFiles(all.filter(f => !f.isDirectory));
+                }
+            }
+        } catch (e) {
+            console.warn('Failed to refresh workspace files:', e);
+        }
+    };
+
+    const handleOpenFile = async (node: { name: string; path: string; type?: 'file' | 'folder' }) => {
+        if (openFiles.some(f => f.path === node.path)) {
+            setActiveFile(node.path);
+            return;
+        }
+        try {
+            let content = '';
+            if (window.electronAPI?.fs) {
+                content = await window.electronAPI.fs.readFile(node.path);
+            } else {
+                const response = await fetch(`http://localhost:8000/api/read-file?path=${encodeURIComponent(node.path)}`);
+                if (response.ok) {
+                    const data = await response.json();
+                    content = data.content || '';
+                }
+            }
+            setOpenFiles(prev => [...prev, {
+                path: node.path,
+                name: node.name,
+                content,
+                language: getLanguage(node.name),
+                modified: false,
+            }]);
+            setActiveFile(node.path);
+        } catch (err) {
+            console.error('Failed to read file:', err);
+        }
+    };
+
+    const handleCreateFileInDir = async (dirPath: string, name: string) => {
+        const sep = dirPath.includes('\\') ? '\\' : '/';
+        const filePath = `${dirPath}${sep}${name}`;
+        if (window.electronAPI?.fs?.createFile) {
+            await window.electronAPI.fs.createFile(filePath, '');
+        }
+        await refreshWorkspaceFiles();
+        await handleOpenFile({ path: filePath, name, type: 'file' });
+    };
+
+    const handleCreateFolderInDir = async (dirPath: string, name: string) => {
+        const sep = dirPath.includes('\\') ? '\\' : '/';
+        const subDirPath = `${dirPath}${sep}${name}`;
+        if (window.electronAPI?.fs?.createFolder) {
+            await window.electronAPI.fs.createFolder(subDirPath);
+        }
+        await refreshWorkspaceFiles();
+    };
+
+    const handleRenamePath = async (oldPath: string, newPath: string) => {
+        if (window.electronAPI?.fs?.rename) {
+            await window.electronAPI.fs.rename(oldPath, newPath);
+        }
+        setOpenFiles(prev => prev.map(f => f.path === oldPath ? { ...f, path: newPath, name: newPath.split(/[\\/]/).pop() || '' } : f));
+        if (activeFile === oldPath) setActiveFile(newPath);
+        await refreshWorkspaceFiles();
+    };
+
+    const handleDeletePath = async (targetPath: string) => {
+        if (window.electronAPI?.fs?.delete) {
+            await window.electronAPI.fs.delete(targetPath);
+        }
+        setOpenFiles(prev => prev.filter(f => f.path !== targetPath));
+        if (activeFile === targetPath) {
+            const remaining = openFiles.filter(f => f.path !== targetPath);
+            setActiveFile(remaining.length > 0 ? remaining[0].path : null);
+        }
+        await refreshWorkspaceFiles();
+    };
+
+    const handleSaveActiveFile = async () => {
+        if (!activeFile) return;
+        const current = openFiles.find(f => f.path === activeFile);
+        if (!current) return;
+        await saveFileToBackend(current.path, current.content, current.name);
+    };
+
+    const handleRequestCloseTab = (path: string) => {
+        const file = openFiles.find(f => f.path === path);
+        if (!file) return;
+
+        if (file.modified) {
+            setClosingTabPrompt({ isOpen: true, tab: file });
+        } else {
+            closeFile(path);
+        }
+    };
+
+    const handleConfirmSaveAndClose = async () => {
+        if (!closingTabPrompt.tab) return;
+        const tabToSave = closingTabPrompt.tab;
+        await saveFileToBackend(tabToSave.path, tabToSave.content, tabToSave.name);
+        closeFile(tabToSave.path);
+        setClosingTabPrompt({ isOpen: false, tab: null });
+    };
+
+    const handleConfirmDiscardAndClose = () => {
+        if (!closingTabPrompt.tab) return;
+        closeFile(closingTabPrompt.tab.path);
+        setClosingTabPrompt({ isOpen: false, tab: null });
+    };
+
+    const handleCloseOtherTabs = (keepPath: string) => {
+        const others = openFiles.filter(f => f.path !== keepPath);
+        const modifiedOthers = others.filter(f => f.modified);
+        if (modifiedOthers.length > 0) {
+            if (!window.confirm(`Discard unsaved changes in ${modifiedOthers.length} file(s)?`)) return;
+        }
+        const res = closeOtherTabs(openFiles, keepPath);
+        setOpenFiles(res.tabs);
+        setActiveFile(res.nextActivePath);
+    };
+
+    const handleCloseTabsToRight = (targetPath: string) => {
+        const idx = openFiles.findIndex(f => f.path === targetPath);
+        if (idx === -1) return;
+        const toRight = openFiles.slice(idx + 1);
+        const modifiedToRight = toRight.filter(f => f.modified);
+        if (modifiedToRight.length > 0) {
+            if (!window.confirm(`Discard unsaved changes in ${modifiedToRight.length} file(s)?`)) return;
+        }
+        const res = closeTabsToRight(openFiles, targetPath);
+        setOpenFiles(res.tabs);
+        setActiveFile(res.nextActivePath);
+    };
+
+    const handleCloseAllTabs = () => {
+        const modified = openFiles.filter(f => f.modified);
+        if (modified.length > 0) {
+            if (!window.confirm(`Discard unsaved changes in ${modified.length} file(s)?`)) return;
+        }
+        setOpenFiles([]);
+        setActiveFile(null);
+    };
+
+    const handleReorderTabs = (fromIdx: number, toIdx: number) => {
+        setOpenFiles(prev => reorderTabs(prev, fromIdx, toIdx));
+    };
+
+    const handleOpenSearchMatch = async (filePath: string, line: number, column?: number) => {
+        let target = openFiles.find(f => f.path === filePath);
+        if (!target) {
+            await handleOpenFile({
+                name: filePath.split(/[\\/]/).pop() || '',
+                path: filePath,
+                type: 'file'
+            });
+        } else {
+            setActiveFile(filePath);
+        }
+
+        setTimeout(() => {
+            if (editorRef.current) {
+                editorRef.current.revealLineInCenter(line);
+                editorRef.current.setPosition({ lineNumber: line, column: column || 1 });
+                editorRef.current.focus();
+            }
+        }, 60);
     };
 
     useEffect(() => {
@@ -626,6 +918,229 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
             });
         }
     }, [rootPath]);
+
+    // Persist open tabs per workspace
+    useEffect(() => {
+        if (rootPath && openFiles.length > 0) {
+            const paths = openFiles.map(f => f.path);
+            localStorage.setItem(`neural_code_tabs_${rootPath}`, JSON.stringify(paths));
+        }
+    }, [openFiles, rootPath]);
+
+    useEffect(() => {
+        localStorage.setItem('neural_code_word_wrap', wordWrap);
+    }, [wordWrap]);
+
+    // Command Palette actions
+    const paletteCommands: PaletteCommand[] = React.useMemo(() => [
+        {
+            id: 'file:open-folder',
+            title: 'Open Folder…',
+            category: 'File',
+            shortcut: 'Ctrl+O',
+            action: handleSelectFolder
+        },
+        {
+            id: 'file:new-file',
+            title: 'New File',
+            category: 'File',
+            shortcut: 'Ctrl+N',
+            action: () => createNewFile('untitled.ts', '', 'typescript')
+        },
+        {
+            id: 'file:save',
+            title: 'Save Active File',
+            category: 'File',
+            shortcut: 'Ctrl+S',
+            action: handleSaveActiveFile
+        },
+        {
+            id: 'file:close-tab',
+            title: 'Close Active Tab',
+            category: 'File',
+            shortcut: 'Ctrl+W',
+            action: () => { if (activeFile) handleRequestCloseTab(activeFile); }
+        },
+        {
+            id: 'file:close-all-tabs',
+            title: 'Close All Tabs',
+            category: 'File',
+            action: handleCloseAllTabs
+        },
+        {
+            id: 'view:toggle-terminal',
+            title: 'Toggle Terminal',
+            category: 'View',
+            shortcut: 'Ctrl+`',
+            action: () => setTerminalOpen(prev => !prev)
+        },
+        {
+            id: 'view:toggle-sidebar',
+            title: 'Toggle Primary Sidebar',
+            category: 'View',
+            shortcut: 'Ctrl+B',
+            action: () => setShowSidebar(prev => !prev)
+        },
+        {
+            id: 'view:toggle-agent',
+            title: 'Toggle AI Agent Panel',
+            category: 'View',
+            action: () => setShowAgent(prev => !prev)
+        },
+        {
+            id: 'view:toggle-minimap',
+            title: 'Toggle Minimap',
+            category: 'View',
+            action: () => setMinimap(prev => !prev)
+        },
+        {
+            id: 'view:toggle-word-wrap',
+            title: 'Toggle Word Wrap',
+            category: 'View',
+            shortcut: 'Alt+Z',
+            action: () => setWordWrap(prev => (prev === 'on' ? 'off' : 'on'))
+        },
+        {
+            id: 'search:find-in-files',
+            title: 'Find in Workspace Files',
+            category: 'Search',
+            shortcut: 'Ctrl+Shift+F',
+            action: () => {
+                setShowSidebar(true);
+                setActiveSidebarTab('search');
+            }
+        },
+        {
+            id: 'git:source-control',
+            title: 'Open Source Control',
+            category: 'Git',
+            shortcut: 'Ctrl+Shift+G',
+            action: () => {
+                setShowSidebar(true);
+                setActiveSidebarTab('git');
+            }
+        },
+        {
+            id: 'editor:find',
+            title: 'Find in File',
+            category: 'Edit',
+            shortcut: 'Ctrl+F',
+            action: () => {
+                editorRef.current?.trigger('keyboard', 'actions.find', null);
+            }
+        },
+        {
+            id: 'editor:replace',
+            title: 'Replace in File',
+            category: 'Edit',
+            shortcut: 'Ctrl+H',
+            action: () => {
+                editorRef.current?.trigger('keyboard', 'editor.action.startFindReplaceAction', null);
+            }
+        },
+        {
+            id: 'editor:goto-line',
+            title: 'Go to Line…',
+            category: 'Edit',
+            shortcut: 'Ctrl+G',
+            action: () => {
+                editorRef.current?.trigger('keyboard', 'editor.action.gotoLine', null);
+            }
+        },
+        {
+            id: 'editor:format',
+            title: 'Format Document',
+            category: 'Edit',
+            shortcut: 'Shift+Alt+F',
+            action: () => {
+                editorRef.current?.trigger('keyboard', 'editor.action.formatDocument', null);
+            }
+        },
+        {
+            id: 'theme:light',
+            title: 'Theme: Switch to Neural Light',
+            category: 'Preferences',
+            action: () => setThemeMode('light')
+        },
+        {
+            id: 'theme:dark',
+            title: 'Theme: Switch to Neural Dark',
+            category: 'Preferences',
+            action: () => setThemeMode('dark')
+        },
+        {
+            id: 'preferences:settings',
+            title: 'Open Settings',
+            category: 'Preferences',
+            shortcut: 'Ctrl+,',
+            action: () => setShowSettingsModal(true)
+        },
+        {
+            id: 'editor:change-language',
+            title: 'Change Language Mode…',
+            category: 'Editor',
+            action: () => setIsLanguageModalOpen(true)
+        }
+    ], [rootPath, activeFile, openFiles, wordWrap, themeMode]);
+
+    // Global keyboard shortcuts
+    useEffect(() => {
+        const handleGlobalKeyDown = (e: KeyboardEvent) => {
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') {
+                e.preventDefault();
+                setQuickOpenState({ isOpen: true, mode: 'files' });
+                return;
+            }
+            if (
+                ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') ||
+                ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p')
+            ) {
+                e.preventDefault();
+                setQuickOpenState({ isOpen: true, mode: 'commands' });
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+                e.preventDefault();
+                handleSaveActiveFile();
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'w') {
+                e.preventDefault();
+                if (activeFile) handleRequestCloseTab(activeFile);
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'b') {
+                e.preventDefault();
+                setShowSidebar(prev => !prev);
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey) && e.key === '`') {
+                e.preventDefault();
+                setTerminalOpen(prev => !prev);
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+                e.preventDefault();
+                setShowSidebar(true);
+                setActiveSidebarTab('search');
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'g') {
+                e.preventDefault();
+                setShowSidebar(true);
+                setActiveSidebarTab('git');
+                return;
+            }
+            if (e.altKey && e.key.toLowerCase() === 'z') {
+                e.preventDefault();
+                setWordWrap(prev => (prev === 'on' ? 'off' : 'on'));
+                return;
+            }
+        };
+
+        window.addEventListener('keydown', handleGlobalKeyDown);
+        return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+    }, [activeFile, openFiles, rootPath, handleSaveActiveFile]);
 
     // Load children when folder is expanded
     const loadChildren = async (node: FileNode): Promise<FileNode[]> => {
@@ -2129,33 +2644,45 @@ USER REQUEST: ${originalMessage}`,
                             <FileExplorer
                                 rootPath={rootPath}
                                 rootName={rootPath ? rootPath.split(/[\\/]/).pop() || 'Workspace' : 'Workspace'}
-                                files={fileTree.map(f => ({
-                                    name: f.name,
-                                    path: f.path,
-                                    type: f.type === 'folder' ? 'directory' : 'file',
-                                    children: f.children ? f.children.map(c => ({
-                                        name: c.name,
-                                        path: c.path,
-                                        type: c.type === 'folder' ? 'directory' : 'file'
-                                    })) : undefined
-                                }))}
+                                files={(() => {
+                                    const mapNode = (n: FileNode): ExplorerFileNode => ({
+                                        name: n.name,
+                                        path: n.path,
+                                        type: n.type === 'folder' ? 'directory' : 'file',
+                                        children: n.children ? n.children.map(mapNode) : undefined
+                                    });
+                                    return fileTree.map(mapNode);
+                                })()}
                                 activeFilePath={activeFile}
                                 onSelectFile={(filePath) => {
                                     const found = openFiles.find(f => f.path === filePath);
                                     if (found) {
                                         setActiveFile(filePath);
                                     } else {
-                                        openFile({ name: filePath.split(/[\\/]/).pop() || '', path: filePath, type: 'file' });
+                                        handleOpenFile({ name: filePath.split(/[\\/]/).pop() || '', path: filePath, type: 'file' });
                                     }
                                 }}
-                                onCreateFile={() => createNewFile('untitled.ts', '', 'typescript')}
-                                onRefresh={() => {
-                                    if (rootPath) openProjectFolder(rootPath);
+                                onCreateFile={() => {
+                                    if (rootPath) handleCreateFileInDir(rootPath, 'untitled.ts');
+                                    else createNewFile('untitled.ts', '', 'typescript');
                                 }}
+                                onCreateFolder={() => {
+                                    if (rootPath) handleCreateFolderInDir(rootPath, 'new-folder');
+                                }}
+                                onRefresh={refreshWorkspaceFiles}
+                                onDeletePath={handleDeletePath}
+                                onRenamePath={handleRenamePath}
+                                onCreateFileInDir={handleCreateFileInDir}
+                                onCreateFolderInDir={handleCreateFolderInDir}
+                                onRevealPath={(p) => window.electronAPI.fs.reveal(p)}
                             />
                         )}
                         {activeSidebarTab === 'search' && (
-                            <SearchSidebar onClose={() => setShowSidebar(false)} />
+                            <SearchSidebar
+                                rootPath={rootPath}
+                                onClose={() => setShowSidebar(false)}
+                                onSelectMatch={handleOpenSearchMatch}
+                            />
                         )}
                         {activeSidebarTab === 'git' && (
                             <SourceControlSidebar branchName="main" onClose={() => setShowSidebar(false)} />
@@ -2177,14 +2704,37 @@ USER REQUEST: ${originalMessage}`,
 
                 {/* Editor Column - Resizable Floating Glass Card */}
                 <div className="flex-1 h-full neural-glass-card overflow-hidden flex flex-col min-w-0 relative animate-panel-rise" style={{ animationDelay: '100ms' }}>
-                    {/* Tab Bar: active tab has 2px accent top bar and close button */}
+                    {/* Tab Bar: draggable tabs, middle-click close, right-click context menu */}
                     <div className="flex h-10 bg-black/[0.02] dark:bg-white/[0.02] border-b border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] overflow-x-auto shrink-0 px-2 pt-1 gap-1 select-none">
-                        {openFiles.length > 0 ? openFiles.map(file => {
+                        {openFiles.length > 0 ? openFiles.map((file, idx) => {
                             const isActive = activeFile === file.path;
                             return (
                                 <div
                                     key={file.path}
+                                    draggable
+                                    onDragStart={(e) => {
+                                        e.dataTransfer.setData('text/plain', String(idx));
+                                    }}
+                                    onDragOver={(e) => e.preventDefault()}
+                                    onDrop={(e) => {
+                                        const fromIdx = Number(e.dataTransfer.getData('text/plain'));
+                                        if (!isNaN(fromIdx) && fromIdx !== idx) {
+                                            handleReorderTabs(fromIdx, idx);
+                                        }
+                                    }}
                                     onClick={() => setActiveFile(file.path)}
+                                    onMouseDown={(e) => {
+                                        if (e.button === 1) {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            handleRequestCloseTab(file.path);
+                                        }
+                                    }}
+                                    onContextMenu={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setTabContextMenu({ x: e.clientX, y: e.clientY, tabPath: file.path });
+                                    }}
                                     className={`flex items-center px-3 py-1.5 rounded-t-xl text-xs font-mono cursor-pointer group relative transition-colors ${
                                         isActive
                                             ? 'neural-tab-active text-[#16151f] dark:text-[#f3f2f8] shadow-sm font-medium'
@@ -2194,15 +2744,15 @@ USER REQUEST: ${originalMessage}`,
                                     <span className="truncate max-w-[160px] mr-1.5">{file.name}</span>
                                     {file.modified ? (
                                         <span
-                                            onClick={(e) => { e.stopPropagation(); closeFile(file.path); }}
+                                            onClick={(e) => { e.stopPropagation(); handleRequestCloseTab(file.path); }}
                                             className="w-3.5 h-3.5 rounded-full flex items-center justify-center text-[10px] group-hover:hidden text-[#d97706]"
                                         >
                                             ●
                                         </span>
                                     ) : null}
                                     <button
-                                        onClick={(e) => { e.stopPropagation(); closeFile(file.path); }}
-                                        className={`p-0.5 rounded hover:bg-black/[0.08] text-[#8a879c] hover:text-[#16151f] transition-opacity ${
+                                        onClick={(e) => { e.stopPropagation(); handleRequestCloseTab(file.path); }}
+                                        className={`p-0.5 rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.08] text-[#8a879c] hover:text-[#16151f] dark:hover:text-white transition-opacity ${
                                             file.modified ? 'hidden group-hover:block' : 'opacity-0 group-hover:opacity-100'
                                         }`}
                                     >
@@ -2219,14 +2769,33 @@ USER REQUEST: ${originalMessage}`,
 
                     {/* Breadcrumbs Row inside editor */}
                     {activeFile && (
-                        <div className="h-6 px-3 bg-black/[0.01] dark:bg-white/[0.01] border-b border-[rgba(22,21,40,0.04)] dark:border-[rgba(255,255,255,0.04)] flex items-center gap-1.5 text-[11px] font-mono text-[#8a879c] shrink-0">
-                            <span className="text-[#5838d6] dark:text-[#a78bfa]">
-                                {rootPath ? rootPath.split(/[\\/]/).pop() : 'src'}
+                        <div className="h-6 px-3 bg-black/[0.01] dark:bg-white/[0.01] border-b border-[rgba(22,21,40,0.04)] dark:border-[rgba(255,255,255,0.04)] flex items-center gap-1.5 text-[11px] font-mono text-[#8a879c] shrink-0 overflow-x-auto">
+                            <span
+                                onClick={() => { if (rootPath) setActiveSidebarTab('explorer'); }}
+                                className="text-[#5838d6] dark:text-[#a78bfa] hover:underline cursor-pointer font-medium shrink-0"
+                            >
+                                {rootPath ? rootPath.split(/[\\/]/).pop() : 'workspace'}
                             </span>
-                            <span>/</span>
-                            <span className="text-[#16151f] dark:text-[#f3f2f8] font-medium">
-                                {activeFile.split(/[\\/]/).pop()}
-                            </span>
+                            {(() => {
+                                const rel = rootPath && activeFile.startsWith(rootPath)
+                                    ? activeFile.slice(rootPath.length).replace(/^[\\/]/, '')
+                                    : activeFile.split(/[\\/]/).slice(-3).join('/');
+                                const parts = rel.split(/[\\/]/);
+                                return parts.map((part, pIdx) => (
+                                    <React.Fragment key={`${part}-${pIdx}`}>
+                                        <span className="opacity-40">/</span>
+                                        <span
+                                            className={`truncate ${
+                                                pIdx === parts.length - 1
+                                                    ? 'text-[#16151f] dark:text-[#f3f2f8] font-semibold'
+                                                    : 'hover:text-[#16151f] dark:hover:text-[#f3f2f8] cursor-pointer'
+                                            }`}
+                                        >
+                                            {part}
+                                        </span>
+                                    </React.Fragment>
+                                ));
+                            })()}
                         </div>
                     )}
 
@@ -2295,6 +2864,7 @@ USER REQUEST: ${originalMessage}`,
                                         minimap: { enabled: minimap },
                                         fontSize: fontSize,
                                         tabSize: tabSize,
+                                        wordWrap: wordWrap,
                                         fontFamily: "'Geist Mono', monospace",
                                         lineHeight: 24,
                                         padding: { top: 14 },
@@ -2442,9 +3012,7 @@ USER REQUEST: ${originalMessage}`,
                     onToggleTerminal={() => setTerminalOpen(prev => !prev)}
                     isTerminalOpen={terminalOpen}
                     onChangeTabSize={setTabSize}
-                    onChangeLanguage={(lang) => {
-                        // language select
-                    }}
+                    onChangeLanguage={() => setIsLanguageModalOpen(true)}
                 />
             </div>
 
@@ -2473,6 +3041,108 @@ USER REQUEST: ${originalMessage}`,
                 askBeforeEditing={askBeforeEditing}
                 onToggleAskBeforeEditing={() => setAskBeforeEditing(!askBeforeEditing)}
             />
+
+            {/* Quick Open & Command Palette Modal */}
+            <QuickOpenModal
+                isOpen={quickOpenState.isOpen}
+                mode={quickOpenState.mode}
+                files={workspaceFiles}
+                commands={paletteCommands}
+                onClose={() => setQuickOpenState(prev => ({ ...prev, isOpen: false }))}
+                onSelectFile={(filePath) => {
+                    const found = openFiles.find(f => f.path === filePath);
+                    if (found) {
+                        setActiveFile(filePath);
+                    } else {
+                        handleOpenFile({ name: filePath.split(/[\\/]/).pop() || '', path: filePath, type: 'file' });
+                    }
+                }}
+            />
+
+            {/* Unsaved Changes Prompt Modal */}
+            <UnsavedChangesModal
+                isOpen={closingTabPrompt.isOpen}
+                fileName={closingTabPrompt.tab?.name || ''}
+                onSave={handleConfirmSaveAndClose}
+                onDiscard={handleConfirmDiscardAndClose}
+                onCancel={() => setClosingTabPrompt({ isOpen: false, tab: null })}
+            />
+
+            {/* Language Selector Modal */}
+            <LanguageSelectorModal
+                isOpen={isLanguageModalOpen}
+                currentLanguage={activeFile ? getLanguage(activeFile) : 'plaintext'}
+                onSelectLanguage={(langId) => {
+                    if (activeFile) {
+                        if (editorRef.current) {
+                            const model = editorRef.current.getModel();
+                            if (model) monaco.editor.setModelLanguage(model, langId);
+                        }
+                        setOpenFiles(prev => prev.map(f => f.path === activeFile ? { ...f, language: langId } : f));
+                    }
+                }}
+                onClose={() => setIsLanguageModalOpen(false)}
+            />
+
+            {/* Tab Context Menu */}
+            {tabContextMenu && (
+                <div
+                    style={{
+                        position: 'fixed',
+                        left: `${tabContextMenu.x}px`,
+                        top: `${tabContextMenu.y}px`,
+                        zIndex: 1000
+                    }}
+                    className="w-48 py-1.5 rounded-xl bg-white/95 dark:bg-[#1a1829]/95 backdrop-blur-xl border border-[rgba(22,21,40,0.12)] dark:border-[rgba(255,255,255,0.12)] shadow-2xl text-[12px] text-[#16151f] dark:text-[#f3f2f8] animate-in fade-in zoom-in-95 duration-100"
+                >
+                    <button
+                        onClick={() => {
+                            handleRequestCloseTab(tabContextMenu.tabPath);
+                            setTabContextMenu(null);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] transition-colors"
+                    >
+                        Close Tab
+                    </button>
+                    <button
+                        onClick={() => {
+                            handleCloseOtherTabs(tabContextMenu.tabPath);
+                            setTabContextMenu(null);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] transition-colors"
+                    >
+                        Close Others
+                    </button>
+                    <button
+                        onClick={() => {
+                            handleCloseTabsToRight(tabContextMenu.tabPath);
+                            setTabContextMenu(null);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] transition-colors"
+                    >
+                        Close to the Right
+                    </button>
+                    <button
+                        onClick={() => {
+                            handleCloseAllTabs();
+                            setTabContextMenu(null);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] transition-colors"
+                    >
+                        Close All
+                    </button>
+                    <div className="my-1 border-t border-[rgba(22,21,40,0.06)] dark:border-[rgba(255,255,255,0.06)]" />
+                    <button
+                        onClick={() => {
+                            navigator.clipboard.writeText(tabContextMenu.tabPath);
+                            setTabContextMenu(null);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-black/[0.04] transition-colors"
+                    >
+                        Copy Path
+                    </button>
+                </div>
+            )}
         </div>
     );
 }

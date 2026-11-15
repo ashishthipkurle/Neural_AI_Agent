@@ -17,9 +17,18 @@ const webAPI: Partial<ElectronAPI> = {
     fs: {
         openFolder: async () => null,
         listDir: async () => [],
+        listFilesRecursive: async () => [],
         readFile: async () => '',
         writeFile: async () => { },
-        exists: async () => false
+        createFile: async () => { },
+        createFolder: async () => { },
+        rename: async () => { },
+        delete: async () => true,
+        reveal: async () => { },
+        exists: async () => false,
+        searchWorkspace: async () => [],
+        replaceInFile: async () => 0,
+        replaceAll: async () => ({ filesModified: 0, totalReplacements: 0 })
     },
     agent: {
         sendCommand: async () => { },
@@ -39,6 +48,15 @@ const webAPI: Partial<ElectronAPI> = {
         onToggleCodeEditor: () => { },
         onToggleTerminal: () => { },
         onNewTerminal: () => { }
+    },
+    window: {
+        minimize: async () => { },
+        maximize: async () => { },
+        toggleMaximize: async () => { },
+        toggleFullScreen: async () => { },
+        close: async () => { },
+        getState: async () => ({ isMaximized: false, isFullScreen: false }),
+        onState: () => () => { }
     }
 }
 
