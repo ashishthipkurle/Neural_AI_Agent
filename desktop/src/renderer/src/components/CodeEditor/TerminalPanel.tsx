@@ -214,18 +214,19 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
             cursorBlink: true,
             cursorStyle: "block",
             theme: {
-                background: "#08080a",
-                foreground: "#d1d5db",
-                cursor: "#d1d5db",
-                cursorAccent: "#08080a",
-                black: "#08080a",
-                red: "#ef4444",
-                green: "#22c55e",
-                yellow: "#eab308",
-                blue: "#60a5fa",
-                magenta: "#a78bfa",
-                cyan: "#22d3ee",
-                white: "#f3f4f6",
+                background: "#ffffff",
+                foreground: "#16151f",
+                cursor: "#7c5cff",
+                cursorAccent: "#ffffff",
+                selectionBackground: "rgba(124, 92, 255, 0.22)",
+                black: "#16151f",
+                red: "#e5484d",
+                green: "#0f9d74",
+                yellow: "#d97706",
+                blue: "#0ea5e9",
+                magenta: "#7c5cff",
+                cyan: "#0284c7",
+                white: "#6d6b80",
             },
         });
 
@@ -302,31 +303,56 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
         return (
             <div
                 onClick={onToggle}
-                className="h-8 bg-[#08080a] border-t border-gray-800 flex items-center px-3 cursor-pointer hover:bg-white/5 transition-colors"
+                className="h-[38px] bg-[#f5f6fb]/95 border-t border-[rgba(22,21,40,0.08)] flex items-center px-3 cursor-pointer hover:bg-black/[0.03] transition-colors select-none text-xs text-[#16151f]"
             >
-                <TerminalIcon size={14} className="text-gray-300 mr-2" />
-                <span className="text-xs text-gray-300 font-medium">Terminal</span>
-                <span className="ml-2 text-xs text-gray-500">({tabs.length} tabs)</span>
-                <ChevronUp className="ml-auto text-gray-300" size={14} />
+                <div className="flex items-center gap-2">
+                    <TerminalIcon size={13} className="text-[#5838d6]" />
+                    <span className="font-semibold text-xs">Terminal</span>
+                    <span className="text-[11px] text-[#8a879c] font-mono">({tabs.length} open)</span>
+                </div>
+                <div className="ml-auto flex items-center gap-2 text-[#6d6b80]">
+                    <span className="text-[10px] font-mono text-[#8a879c]">Click to expand</span>
+                    <ChevronUp size={14} />
+                </div>
             </div>
         );
     }
 
     return (
-        <div className={`flex flex-col h-full ${hideHeader ? 'bg-transparent' : 'bg-[#08080a] border-t border-gray-800'}`}>
+        <div className={`flex flex-col h-full ${hideHeader ? 'bg-transparent' : 'bg-white border-t border-[rgba(22,21,40,0.08)]'}`}>
             {/* Tab Bar */}
             {!hideHeader && (
-                <div className="h-8 bg-[#0a0a0c] flex items-center px-2 border-b border-gray-800/60 overflow-x-auto shrink-0">
+                <div className="h-[38px] bg-[#f5f6fb]/90 flex items-center px-2 border-b border-[rgba(22,21,40,0.08)] overflow-x-auto shrink-0 select-none">
+                    <div className="flex items-center gap-1">
+                        <span className="text-[10px] uppercase font-semibold text-[#8a879c] px-1 mr-1">Views:</span>
+                        <button className="px-2.5 py-1 rounded-md text-xs font-medium bg-[#7c5cff]/10 text-[#5838d6]">
+                            Terminal
+                        </button>
+                        <button className="px-2.5 py-1 rounded-md text-xs font-medium text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]">
+                            Output
+                        </button>
+                        <button className="px-2.5 py-1 rounded-md text-xs font-medium text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]">
+                            Agent Log
+                        </button>
+                        <button className="px-2.5 py-1 rounded-md text-xs font-medium text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]">
+                            Problems
+                        </button>
+                    </div>
+
+                    <div className="w-px h-3.5 bg-[rgba(22,21,40,0.12)] mx-2" />
+
+                    {/* Shell tabs */}
                     {tabs.map((tab) => (
                         <div
                             key={tab.id}
-                            className={`flex items-center gap-1.5 px-2 py-1 mr-1 rounded text-xs cursor-pointer group ${activeTabId === tab.id
-                                ? "bg-white/5 text-gray-200"
-                                : "text-gray-500 hover:bg-white/5 hover:text-gray-200"
-                                }`}
+                            className={`flex items-center gap-1.5 px-2.5 py-1 mr-1 rounded-md text-xs font-mono cursor-pointer group transition-colors ${
+                                activeTabId === tab.id
+                                    ? "bg-white border border-[rgba(22,21,40,0.10)] text-[#16151f] shadow-xs"
+                                    : "text-[#6d6b80] hover:bg-black/[0.03] hover:text-[#16151f]"
+                            }`}
                             onClick={() => setActiveTabId(tab.id)}
                         >
-                            <TerminalIcon size={12} />
+                            <TerminalIcon size={11} className="text-[#7c5cff]" />
                             <span>{tab.name}</span>
                             {/* AI Permission Indicator */}
                             <button
@@ -338,9 +364,9 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
                                 title={tab.aiWritable ? "AI can type (click to lock)" : "AI locked (click to unlock)"}
                             >
                                 {tab.aiWritable ? (
-                                    <Unlock size={10} className="text-green-400" />
+                                    <Unlock size={10} className="text-[#0f9d74]" />
                                 ) : (
-                                    <Lock size={10} className="text-red-400" />
+                                    <Lock size={10} className="text-[#e5484d]" />
                                 )}
                             </button>
                             {/* Close Button */}
@@ -351,30 +377,31 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
                                 }}
                                 className="ml-1 opacity-0 group-hover:opacity-60 hover:opacity-100"
                             >
-                                <X size={12} />
+                                <X size={11} />
                             </button>
                         </div>
                     ))}
 
                     {/* New Tab Buttons */}
-                    <div className="ml-auto flex items-center gap-1">
+                    <div className="ml-auto flex items-center gap-1 text-[#6d6b80]">
                         <button
                             onClick={() => createTab("powershell")}
-                            className="p-1 rounded hover:bg-white/5 text-gray-300"
+                            className="p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors"
                             title="New PowerShell"
                         >
-                            <Plus size={14} />
+                            <Plus size={13} />
                         </button>
                         <button
                             onClick={() => createTab("cmd")}
-                            className="px-2 py-0.5 rounded hover:bg-white/5 text-gray-300 text-[10px]"
+                            className="px-2 py-0.5 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] text-[10px] font-mono transition-colors"
                             title="New CMD"
                         >
                             CMD
                         </button>
                         <button
                             onClick={onToggle}
-                            className="ml-2 text-white/60 hover:text-white"
+                            className="ml-1 p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors"
+                            title="Collapse Terminal"
                         >
                             <ChevronDown size={14} />
                         </button>

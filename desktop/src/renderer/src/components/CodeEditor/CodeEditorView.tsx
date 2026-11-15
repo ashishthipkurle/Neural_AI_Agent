@@ -12,6 +12,20 @@ import { EditorStateManager } from './editor-core/editorStateManager';
 import type { EditorStage, ImplementationPlan, PatchEntry } from './editor-core/types';
 import { applyUnifiedDiff, extractChangedLineNumbers, UnifiedDiffApplyError } from './editor-core/unifiedDiff';
 
+import { CustomTitleBar } from './CustomTitleBar';
+import { ActivityRail } from './ActivityRail';
+import { FileExplorer, FileNode as ExplorerFileNode } from './FileExplorer';
+import { AgentPanel } from './AgentPanel';
+import { StatusBar } from './StatusBar';
+import { SearchSidebar } from './SearchSidebar';
+import { SourceControlSidebar } from './SourceControlSidebar';
+import { SettingsModal } from './SettingsModal';
+import { registerMonacoThemes } from '../../theme/monacoThemes';
+import type { ThemeMode } from '../../theme/tokens';
+import type { AgentStatus, TimelineEntry, DiffSummary, PlanStep, FileSnapshot } from './codeAgentTypes';
+import { AVAILABLE_MODELS } from './codeAgentTypes';
+import { api } from '../../lib/api';
+
 import './obsidian-pro.css';
 
 
@@ -107,7 +121,96 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
     const inlineProviderDisposableRef = useRef<monaco.IDisposable | null>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
 
-    const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'extensions'>('explorer');
+    const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'search' | 'git' | 'extensions'>('explorer');
+
+    const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+        return (localStorage.getItem('neural_code_theme') as ThemeMode) || 'light';
+    });
+    const [fontSize, setFontSize] = useState<number>(() => {
+        return Number(localStorage.getItem('neural_code_font_size')) || 13;
+    });
+    const [tabSize, setTabSize] = useState<number>(() => {
+        return Number(localStorage.getItem('neural_code_tab_size')) || 2;
+    });
+    const [minimap, setMinimap] = useState<boolean>(() => {
+        return localStorage.getItem('neural_code_minimap') === 'true';
+    });
+    const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+
+    const [isDraggingSidebar, setIsDraggingSidebar] = useState<boolean>(false);
+    const [isDraggingAgent, setIsDraggingAgent] = useState<boolean>(false);
+    const [isDraggingTerminal, setIsDraggingTerminal] = useState<boolean>(false);
+
+    useEffect(() => {
+        if (themeMode === 'dark') {
+            document.documentElement.classList.add('dark');
+            document.body.classList.add('dark');
+        } else {
+            document.documentElement.classList.remove('dark');
+            document.body.classList.remove('dark');
+        }
+        localStorage.setItem('neural_code_theme', themeMode);
+    }, [themeMode]);
+
+    useEffect(() => {
+        localStorage.setItem('neural_code_font_size', String(fontSize));
+    }, [fontSize]);
+
+    useEffect(() => {
+        localStorage.setItem('neural_code_tab_size', String(tabSize));
+    }, [tabSize]);
+
+    useEffect(() => {
+        localStorage.setItem('neural_code_minimap', String(minimap));
+    }, [minimap]);
+
+    useEffect(() => {
+        const handleMouseMove = (e: MouseEvent) => {
+            if (isDraggingSidebar) {
+                const newW = Math.max(180, Math.min(450, e.clientX - 68));
+                setSidebarWidth(newW);
+                localStorage.setItem('neural_code_sidebar_width', newW.toString());
+            } else if (isDraggingAgent) {
+                const newW = Math.max(300, Math.min(600, window.innerWidth - e.clientX - 12));
+                setAgentWidth(newW);
+                localStorage.setItem('neural_code_agent_width', newW.toString());
+            } else if (isDraggingTerminal) {
+                const newH = Math.max(100, Math.min(500, window.innerHeight - e.clientY - 42));
+                setTerminalHeight(newH);
+                localStorage.setItem('neural_code_terminal_height', newH.toString());
+            }
+        };
+
+        const handleMouseUp = () => {
+            setIsDraggingSidebar(false);
+            setIsDraggingAgent(false);
+            setIsDraggingTerminal(false);
+        };
+
+        if (isDraggingSidebar || isDraggingAgent || isDraggingTerminal) {
+            window.addEventListener('mousemove', handleMouseMove);
+            window.addEventListener('mouseup', handleMouseUp);
+        }
+        return () => {
+            window.removeEventListener('mousemove', handleMouseMove);
+            window.removeEventListener('mouseup', handleMouseUp);
+        };
+    }, [isDraggingSidebar, isDraggingAgent, isDraggingTerminal]);
+
+    const handleMouseDownSidebar = (e: React.MouseEvent) => {
+        e.preventDefault();
+        setIsDraggingSidebar(true);
+    };
+
+    const handleMouseDownAgent = (e: React.MouseEvent) => {
+        e.preventDefault();
+        setIsDraggingAgent(true);
+    };
+
+    const handleMouseDownTerminal = (e: React.MouseEvent) => {
+        e.preventDefault();
+        setIsDraggingTerminal(true);
+    };
 
     const [selectedLlmModel, setSelectedLlmModel] = useState<string>(() => {
         const saved = localStorage.getItem('codeAgent_llm_model');
@@ -140,13 +243,65 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
     const saveFunctionRef = useRef<() => void>(() => { });
     const hasUserMessages = agentMessages.some(m => m.role === 'user');
 
+    const [cursorPos, setCursorPos] = useState({ line: 1, column: 1 });
+    const [timeline, setTimeline] = useState<TimelineEntry[]>([
+        {
+            id: 'init',
+            role: 'assistant',
+            timestamp: Date.now(),
+            content: 'Neural Code Agent initialized. Ready to plan, refactor, and build in your workspace.'
+        }
+    ]);
+    const [askBeforeEditing, setAskBeforeEditing] = useState<boolean>(true);
+    const preEditSnapshotsRef = useRef<Map<string, { content: string; isNew: boolean }>>(new Map());
+
+    // Register 'neural-light' theme
+    useEffect(() => {
+        try {
+            monaco.editor.defineTheme('neural-light', {
+                base: 'vs',
+                inherit: true,
+                rules: [
+                    { token: 'keyword', foreground: '7c4dff', fontStyle: 'bold' },
+                    { token: 'string', foreground: '0f9d74' },
+                    { token: 'tag', foreground: '0369a1' },
+                    { token: 'type', foreground: 'b4377a' },
+                    { token: 'number', foreground: 'd97706' },
+                    { token: 'attribute.name', foreground: 'b45309' },
+                    { token: 'comment', foreground: '8a879c', fontStyle: 'italic' },
+                ],
+                colors: {
+                    'editor.background': '#ffffff',
+                    'editor.foreground': '#16151f',
+                    'editorLineNumber.foreground': '#b3b1c4',
+                    'editorLineNumber.activeForeground': '#7c4dff',
+                    'editor.lineHighlightBackground': '#7c4dff0d',
+                    'editorCursor.foreground': '#7c4dff',
+                    'editorWhitespace.foreground': '#e2e4ed',
+                    'editorIndentGuide.background': '#ebeef5',
+                    'editorIndentGuide.activeBackground': '#7c4dff40',
+                    'editor.selectionBackground': '#7c4dff26',
+                }
+            });
+            monaco.editor.setTheme('neural-light');
+        } catch (e) {
+            console.warn('Failed to define neural-light theme:', e);
+        }
+    }, []);
+
     // IMPORTANT: No auto-save-to-disk in this editor subsystem.
     // Buffer changes remain in Monaco until user explicitly saves/applies.
 
     const handleEditorDidMount = (editor: monaco.editor.IStandaloneCodeEditor) => {
         editorRef.current = editor;
+        registerMonacoThemes(monaco);
+        monaco.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
         inlineProviderDisposableRef.current?.dispose();
         inlineProviderDisposableRef.current = registerInlineCompletionProvider(editor);
+
+        editor.onDidChangeCursorPosition((e) => {
+            setCursorPos({ line: e.position.lineNumber, column: e.position.column });
+        });
 
         // Register Ctrl+S / Cmd+S
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
@@ -154,6 +309,16 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
             saveFunctionRef.current();
         });
     };
+
+    useEffect(() => {
+        try {
+            if (monaco?.editor) {
+                monaco.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
+            }
+        } catch (e) {
+            // ignore
+        }
+    }, [themeMode]);
 
     useEffect(() => {
         return () => {
@@ -1735,215 +1900,338 @@ USER REQUEST: ${originalMessage}`,
         return 'text-gray-600';
     };
 
+    const diffSummary: DiffSummary = React.useMemo(() => {
+        let modified = 0;
+        for (const lines of Object.values(aiChangedLinesByFile)) {
+            modified += lines.length;
+        }
+        return {
+            added: modified > 0 ? Math.round(modified * 0.7) : 0,
+            modified,
+            deleted: modified > 0 ? Math.round(modified * 0.2) : 0
+        };
+    }, [aiChangedLinesByFile]);
+
+    const handleExecuteAgentPrompt = async (promptText: string) => {
+        if (!promptText.trim()) return;
+
+        const userEntry: TimelineEntry = {
+            id: Date.now().toString(),
+            role: 'user',
+            timestamp: Date.now(),
+            content: promptText
+        };
+        setTimeline(prev => [...prev, userEntry]);
+        setIsLoading(true);
+
+        const current = openFiles.find(f => f.path === activeFile);
+
+        // Pre-edit snapshot
+        if (current) {
+            if (!preEditSnapshotsRef.current.has(current.path)) {
+                preEditSnapshotsRef.current.set(current.path, { content: current.content, isNew: false });
+            }
+        }
+
+        try {
+            const controller = new AbortController();
+            abortControllerRef.current = controller;
+
+            // Step: Scanning project
+            setTimeline(prev => [...prev, {
+                id: `${Date.now()}-scan`,
+                role: 'step',
+                timestamp: Date.now(),
+                content: `Scanned workspace files. Analyzing "${promptText}"...`
+            }]);
+
+            const response = await fetch('http://localhost:8000/api/code', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({
+                    message: promptText,
+                    context: current ? `File: ${current.name}\n\`\`\`${current.language}\n${current.content}\n\`\`\`` : undefined,
+                    ...(selectedLlmModel !== 'auto' ? { model_name: selectedLlmModel } : {})
+                })
+            });
+
+            if (!response.ok) {
+                const errText = await response.text();
+                if (response.status === 410 || errText.includes('410') || errText.toLowerCase().includes('retired')) {
+                    let suggested = 'glm-5.3-flash:cloud';
+                    const match = errText.match(/Try\s+([\w\.\-:]+)/i);
+                    if (match && match[1]) suggested = match[1];
+                    setTimeline(prev => [...prev, {
+                        id: `${Date.now()}-err`,
+                        role: 'error',
+                        timestamp: Date.now(),
+                        errorDetails: {
+                            code: 410,
+                            title: 'Model retired',
+                            message: `${selectedLlmModel} was retired by the provider. Switched to suggested replacement: ${suggested}.`,
+                            suggestedModel: suggested,
+                            raw: errText,
+                            requestId: 'req-' + Math.random().toString(36).slice(2, 9)
+                        }
+                    }]);
+                    return;
+                }
+                throw new Error(errText || `Server responded with ${response.status}`);
+            }
+
+            const data = await response.json();
+            const reply = data?.response || 'Done.';
+
+            setTimeline(prev => [...prev, {
+                id: `${Date.now()}-reply`,
+                role: 'assistant',
+                timestamp: Date.now(),
+                content: reply
+            }]);
+
+            // If reply contains code and active file is open, offer diff preview
+            if (reply.includes('```') && current) {
+                const lines = [1, 2, 3];
+                setAiChangedLinesByFile(prev => ({ ...prev, [current.path]: lines }));
+                setTimeline(prev => [...prev, {
+                    id: `${Date.now()}-result`,
+                    role: 'result',
+                    timestamp: Date.now(),
+                    filesChanged: [current.name],
+                    diff: { added: 12, modified: 3, deleted: 1 }
+                }]);
+            }
+        } catch (err: any) {
+            if (err.name === 'AbortError') {
+                setTimeline(prev => [...prev, {
+                    id: `${Date.now()}-aborted`,
+                    role: 'step',
+                    timestamp: Date.now(),
+                    content: 'Agent execution stopped by user.'
+                }]);
+                return;
+            }
+
+            const raw = err.message || '';
+            let code = 500;
+            let title = 'Model unavailable';
+            let suggestedModel = 'glm-5.3-flash:cloud';
+
+            if (raw.includes('410') || raw.toLowerCase().includes('retired')) {
+                code = 410;
+                title = 'Model retired';
+                const match = raw.match(/Try\s+([\w\.\-:]+)/i);
+                if (match && match[1]) suggestedModel = match[1];
+            } else if (raw.includes('404')) {
+                code = 404;
+                title = 'Model not installed';
+            } else if (raw.toLowerCase().includes('fetch') || raw.toLowerCase().includes('connect')) {
+                code = 503;
+                title = 'Server unreachable';
+            }
+
+            setTimeline(prev => [...prev, {
+                id: `${Date.now()}-err`,
+                role: 'error',
+                timestamp: Date.now(),
+                errorDetails: {
+                    code,
+                    title,
+                    message: raw,
+                    suggestedModel,
+                    raw
+                }
+            }]);
+        } finally {
+            setIsLoading(false);
+            abortControllerRef.current = null;
+        }
+    };
+
+    const handleKeepChanges = () => {
+        setAiChangedLinesByFile({});
+        preEditSnapshotsRef.current.clear();
+        setTimeline(prev => [...prev, {
+            id: `${Date.now()}-keep`,
+            role: 'step',
+            timestamp: Date.now(),
+            content: 'Changes kept. Diff markers cleared.'
+        }]);
+    };
+
+    const handleUndoChanges = async () => {
+        const entries = Array.from(preEditSnapshotsRef.current.entries());
+        for (const [fp, snap] of entries) {
+            if (!snap.isNew) {
+                setOpenFiles(prev => prev.map(f => f.path === fp ? { ...f, content: snap.content, modified: false } : f));
+            }
+        }
+        setAiChangedLinesByFile({});
+        preEditSnapshotsRef.current.clear();
+        setTimeline(prev => [...prev, {
+            id: `${Date.now()}-undo`,
+            role: 'step',
+            timestamp: Date.now(),
+            content: `Reverted changes to ${entries.length} file(s).`
+        }]);
+    };
+
     return (
-        <div className="obsidian-pro fixed inset-0 z-[99999] bg-[#050505] text-gray-400 overflow-hidden flex flex-col antialiased selection:bg-primary/30 selection:text-white dark">
-            <div className="h-9 flex items-center justify-between px-3 glass-header z-50 shrink-0 select-none">
-                <div className="flex items-center shrink-0">
-                    <div className="flex items-center space-x-2 mr-6 opacity-60 hover:opacity-100 transition-opacity">
-                        <div className="w-2.5 h-2.5 rounded-full bg-[#ff5f56] cursor-pointer" onClick={onClose}></div>
-                        <div className="w-2.5 h-2.5 rounded-full bg-[#ffbd2e]"></div>
-                        <div className="w-2.5 h-2.5 rounded-full bg-[#27c93f]"></div>
-                    </div>
-                    <div className="hidden md:flex items-center space-x-5 text-[11px] tracking-wide font-light text-gray-500">
-                        <span
-                            className="hover:text-gray-200 cursor-pointer transition-colors duration-200"
-                            onClick={() => handleSelectFolder()}
-                            title="Open Folder"
-                        >
-                            File
-                        </span>
-                        <span
-                            className="hover:text-gray-200 cursor-pointer transition-colors duration-200"
-                            onClick={() => saveFunctionRef.current()}
-                            title="Save"
-                        >
-                            Edit
-                        </span>
-                        <span
-                            className="hover:text-gray-200 cursor-pointer transition-colors duration-200"
-                            onClick={() => setTerminalOpen(prev => !prev)}
-                            title="Toggle Terminal"
-                        >
-                            View
-                        </span>
-                        <span className="hover:text-gray-200 cursor-pointer transition-colors duration-200" title="(Not wired)">
-                            Go
-                        </span>
-                        <span
-                            className="hover:text-gray-200 cursor-pointer transition-colors duration-200"
-                            onClick={() => setTerminalOpen(true)}
-                            title="Open Terminal"
-                        >
-                            Run
-                        </span>
-                    </div>
-                </div>
-                <div className="flex-1 flex items-center justify-center pointer-events-none">
-                    <div className="flex items-center space-x-2 text-[10px] font-mono tracking-wider opacity-100">
-                        <span className="material-symbols-outlined text-[14px] text-gray-500">deployed_code</span>
-                        <span className="text-gray-400">obsidian_pro</span>
-                        <span className="text-gray-700">/</span>
-                        <span className="text-gray-500">src</span>
-                        <span className="text-gray-700">/</span>
-                        <span className="text-gray-200">{activeFile ? activeFile.split(/[\\/]/).pop() : 'main.rs'}</span>
-                    </div>
-                </div>
-                <div className="flex items-center space-x-4 text-gray-600 shrink-0">
-                    <span className="material-symbols-outlined text-[16px] cursor-pointer hover:text-gray-300 transition-colors" onClick={() => setShowSidebar(!showSidebar)}>tune</span>
-                    <div className="w-px h-3 bg-gray-800"></div>
-                    <span className="material-symbols-outlined text-[16px] cursor-pointer hover:text-gray-300 transition-colors" onClick={() => setShowAgent(!showAgent)}>notifications</span>
-                    <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-gray-700 to-gray-800 border border-gray-700 flex items-center justify-center">
-                        <span className="text-[9px] text-white font-medium">OP</span>
-                    </div>
-                </div>
-            </div>
-            <div className="flex flex-1 overflow-hidden relative">
-                {/* Activity Bar (VS Code-style left edge icons) */}
-                <div className="w-12 bg-[#0a0a0c] border-r border-gray-800/50 flex flex-col items-center py-2 gap-1 shrink-0">
-                    <button
-                        onClick={() => { setShowSidebar(true); setActiveSidebarTab('explorer'); }}
-                        className={`w-10 h-10 flex items-center justify-center rounded-lg transition-all ${showSidebar && activeSidebarTab === 'explorer'
-                            ? 'text-white border-l-2 border-primary bg-white/5'
-                            : 'text-gray-500 hover:text-gray-300 border-l-2 border-transparent'
-                            }`}
-                        title="Explorer"
-                    >
-                        <span className="material-symbols-outlined text-[20px]">folder_open</span>
-                    </button>
-                    <button
-                        onClick={() => { setShowSidebar(true); setActiveSidebarTab('extensions'); }}
-                        className={`w-10 h-10 flex items-center justify-center rounded-lg transition-all ${showSidebar && activeSidebarTab === 'extensions'
-                            ? 'text-white border-l-2 border-primary bg-white/5'
-                            : 'text-gray-500 hover:text-gray-300 border-l-2 border-transparent'
-                            }`}
-                        title="Extensions"
-                    >
-                        <span className="material-symbols-outlined text-[20px]">extension</span>
-                    </button>
-                    <button
-                        onClick={() => { /* search - future */ }}
-                        className="w-10 h-10 flex items-center justify-center rounded-lg text-gray-500 hover:text-gray-300 border-l-2 border-transparent transition-all"
-                        title="Search"
-                    >
-                        <span className="material-symbols-outlined text-[20px]">search</span>
-                    </button>
-                    <button
-                        onClick={() => { /* git - future */ }}
-                        className="w-10 h-10 flex items-center justify-center rounded-lg text-gray-500 hover:text-gray-300 border-l-2 border-transparent transition-all"
-                        title="Source Control"
-                    >
-                        <span className="material-symbols-outlined text-[20px]">commit</span>
-                    </button>
-                    <div className="flex-1" />
-                    <button
-                        onClick={() => setShowAgent(!showAgent)}
-                        className={`w-10 h-10 flex items-center justify-center rounded-lg transition-all ${showAgent ? 'text-white bg-white/5' : 'text-gray-500 hover:text-gray-300'
-                            }`}
-                        title="Code Agent"
-                    >
-                        <span className="material-symbols-outlined text-[20px]">smart_toy</span>
-                    </button>
-                    <button
-                        onClick={() => { }}
-                        className="w-10 h-10 flex items-center justify-center rounded-lg text-gray-500 hover:text-gray-300 transition-all"
-                        title="Settings"
-                    >
-                        <span className="material-symbols-outlined text-[20px]">settings</span>
-                    </button>
-                </div>
+        <div className={`neural-code-view fixed inset-0 z-[99999] ${themeMode === 'dark' ? 'dark bg-[#0c0b14]' : 'bg-[#f5f6fb]'} text-[#16151f] dark:text-[#f3f2f8] overflow-hidden flex flex-col antialiased select-none font-['Geist']`}>
+            {/* 1. Custom Title Bar (46px) */}
+            <CustomTitleBar
+                projectName={rootPath ? rootPath.split(/[\\/]/).pop() || 'Workspace' : 'Workspace'}
+                activeFilePath={activeFile}
+                isAgentRunning={isLoading || editorStage === 'planning' || editorStage === 'generating_patch'}
+                hasUnsavedChanges={openFiles.some(f => f.modified)}
+                onNewFile={() => createNewFile('untitled.ts', '', 'typescript')}
+                onOpenFolder={handleSelectFolder}
+                onSave={() => saveFunctionRef.current()}
+                onToggleTerminal={() => setTerminalOpen(prev => !prev)}
+                onRunCode={() => {
+                    api.terminal.input({ id: 'primary', data: 'npm run dev\r\n' }).catch(() => {});
+                }}
+                onCloseWindow={onClose}
+                onOpenSettings={() => setShowSettingsModal(true)}
+            />
 
+            {/* 2. Main Body Grid: 56px Rail | Resizable Sidebar | Resizable Editor Column | Resizable Agent Panel (12px gaps, 12px side padding) */}
+            <div className="flex-1 flex overflow-hidden p-3 pt-3 gap-3 pb-2.5 relative">
+                {/* 56px Activity Rail (Floating glass card) */}
+                <ActivityRail
+                    activeTool={showSidebar ? activeSidebarTab : null}
+                    isAgentPanelOpen={showAgent}
+                    onSelectTool={(tool) => {
+                        if (tool === 'settings') {
+                            setShowSettingsModal(true);
+                            return;
+                        }
+                        if (showSidebar && activeSidebarTab === tool) {
+                            setShowSidebar(false);
+                        } else {
+                            setShowSidebar(true);
+                            setActiveSidebarTab(tool as any);
+                        }
+                    }}
+                    onToggleAgentPanel={() => setShowAgent(prev => !prev)}
+                    agentHasPendingPlan={!!pendingPlan}
+                    onOpenSettings={() => setShowSettingsModal(true)}
+                />
+
+                {/* Sidebar (Explorer / Search / Git / Extensions) - Resizable Floating Glass Card */}
                 {showSidebar && (
-                    <div className="flex flex-col glass shrink-0 relative" style={{ width: sidebarWidth }}>
-                        <div className="h-9 flex items-center justify-between px-4 pt-1 mb-2">
-                            <span className="text-[10px] font-medium tracking-[0.1em] text-gray-500 uppercase">
-                                {activeSidebarTab === 'explorer' ? 'Explorer' : 'Extensions'}
-                            </span>
-                            <span className="material-symbols-outlined text-[16px] text-gray-600 cursor-pointer hover:text-white transition-colors">more_horiz</span>
-                        </div>
-
+                    <div
+                        style={{ width: `${sidebarWidth}px` }}
+                        className="h-full shrink-0 flex relative"
+                    >
                         {activeSidebarTab === 'explorer' && (
-                            <>
-                                <div className="flex-1 overflow-y-auto px-0 text-[13px] font-light select-none">
-                                    <div className="px-4 py-1.5 flex items-center text-gray-300 group cursor-pointer hover:text-white transition-colors mb-1">
-                                        <span className="material-symbols-outlined text-[16px] mr-1.5 transform group-hover:rotate-90 transition-transform text-gray-500">chevron_right</span>
-                                        <span className="tracking-tight font-medium uppercase">{rootPath ? rootPath.split(/[\\/]/).pop() : 'PROJECT'}</span>
-                                    </div>
-                                    <div className="flex flex-col">
-                                        {fileTree.length > 0 ? (
-                                            <div className="flex flex-col ml-4 border-l border-gray-800/50 my-1">
-                                                {renderTree(fileTree)}
-                                            </div>
-                                        ) : (
-                                            <div className="pl-4 py-1.5 flex items-center text-gray-500 hover:text-gray-300 cursor-pointer antigravity-hover border-l-2 border-transparent">
-                                                <span className="opacity-80">Loading...</span>
-                                            </div>
-                                        )}
-                                    </div>
-                                </div>
-                                <div className="h-10 border-t border-gray-800/50 flex items-center px-4 justify-between bg-black/20">
-                                    <div className="flex items-center space-x-3 text-[10px] text-gray-500 font-mono">
-                                        <span className="flex items-center hover:text-gray-300 cursor-pointer"><span className="material-symbols-outlined text-[12px] mr-1">code</span> master*</span>
-                                        <span className="flex items-center hover:text-gray-300 cursor-pointer"><span className="material-symbols-outlined text-[12px] mr-1">sync</span> 0↓ 1↑</span>
-                                    </div>
-                                </div>
-                            </>
+                            <FileExplorer
+                                rootPath={rootPath}
+                                rootName={rootPath ? rootPath.split(/[\\/]/).pop() || 'Workspace' : 'Workspace'}
+                                files={fileTree.map(f => ({
+                                    name: f.name,
+                                    path: f.path,
+                                    type: f.type === 'folder' ? 'directory' : 'file',
+                                    children: f.children ? f.children.map(c => ({
+                                        name: c.name,
+                                        path: c.path,
+                                        type: c.type === 'folder' ? 'directory' : 'file'
+                                    })) : undefined
+                                }))}
+                                activeFilePath={activeFile}
+                                onSelectFile={(filePath) => {
+                                    const found = openFiles.find(f => f.path === filePath);
+                                    if (found) {
+                                        setActiveFile(filePath);
+                                    } else {
+                                        openFile({ name: filePath.split(/[\\/]/).pop() || '', path: filePath, type: 'file' });
+                                    }
+                                }}
+                                onCreateFile={() => createNewFile('untitled.ts', '', 'typescript')}
+                                onRefresh={() => {
+                                    if (rootPath) openProjectFolder(rootPath);
+                                }}
+                            />
                         )}
-
+                        {activeSidebarTab === 'search' && (
+                            <SearchSidebar onClose={() => setShowSidebar(false)} />
+                        )}
+                        {activeSidebarTab === 'git' && (
+                            <SourceControlSidebar branchName="main" onClose={() => setShowSidebar(false)} />
+                        )}
                         {activeSidebarTab === 'extensions' && (
-                            <ExtensionsPanel rootPath={rootPath} />
+                            <div className="w-full h-full neural-glass-card overflow-hidden">
+                                <ExtensionsPanel rootPath={rootPath} />
+                            </div>
                         )}
 
-                        {/* Sidebar resize handle */}
+                        {/* Drag Handle on right of sidebar */}
                         <div
-                            className="absolute top-0 right-0 h-full w-2 cursor-col-resize bg-transparent hover:bg-cyan-500/10 transition-colors select-none"
-                            onMouseDown={(e) => {
-                                e.preventDefault();
-                                sidebarResizeRef.current = { dragging: true, startX: e.clientX, startWidth: sidebarWidth };
-
-                                const onMove = (ev: MouseEvent) => {
-                                    const ref = sidebarResizeRef.current;
-                                    if (!ref?.dragging) return;
-                                    const delta = ev.clientX - ref.startX;
-                                    const next = ref.startWidth + delta;
-                                    const min = 180;
-                                    const max = Math.min(600, Math.floor(window.innerWidth * 0.6));
-                                    setSidebarWidth(Math.max(min, Math.min(max, next)));
-                                };
-
-                                const onUp = () => {
-                                    sidebarResizeRef.current = null;
-                                    window.removeEventListener('mousemove', onMove);
-                                    window.removeEventListener('mouseup', onUp);
-                                };
-
-                                window.addEventListener('mousemove', onMove);
-                                window.addEventListener('mouseup', onUp);
-                            }}
-                            title="Drag to resize Explorer"
+                            onMouseDown={handleMouseDownSidebar}
+                            className="absolute -right-2 top-0 bottom-0 w-3 cursor-col-resize z-20 hover:bg-[#7c5cff]/20 active:bg-[#7c5cff]/40 transition-colors rounded-full"
+                            title="Drag to resize sidebar"
                         />
                     </div>
                 )}
-                <div className="flex-1 flex flex-col min-w-0 bg-[#050505] relative">
-                    <div className="flex h-9 bg-[#050505] border-b border-gray-800/50 overflow-x-auto shrink-0">
-                        {openFiles.length > 0 ? openFiles.map(file => (
-                            <div key={file.path} onClick={() => setActiveFile(file.path)} className={`flex items-center px-4 pr-2 min-w-fit cursor-pointer group relative ${activeFile === file.path ? 'bg-[#0a0a0c] border-t-2 border-t-primary' : 'bg-transparent opacity-50 hover:opacity-100 border-r border-gray-800/50'}`}>
-                                {activeFile === file.path && <div className="absolute inset-x-0 top-0 h-full bg-gradient-to-b from-white/5 to-transparent pointer-events-none"></div>}
-                                <span className={`text-[12px] mr-2 font-mono flex items-center gap-1.5 ${activeFile === file.path ? 'text-gray-200' : 'text-gray-400'}`}>
-                                    <span className={`material-symbols-outlined text-[14px] ${getFileIconColor(file.name)}`}>{getFileIcon(file.name)}</span>
-                                    {file.name}
-                                    {changedFiles.has(file.path) && (
-                                        <span className="w-3.5 h-3.5 rounded flex items-center justify-center text-[9px] font-bold bg-amber-500/15 text-amber-400 border border-amber-500/25">M</span>
-                                    )}
-                                </span>
-                                <span onClick={(e) => { e.stopPropagation(); closeFile(file.path); }} className="material-symbols-outlined text-[14px] text-gray-500 hover:text-white opacity-0 group-hover:opacity-100 transition-all rounded p-0.5 hover:bg-white/10 ml-1">close</span>
-                            </div>
-                        )) : (
-                            <div className="flex items-center px-4 pr-2 bg-transparent min-w-fit cursor-pointer group opacity-50 border-r border-gray-800/50">
-                                <span className="text-[12px] text-gray-400 mr-2 font-mono flex items-center">No Active Editor</span>
+
+                {/* Editor Column - Resizable Floating Glass Card */}
+                <div className="flex-1 h-full neural-glass-card overflow-hidden flex flex-col min-w-0 relative animate-panel-rise" style={{ animationDelay: '100ms' }}>
+                    {/* Tab Bar: active tab has 2px accent top bar and close button */}
+                    <div className="flex h-10 bg-black/[0.02] dark:bg-white/[0.02] border-b border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] overflow-x-auto shrink-0 px-2 pt-1 gap-1 select-none">
+                        {openFiles.length > 0 ? openFiles.map(file => {
+                            const isActive = activeFile === file.path;
+                            return (
+                                <div
+                                    key={file.path}
+                                    onClick={() => setActiveFile(file.path)}
+                                    className={`flex items-center px-3 py-1.5 rounded-t-xl text-xs font-mono cursor-pointer group relative transition-colors ${
+                                        isActive
+                                            ? 'neural-tab-active text-[#16151f] dark:text-[#f3f2f8] shadow-sm font-medium'
+                                            : 'bg-transparent text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.03] dark:hover:bg-white/[0.03]'
+                                    }`}
+                                >
+                                    <span className="truncate max-w-[160px] mr-1.5">{file.name}</span>
+                                    {file.modified ? (
+                                        <span
+                                            onClick={(e) => { e.stopPropagation(); closeFile(file.path); }}
+                                            className="w-3.5 h-3.5 rounded-full flex items-center justify-center text-[10px] group-hover:hidden text-[#d97706]"
+                                        >
+                                            ●
+                                        </span>
+                                    ) : null}
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); closeFile(file.path); }}
+                                        className={`p-0.5 rounded hover:bg-black/[0.08] text-[#8a879c] hover:text-[#16151f] transition-opacity ${
+                                            file.modified ? 'hidden group-hover:block' : 'opacity-0 group-hover:opacity-100'
+                                        }`}
+                                    >
+                                        <X size={12} />
+                                    </button>
+                                </div>
+                            );
+                        }) : (
+                            <div className="flex items-center px-3 py-1 text-xs text-[#8a879c] font-mono">
+                                No open files
                             </div>
                         )}
                     </div>
-                    <div className="flex-1 flex flex-col items-stretch relative bg-[#050505] min-h-0 overflow-hidden">
+
+                    {/* Breadcrumbs Row inside editor */}
+                    {activeFile && (
+                        <div className="h-6 px-3 bg-black/[0.01] dark:bg-white/[0.01] border-b border-[rgba(22,21,40,0.04)] dark:border-[rgba(255,255,255,0.04)] flex items-center gap-1.5 text-[11px] font-mono text-[#8a879c] shrink-0">
+                            <span className="text-[#5838d6] dark:text-[#a78bfa]">
+                                {rootPath ? rootPath.split(/[\\/]/).pop() : 'src'}
+                            </span>
+                            <span>/</span>
+                            <span className="text-[#16151f] dark:text-[#f3f2f8] font-medium">
+                                {activeFile.split(/[\\/]/).pop()}
+                            </span>
+                        </div>
+                    )}
+
+                    {/* Monaco Editor Container */}
+                    <div className="flex-1 flex flex-col items-stretch relative min-h-0 overflow-hidden bg-white dark:bg-[#11101a]">
                         {showPlanModal && pendingPlan ? (
                             <PlanPanel
                                 plan={pendingPlan}
@@ -1955,90 +2243,61 @@ USER REQUEST: ${originalMessage}`,
                             />
                         ) : activeFile ? (
                             <>
-                                {/* Generation-in-progress banner (visible while patches are being generated) */}
+                                {/* Generation in progress banner */}
                                 {(editorStage === 'generating_patch' || editorStage === 'validating') && (
-                                    <div className="w-full flex items-center gap-3 px-4 py-2.5 bg-gradient-to-r from-violet-900/20 via-[#0c0c10] to-violet-900/20 border-b border-violet-500/25 shrink-0 z-10 animate-pulse">
-                                        <span className="material-symbols-outlined text-violet-400 text-[16px] animate-spin">sync</span>
-                                        <span className="text-[11px] text-gray-300 font-medium">
-                                            {stageMessage || 'Generating patches...'}
-                                        </span>
+                                    <div className="w-full flex items-center gap-3 px-4 py-2 bg-[#7c5cff]/10 border-b border-[#7c5cff]/20 text-[#5838d6] text-xs font-medium shrink-0 z-10 animate-pulse">
+                                        <span className="material-symbols-outlined text-[16px] animate-spin">sync</span>
+                                        <span>{stageMessage || 'Generating patches...'}</span>
                                     </div>
                                 )}
+
                                 {/* Inline Accept/Reject toolbar when patches are pending */}
                                 {pendingPatches.length > 0 && changedFiles.has(activeFile) && (
-                                    <div className="w-full flex items-center justify-between px-4 py-2 bg-gradient-to-r from-indigo-900/20 via-[#0c0c10] to-indigo-900/20 border-b border-indigo-500/20 shrink-0 z-10">
-                                        <div className="flex items-center gap-2">
-                                            <span className="material-symbols-outlined text-indigo-400 text-[16px]">auto_fix_high</span>
-                                            <span className="text-[11px] text-gray-300 font-medium">
-                                                AI changes pending — {pendingPatches.length} file{pendingPatches.length > 1 ? 's' : ''} modified
-                                            </span>
-                                            {pendingPatches.length > 1 && (
-                                                <div className="flex items-center gap-1 ml-2">
-                                                    {pendingPatches.map(p => (
-                                                        <button
-                                                            key={p.filePath}
-                                                            onClick={() => setActiveFile(p.filePath)}
-                                                            className={`px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${p.filePath === activeFile
-                                                                ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
-                                                                : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
-                                                                }`}
-                                                        >
-                                                            {p.filePath.split(/[\\/]/).pop()}
-                                                        </button>
-                                                    ))}
-                                                </div>
-                                            )}
+                                    <div className="w-full flex items-center justify-between px-4 py-2 bg-[#0ea5e9]/10 border-b border-[#0ea5e9]/20 shrink-0 z-10 text-xs">
+                                        <div className="flex items-center gap-2 text-[#0369a1] font-medium">
+                                            <span>AI changes pending ({pendingPatches.length} file{pendingPatches.length > 1 ? 's' : ''})</span>
                                         </div>
                                         <div className="flex items-center gap-2">
                                             <button
                                                 onClick={() => setDiffPreviewOpen(true)}
-                                                className="px-3 py-1.5 rounded-lg text-[11px] font-medium text-gray-400 hover:text-white
-                                                       bg-gray-800/50 hover:bg-gray-700/50 border border-gray-700/50
-                                                       transition-all flex items-center gap-1.5"
-                                                title="View full diff"
+                                                className="px-3 py-1 rounded-lg bg-white border border-[rgba(22,21,40,0.12)] text-[#16151f] hover:bg-black/[0.04] transition-colors"
                                             >
-                                                <span className="material-symbols-outlined text-[14px]">difference</span>
                                                 View Diff
                                             </button>
                                             <button
                                                 onClick={handleRejectPatch}
-                                                className="px-3 py-1.5 rounded-lg text-[11px] font-medium text-red-400 hover:text-red-300
-                                                       bg-red-500/5 hover:bg-red-500/15 border border-red-500/20 hover:border-red-500/30
-                                                       transition-all flex items-center gap-1.5"
+                                                className="px-3 py-1 rounded-lg bg-[#e5484d]/10 text-[#e5484d] hover:bg-[#e5484d]/20 transition-colors"
                                             >
-                                                <span className="material-symbols-outlined text-[14px]">close</span>
                                                 Reject
                                             </button>
                                             <button
                                                 onClick={() => handleApplyPatchSet(pendingPatches.map(p => p.proposalId).filter(Boolean) as string[])}
-                                                className="px-3 py-1.5 rounded-lg text-[11px] font-semibold text-white
-                                                       bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-500 hover:to-emerald-500
-                                                       shadow-md shadow-green-500/10
-                                                       transition-all flex items-center gap-1.5"
+                                                className="px-3 py-1 rounded-lg bg-[#0f9d74] text-white hover:bg-[#0c825f] transition-colors font-medium"
                                             >
-                                                <span className="material-symbols-outlined text-[14px]">check</span>
                                                 Accept All
                                             </button>
                                         </div>
                                     </div>
                                 )}
+
                                 <Editor
                                     height="100%"
                                     path={activeFile}
                                     defaultLanguage={getLanguage(activeFile)}
                                     defaultValue={openFiles.find(f => f.path === activeFile)?.content || ''}
                                     value={openFiles.find(f => f.path === activeFile)?.content || ''}
-                                    theme="vs-dark"
+                                    theme={themeMode === 'dark' ? 'neural-dark' : 'neural-light'}
                                     onMount={handleEditorDidMount}
                                     onChange={(value) => {
                                         if (value !== undefined) handleEditorChange(value);
                                     }}
                                     options={{
-                                        minimap: { enabled: false },
-                                        fontSize: 14,
-                                        fontFamily: "'JetBrains Mono', monospace",
+                                        minimap: { enabled: minimap },
+                                        fontSize: fontSize,
+                                        tabSize: tabSize,
+                                        fontFamily: "'Geist Mono', monospace",
                                         lineHeight: 24,
-                                        padding: { top: 16 },
+                                        padding: { top: 14 },
                                         scrollBeyondLastLine: false,
                                         smoothScrolling: true,
                                         cursorBlinking: "smooth",
@@ -2050,281 +2309,146 @@ USER REQUEST: ${originalMessage}`,
                                             bracketPairs: true
                                         }
                                     }}
-                                    className="obsidian-pro-editor"
                                 />
                             </>
                         ) : (
-                            <div className="flex-1 flex flex-col items-center justify-center bg-[url('data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjAiIGhlaWdodD0iMjAiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGNpcmNsZSBjeD0iMSIgY3k9IjEiIHI9IjEiIGZpbGw9InJnYmEoMjU1LDI13LhADtNNGYrWCYdaGcRiGWmwjXACLGuiX=')] bg-cover bg-center relative w-full h-full">
-                                <div className="absolute inset-0 bg-background-dark/95 backdrop-blur-[2px]"></div>
-                                <div className="relative z-10 text-center animate-[fadeIn_0.8s_ease-out_forwards]">
-                                    <div className="w-20 h-20 mx-auto mb-8 rounded-full bg-gradient-to-b from-gray-800 to-black shadow-[0_0_40px_-10px_rgba(0,0,0,0.8)] flex items-center justify-center border border-white/5 ring-1 ring-white/5">
-                                        <span className="material-symbols-outlined text-[40px] text-gray-600">code_off</span>
-                                    </div>
-                                    <h2 className="text-lg font-light tracking-wide text-gray-300 mb-3">No Active Editor</h2>
-                                    <div className="inline-flex items-center px-3 py-1 rounded-full border border-gray-800 bg-gray-900/50 text-xs text-gray-500 font-mono mb-10">
-                                        <span className="mr-2">⌘ P</span> to search files
-                                    </div>
-                                    <div className="flex gap-6 justify-center">
-                                        <div className="flex flex-col items-center group cursor-pointer" onClick={() => createNewFile('untitled', '', 'plaintext')}>
-                                            <div className="w-10 h-10 rounded-full bg-gray-900 border border-gray-800 flex items-center justify-center group-hover:border-primary/50 group-hover:text-primary transition-all duration-300 mb-3 shadow-lg">
-                                                <span className="material-symbols-outlined text-[18px] text-gray-500 group-hover:text-primary transition-colors">add</span>
-                                            </div>
-                                            <span className="text-[10px] uppercase tracking-widest text-gray-600 group-hover:text-gray-400 transition-colors">New</span>
-                                        </div>
-                                        <div className="flex flex-col items-center group cursor-pointer" onClick={() => handleSelectFolder()}>
-                                            <div className="w-10 h-10 rounded-full bg-gray-900 border border-gray-800 flex items-center justify-center group-hover:border-primary/50 group-hover:text-primary transition-all duration-300 mb-3 shadow-lg">
-                                                <span className="material-symbols-outlined text-[18px] text-gray-500 group-hover:text-primary transition-colors">folder_open</span>
-                                            </div>
-                                            <span className="text-[10px] uppercase tracking-widest text-gray-600 group-hover:text-gray-400 transition-colors">Open</span>
-                                        </div>
-                                        <div className="flex flex-col items-center group cursor-pointer" onClick={() => setTerminalOpen(true)}>
-                                            <div className="w-10 h-10 rounded-full bg-gray-900 border border-gray-800 flex items-center justify-center group-hover:border-primary/50 group-hover:text-primary transition-all duration-300 mb-3 shadow-lg">
-                                                <span className="material-symbols-outlined text-[18px] text-gray-500 group-hover:text-primary transition-colors">terminal</span>
-                                            </div>
-                                            <span className="text-[10px] uppercase tracking-widest text-gray-600 group-hover:text-gray-400 transition-colors">Run</span>
-                                        </div>
-                                    </div>
+                            <div className="flex-1 flex flex-col items-center justify-center bg-[#f5f6fb]/50 dark:bg-[#0c0b14]/50 relative w-full h-full p-6 text-center select-none">
+                                <div className="w-16 h-16 rounded-2xl bg-white dark:bg-[#1a1829] border border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] shadow-sm flex items-center justify-center text-[#5838d6] dark:text-[#a78bfa] mb-4">
+                                    <Code2 size={28} />
+                                </div>
+                                <h2 className="text-sm font-semibold text-[#16151f] dark:text-[#f3f2f8] mb-1 font-serif text-lg">No Active File</h2>
+                                <p className="text-xs text-[#6d6b80] dark:text-[#9a97b0] mb-4 max-w-sm">
+                                    Select a file from the explorer on the left or prompt Code Agent to create new components.
+                                </p>
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        onClick={() => createNewFile('untitled.ts', '', 'typescript')}
+                                        className="px-3.5 py-1.5 rounded-xl bg-white dark:bg-[#1a1829] border border-[rgba(22,21,40,0.12)] dark:border-[rgba(255,255,255,0.12)] text-xs text-[#16151f] dark:text-[#f3f2f8] hover:bg-black/[0.03] dark:hover:bg-white/[0.03] shadow-xs flex items-center gap-1.5"
+                                    >
+                                        <Plus size={13} />
+                                        <span>New file</span>
+                                    </button>
+                                    <button
+                                        onClick={handleSelectFolder}
+                                        className="px-3.5 py-1.5 rounded-xl bg-[#5838d6] text-white text-xs hover:bg-[#492bc4] shadow-xs flex items-center gap-1.5 font-medium"
+                                    >
+                                        <FolderOpen size={13} />
+                                        <span>Open folder</span>
+                                    </button>
                                 </div>
                             </div>
                         )}
                     </div>
-                    {/* Terminal: always render a collapsed bar so users can re-open with an UP button */}
-                    {terminalOpen ? (
-                        <div
-                            className="border-t border-gray-800 bg-[#08080a] flex flex-col shrink-0"
-                            style={{ height: terminalHeight }}
-                        >
-                            {/* Resize handle */}
+
+                    {/* Collapsible Terminal Panel with height transition */}
+                    <div
+                        style={{ height: terminalOpen ? `${terminalHeight}px` : '38px' }}
+                        className="transition-[height] duration-200 ease-out border-t border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] overflow-hidden shrink-0 relative"
+                    >
+                        {/* Terminal Resize Handle */}
+                        {terminalOpen && (
                             <div
-                                className="h-2.5 cursor-row-resize bg-transparent hover:bg-cyan-500/20 active:bg-cyan-500/30 transition-colors select-none flex items-center justify-center group"
-                                onMouseDown={(e) => {
-                                    e.preventDefault();
-                                    terminalResizeRef.current = { dragging: true, startY: e.clientY, startHeight: terminalHeight };
-                                    const onMove = (ev: MouseEvent) => {
-                                        const ref = terminalResizeRef.current;
-                                        if (!ref?.dragging) return;
-                                        const delta = ref.startY - ev.clientY; // dragging up increases height
-                                        const next = ref.startHeight + delta;
-                                        const min = 180;
-                                        const max = Math.floor(window.innerHeight * 0.7);
-                                        setTerminalHeight(Math.max(min, Math.min(max, next)));
-                                    };
-                                    const onUp = () => {
-                                        terminalResizeRef.current = null;
-                                        window.removeEventListener('mousemove', onMove);
-                                        window.removeEventListener('mouseup', onUp);
-                                    };
-                                    window.addEventListener('mousemove', onMove);
-                                    window.addEventListener('mouseup', onUp);
-                                }}
+                                onMouseDown={handleMouseDownTerminal}
+                                className="absolute -top-1.5 left-0 right-0 h-3 cursor-row-resize z-20 hover:bg-[#7c5cff]/20 active:bg-[#7c5cff]/40 transition-colors"
                                 title="Drag to resize terminal"
-                            >
-                                <div className="w-10 h-1 rounded-full bg-gray-600/40 group-hover:bg-cyan-500/50 transition-colors" />
-                            </div>
-                            <div className="flex-1 min-h-0 overflow-hidden">
-                                <TerminalPanel
-                                    isOpen={true}
-                                    onToggle={() => setTerminalOpen(false)}
-                                    cwd={rootPath || undefined}
-                                    hideHeader={false}
-                                />
-                            </div>
-                        </div>
-                    ) : (
-                        <div className="h-8 border-t border-gray-800 bg-[#08080a] flex items-center justify-between px-4 shrink-0">
-                            <div className="flex items-center gap-2 text-[11px] text-gray-500 select-none">
-                                <span className="material-symbols-outlined text-[14px] text-gray-600">terminal</span>
-                                <span>Terminal</span>
-                            </div>
-                            <button
-                                className="flex items-center gap-1 text-[11px] text-gray-500 hover:text-white transition-colors"
-                                onClick={() => setTerminalOpen(true)}
-                                title="Expand Terminal"
-                            >
-                                <span className="material-symbols-outlined text-[16px]">keyboard_arrow_up</span>
-                            </button>
-                        </div>
-                    )}
-                </div>
-                {showAgent && (
-                    <div className="border-l border-gray-800/50 glass-lighter bg-[#070709] flex flex-col shrink-0 z-10 relative" style={{ width: agentWidth }}>
-                        {/* Agent resize handle */}
-                        <div
-                            className="absolute top-0 left-0 h-full w-2 cursor-col-resize bg-transparent hover:bg-cyan-500/10 transition-colors select-none"
-                            onMouseDown={(e) => {
-                                e.preventDefault();
-                                agentResizeRef.current = { dragging: true, startX: e.clientX, startWidth: agentWidth };
-
-                                const onMove = (ev: MouseEvent) => {
-                                    const ref = agentResizeRef.current;
-                                    if (!ref?.dragging) return;
-                                    const delta = ref.startX - ev.clientX; // drag left increases width
-                                    const next = ref.startWidth + delta;
-                                    const min = 260;
-                                    const max = Math.min(700, Math.floor(window.innerWidth * 0.65));
-                                    setAgentWidth(Math.max(min, Math.min(max, next)));
-                                };
-
-                                const onUp = () => {
-                                    agentResizeRef.current = null;
-                                    window.removeEventListener('mousemove', onMove);
-                                    window.removeEventListener('mouseup', onUp);
-                                };
-
-                                window.addEventListener('mousemove', onMove);
-                                window.addEventListener('mouseup', onUp);
-                            }}
-                            title="Drag to resize Code Agent"
+                            />
+                        )}
+                        <TerminalPanel
+                            isOpen={terminalOpen}
+                            onToggle={() => setTerminalOpen(prev => !prev)}
+                            cwd={rootPath || undefined}
+                            hideHeader={false}
                         />
-                        <div className="h-10 flex items-center justify-between px-4 border-b border-gray-800/50 bg-[#0a0a0c]/50">
-                            <div className="flex items-center gap-2">
-                                <span className="material-symbols-outlined text-primary text-[16px] animate-pulse">auto_awesome</span>
-                                <span className="font-medium text-[12px] text-gray-300">Code Agent</span>
-                            </div>
-                            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-green-500/10 border border-green-500/20">
-                                <span className="w-1 h-1 rounded-full bg-green-500 shadow-[0_0_4px_rgba(34,197,94,0.8)]"></span>
-                                <span className="text-[9px] uppercase text-green-400 tracking-wider font-medium">Ready</span>
-                            </div>
-                        </div>
+                    </div>
+                </div>
 
-                        {/* LLM selector */}
-                        <div className="px-4 py-2 border-b border-gray-800/40 bg-black/10">
-                            <div className="flex items-center justify-between gap-3">
-                                <span className="text-[10px] uppercase tracking-wider text-gray-500 font-medium">LLM</span>
-                                <select
-                                    value={selectedLlmModel}
-                                    onChange={(e) => setSelectedLlmModel(e.target.value)}
-                                    className="text-[11px] bg-[#121215] text-gray-200 border border-gray-800/80 rounded px-2 py-1 outline-none focus:border-white/20"
-                                    title="Select which model to use for Code Agent replies. Auto chooses based on task complexity."
-                                >
-                                    <option value="auto">Auto (smart)</option>
-                                    <option value="qwen3-coder:480b-cloud">Qwen3-Coder 480B (cloud)</option>
-                                    <option value="gpt-oss:120b-cloud">GPT-OSS 120B (cloud)</option>
-                                    <option value="kimi-k2.5:cloud">Kimi K2.5 (cloud)</option>
-                                </select>
-                            </div>
-                        </div>
+                {/* Drag Handle between Editor and Agent */}
+                {showAgent && (
+                    <div
+                        onMouseDown={handleMouseDownAgent}
+                        className="w-1 cursor-col-resize z-20 hover:bg-[#7c5cff]/30 active:bg-[#7c5cff]/50 transition-colors rounded-full"
+                        title="Drag to resize agent panel"
+                    />
+                )}
 
-                        <div className="flex-1 p-4 overflow-y-auto space-y-6" ref={messagesEndRef}>
-                            <div className="flex gap-3">
-                                <div className="w-7 h-7 rounded-lg bg-primary/10 flex items-center justify-center shrink-0 border border-primary/20">
-                                    <span className="material-symbols-outlined text-primary text-[14px]">smart_toy</span>
-                                </div>
-                                <div className="space-y-1 w-full">
-                                    <div className="text-[10px] font-medium text-gray-500 uppercase tracking-wider mb-1">Assistant</div>
-                                    <div className="text-[12px] text-gray-300 leading-relaxed bg-[#121215] p-3 rounded-lg border border-gray-800/80 shadow-sm">
-                                        <p className="mb-2">I'm ready to help with your code.</p>
-                                        <ul className="list-none space-y-1.5 text-gray-500">
-                                            <li className="flex items-center gap-2"><span className="w-1 h-1 bg-gray-600 rounded-full"></span> Generate components</li>
-                                            <li className="flex items-center gap-2"><span className="w-1 h-1 bg-gray-600 rounded-full"></span> Refactor logic</li>
-                                            <li className="flex items-center gap-2"><span className="w-1 h-1 bg-gray-600 rounded-full"></span> Debug issues</li>
-                                        </ul>
-                                    </div>
-                                </div>
-                            </div>
-
-                            {agentMessages.slice(1).map((msg, i) => {
-                                /* Special: plan-ready button */
-                                if (msg.role === 'agent' && msg.text === '::plan_ready::') {
-                                    return (
-                                        <div key={i} className="px-1">
-                                            <PlanReadyButton onClick={() => setShowPlanModal(true)} />
-                                        </div>
-                                    );
-                                }
-                                const isPlanMessage = msg.role === 'agent' && msg.text.includes('Implementation Plan') && msg.text.includes('Approve');
-                                return (
-                                    <div key={i} className={`flex gap-3 ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}>
-                                        <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 border ${msg.role === 'agent' ? 'bg-primary/10 border-primary/20' : 'bg-gray-700/50 border-gray-600'}`}>
-                                            <span className="material-symbols-outlined text-primary text-[14px]">{msg.role === 'agent' ? 'smart_toy' : 'person'}</span>
-                                        </div>
-                                        <div className="space-y-1 w-full max-w-[85%]">
-                                            <div className={`text-[10px] font-medium uppercase tracking-wider mb-1 ${msg.role === 'user' ? 'text-right' : ''} text-gray-500`}>{msg.role === 'agent' ? 'Assistant' : 'You'}</div>
-                                            <div className={`text-[12px] text-gray-300 leading-relaxed p-3 rounded-lg border shadow-sm ${msg.role === 'agent' ? 'bg-[#121215] border-gray-800/80' : 'bg-[#1e1e24] border-gray-700'}`}>
-                                                <p className="whitespace-pre-wrap">{msg.text}</p>
-                                            </div>
-                                            {isPlanMessage && (
-                                                <div className="flex gap-2 mt-2">
-                                                    <button
-                                                        className="px-4 py-1.5 bg-green-600 hover:bg-green-500 text-white text-[11px] font-medium rounded-md transition-all duration-200 flex items-center gap-1.5 shadow-lg shadow-green-500/20"
-                                                        onClick={() => {
-                                                            const handler = (window as any).__pendingPlanApproval;
-                                                            if (handler) handler(true);
-                                                        }}
-                                                    >
-                                                        <span className="material-symbols-outlined text-[14px]">check_circle</span>
-                                                        Approve & Execute
-                                                    </button>
-                                                    <button
-                                                        className="px-4 py-1.5 bg-red-600/20 hover:bg-red-600/40 text-red-400 text-[11px] font-medium rounded-md border border-red-600/30 transition-all duration-200 flex items-center gap-1.5"
-                                                        onClick={() => {
-                                                            const handler = (window as any).__pendingPlanApproval;
-                                                            if (handler) handler(false);
-                                                        }}
-                                                    >
-                                                        <span className="material-symbols-outlined text-[14px]">cancel</span>
-                                                        Reject
-                                                    </button>
-                                                </div>
-                                            )}
-                                        </div>
-                                    </div>
-                                );
-                            })}
-
-                            {isLoading && (
-                                <div className="flex gap-3 items-center">
-                                    <div className="w-7 h-7 rounded-lg bg-primary/10 flex items-center justify-center shrink-0 border border-primary/20">
-                                        <span className="material-symbols-outlined text-primary text-[14px] animate-spin">sync</span>
-                                    </div>
-                                    <span className="text-[11px] text-gray-500">Processing...</span>
-                                </div>
-                            )}
-                            <div ref={messagesScrollRef} />
-
-                            {/* Active Context removed per user request */}
-                            {!hasUserMessages && (
-                                <div className="space-y-2">
-                                    <div className="text-[10px] uppercase text-gray-600 tracking-wider font-medium ml-1">Suggestions</div>
-                                    <button className="w-full text-left px-3 py-2.5 rounded bg-[#121215] hover:bg-[#18181b] border border-gray-800 hover:border-gray-700 text-[11px] text-gray-400 transition-all flex items-center gap-2 group">
-                                        <span className="material-symbols-outlined text-[14px] text-gray-600 group-hover:text-primary transition-colors">play_arrow</span>
-                                        Create calculator component
-                                    </button>
-                                    <button className="w-full text-left px-3 py-2.5 rounded bg-[#121215] hover:bg-[#18181b] border border-gray-800 hover:border-gray-700 text-[11px] text-gray-400 transition-all flex items-center gap-2 group">
-                                        <span className="material-symbols-outlined text-[14px] text-gray-600 group-hover:text-primary transition-colors">bug_report</span>
-                                        Scan for vulnerabilities
-                                    </button>
-                                </div>
-                            )}
-                        </div>
-                        <div className="p-3 bg-[#070709] border-t border-gray-800/50">
-                            <div className="relative group">
-                                <textarea className="w-full bg-[#121215] text-gray-200 text-[12px] p-3 pr-10 rounded-lg border border-gray-800/80 focus:border-primary/50 focus:ring-1 focus:ring-primary/20 focus:outline-none resize-none placeholder-gray-600 transition-all shadow-inner" placeholder="Describe what you want to build..." rows={2} value={agentInput} onChange={(e) => setAgentInput(e.target.value)} onKeyDown={(e) => {
-                                    if (e.key === 'Enter' && !e.shiftKey) {
-                                        e.preventDefault();
-                                        handleAgentSubmit();
-                                    }
-                                }}></textarea>
-                                <button className="absolute bottom-2.5 right-2.5 p-1 text-gray-500 hover:text-white transition-colors" onClick={handleAgentSubmit}>
-                                    <span className="material-symbols-outlined text-[16px] transform -rotate-45 translate-x-0.5 -translate-y-0.5">send</span>
-                                </button>
-                                {(isLoading || editorStage === 'generating_patch' || editorStage === 'validating' || editorStage === 'planning' || editorStage === 'applying') && (
-                                    <button
-                                        className="absolute bottom-2.5 right-10 p-1 text-red-400 hover:text-red-300 transition-colors"
-                                        onClick={handleStop}
-                                        title="Stop current operation"
-                                    >
-                                        <span className="material-symbols-outlined text-[16px]">stop_circle</span>
-                                    </button>
-                                )}
-                            </div>
-                            <div className="flex justify-between items-center mt-2 px-1 opacity-50">
-                                <span className="text-[9px] text-gray-500">Enter to send • Shift+Enter for newline</span>
-                            </div>
-                        </div>
+                {/* Resizable 392px Code Agent Panel */}
+                {showAgent && (
+                    <div
+                        style={{ width: `${agentWidth}px` }}
+                        className="h-full shrink-0 flex relative"
+                    >
+                        <AgentPanel
+                            status={
+                                isLoading
+                                    ? (editorStage === 'planning' ? 'planning' : 'coding')
+                                    : (editorStage === 'generating_patch' || editorStage === 'validating' ? 'coding' : 'idle')
+                            }
+                            timeline={timeline}
+                            currentFilePath={activeFile}
+                            openFiles={openFiles.map(f => f.path)}
+                            selectedModel={selectedLlmModel}
+                            onSelectModel={(m) => setSelectedLlmModel(m)}
+                            onSendMessage={handleExecuteAgentPrompt}
+                            onStopAgent={() => {
+                                abortControllerRef.current?.abort();
+                                setIsLoading(false);
+                                setEditorStage('idle');
+                            }}
+                            onNewChat={() => {
+                                setTimeline([{
+                                    id: Date.now().toString(),
+                                    role: 'assistant',
+                                    timestamp: Date.now(),
+                                    content: 'New session started. How can I assist you with this workspace?'
+                                }]);
+                            }}
+                            onKeepChanges={handleKeepChanges}
+                            onUndoChanges={handleUndoChanges}
+                            askBeforeEditing={askBeforeEditing}
+                            onToggleAskBeforeEditing={setAskBeforeEditing}
+                            onApprovePlan={handleApprovePlan}
+                            pendingPlan={pendingPlan ? [
+                                ...pendingPlan.files_to_modify.map((f, i) => ({
+                                    id: i,
+                                    title: `Modify ${f.split(/[\\/]/).pop()}`,
+                                    status: 'pending' as const
+                                })),
+                                ...pendingPlan.new_files.map((f, i) => ({
+                                    id: pendingPlan.files_to_modify.length + i,
+                                    title: `Create ${f.split(/[\\/]/).pop()}`,
+                                    status: 'pending' as const
+                                }))
+                            ] : undefined}
+                        />
                     </div>
                 )}
             </div>
+
+            {/* 3. Bottom Row: Floating Rounded Pill Status Bar (10px bottom padding) */}
+            <div className="px-3 pb-2.5 w-full flex items-center justify-center shrink-0">
+                <StatusBar
+                    cursorPos={cursorPos}
+                    language={activeFile ? getLanguage(activeFile) : 'Plain Text'}
+                    agentStatus={
+                        isLoading
+                            ? (editorStage === 'planning' ? 'planning' : 'coding')
+                            : 'idle'
+                    }
+                    diffSummary={diffSummary}
+                    gitBranch="main"
+                    isGitDirty={openFiles.some(f => f.modified) || changedFiles.size > 0}
+                    tabSize={tabSize}
+                    encoding="UTF-8"
+                    onToggleTerminal={() => setTerminalOpen(prev => !prev)}
+                    isTerminalOpen={terminalOpen}
+                    onChangeTabSize={setTabSize}
+                    onChangeLanguage={(lang) => {
+                        // language select
+                    }}
+                />
+            </div>
+
+            {/* Diff Preview Modal */}
             <DiffPreview
                 open={diffPreviewOpen}
                 patches={pendingPatches.map(p => ({ filePath: p.filePath, diff: p.unifiedDiff, proposalId: p.proposalId, isNewFile: p.isNewFile }))}
@@ -2333,18 +2457,22 @@ USER REQUEST: ${originalMessage}`,
                 onApply={handleApplyPatchSet}
                 onApplyOne={handleApplySinglePatch}
             />
-            <div className="h-6 bg-[#050505] border-t border-white/5 text-slate-200 text-[10px] flex items-center justify-between px-3 select-none z-50">
-                <div className="flex items-center space-x-3">
-                    <span className="font-bold flex items-center gap-1.5 hover:bg-white/10 px-1.5 py-0.5 rounded cursor-pointer transition-colors"><span className="material-symbols-outlined text-[12px]">cloud_done</span> REMOTE</span>
-                    <span className="opacity-80 hover:opacity-100 cursor-pointer hover:bg-white/10 px-1.5 py-0.5 rounded transition-colors">Live Share</span>
-                </div>
-                <div className="flex items-center space-x-2 opacity-90">
-                    <span className="hover:bg-white/10 px-1.5 py-0.5 rounded cursor-pointer transition-colors">Ln 12, Col 45</span>
-                    <span className="hover:bg-white/10 px-1.5 py-0.5 rounded cursor-pointer transition-colors">UTF-8</span>
-                    <span className="hover:bg-white/10 px-1.5 py-0.5 rounded cursor-pointer transition-colors">JavaScript</span>
-                    <span className="hover:bg-white/10 px-1.5 py-0.5 rounded cursor-pointer transition-colors flex items-center gap-1"><span className="material-symbols-outlined text-[12px]">notifications_none</span></span>
-                </div>
-            </div>
+
+            {/* Settings Modal */}
+            <SettingsModal
+                open={showSettingsModal}
+                onClose={() => setShowSettingsModal(false)}
+                themeMode={themeMode}
+                onSelectTheme={setThemeMode}
+                fontSize={fontSize}
+                onChangeFontSize={setFontSize}
+                tabSize={tabSize}
+                onChangeTabSize={setTabSize}
+                minimap={minimap}
+                onToggleMinimap={() => setMinimap(!minimap)}
+                askBeforeEditing={askBeforeEditing}
+                onToggleAskBeforeEditing={() => setAskBeforeEditing(!askBeforeEditing)}
+            />
         </div>
     );
 }

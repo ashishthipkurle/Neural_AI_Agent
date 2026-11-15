@@ -1,6 +1,69 @@
+@import '@fontsource/instrument-serif/index.css';
+
+@font-face {
+  font-family: 'Geist';
+  src: url('./assets/fonts/Geist-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('./assets/fonts/GeistMono-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+:root {
+  /* Coding Agent Accent (default in Code Agent): 124 92 255 */
+  --accent-rgb: 124 92 255;
+  --accent-deep-rgb: 88 56 214;
+  --accent-dark-rgb: 88 56 214;
+
+  --color-page: #f5f6fb;
+  --color-text: #16151f;
+  --color-muted: #6d6b80;
+  --color-faint: #8a879c;
+  --color-hairline: rgba(22, 21, 40, 0.10);
+
+  --color-ok: #0f9d74;
+  --color-bad: #e5484d;
+  --color-warn: #d97706;
+
+  --glass-bg: rgba(255, 255, 255, 0.78);
+  --glass-border: rgba(22, 21, 40, 0.10);
+  --glass-shadow: 0 12px 36px -18px rgba(40, 36, 90, 0.22);
+  --code-surface: rgba(255, 255, 255, 0.55);
+
+  color-scheme: light;
+}
+
+.dark {
+  --accent-rgb: 142 114 255;
+  --accent-deep-rgb: 124 92 255;
+  --accent-dark-rgb: 124 92 255;
+
+  --color-page: #0c0b14;
+  --color-text: #f3f2f8;
+  --color-muted: #9a97b0;
+  --color-faint: #6c6984;
+  --color-hairline: rgba(255, 255, 255, 0.10);
+
+  --color-ok: #10b981;
+  --color-bad: #f43f5e;
+  --color-warn: #f59e0b;
+
+  --glass-bg: rgba(20, 19, 32, 0.78);
+  --glass-border: rgba(255, 255, 255, 0.08);
+  --glass-shadow: 0 12px 36px -18px rgba(0, 0, 0, 0.55);
+  --code-surface: rgba(15, 14, 24, 0.55);
+
+  color-scheme: dark;
+}
 
 * {
   margin: 0;
@@ -8,24 +71,154 @@
   box-sizing: border-box;
 }
 
-html, body, #root {
+html,
+body,
+#root {
   height: 100%;
   width: 100%;
   overflow: hidden;
+  background-color: #f5f6fb;
+  color: #16151f;
+  font-family: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
-body {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  background: #0a0f0a;
-  color: #e5e7eb;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+/* Background gradient per specification:
+   background-color #f5f6fb with radial-gradient(120% 90% at 55% 30%, #fff, #eceef6 62%) */
+.neural-bg {
+  background-color: #f5f6fb;
+  background-image: radial-gradient(120% 90% at 55% 30%, #ffffff 0%, #eceef6 62%, #e5e8f2 100%);
 }
 
-/* Custom Scrollbar for Webkit (Chrome, Edge, Safari) */
+/* Electron Window Drag Regions */
+.drag-region {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Glass surface utility */
+.glass-surface {
+  background: rgba(255, 255, 255, 0.76);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(22, 21, 40, 0.10);
+  box-shadow: 0 12px 40px -14px rgba(40, 36, 90, 0.18);
+}
+
+.glass-surface-subtle {
+  background: rgba(255, 255, 255, 0.62);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(22, 21, 40, 0.08);
+}
+
+.glass-surface-strong {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid rgba(22, 21, 40, 0.12);
+  box-shadow: 0 16px 44px -12px rgba(40, 36, 90, 0.22);
+}
+
+/* Neural Floating Glass Card (Specification: 18px radius, blur 18px, hairline 1px) */
+.neural-glass-card {
+  background: var(--glass-bg);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--glass-border);
+  border-radius: 18px;
+  box-shadow: var(--glass-shadow);
+}
+
+/* Active tab top bar: 2px accent-deep inset */
+.neural-tab-active {
+  background: rgba(255, 255, 255, 0.95);
+  box-shadow: inset 0 2px 0 0 rgb(var(--accent-deep-rgb));
+}
+.dark .neural-tab-active {
+  background: rgba(28, 26, 44, 0.95);
+  box-shadow: inset 0 2px 0 0 rgb(var(--accent-rgb));
+}
+
+/* Active list / explorer row */
+.neural-row-active {
+  background: rgba(124, 92, 255, 0.14);
+  color: rgb(var(--accent-deep-rgb));
+}
+
+/* Entrance rise animation (.7s cubic-bezier(.2, .7, .2, 1)) */
+@keyframes panel-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-panel-rise {
+  animation: panel-rise 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+/* Animated Conic Border Container */
+@keyframes spin-conic {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+.conic-border-glow {
+  position: relative;
+  border-radius: 9999px;
+  padding: 1.5px;
+  overflow: hidden;
+  background: rgba(22, 21, 40, 0.10);
+}
+
+.conic-border-glow.active::before {
+  content: '';
+  position: absolute;
+  top: -150%;
+  left: -150%;
+  width: 400%;
+  height: 400%;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    rgb(var(--accent-rgb)) 90deg,
+    rgb(104, 68, 214) 180deg,
+    rgb(var(--accent-rgb)) 270deg,
+    transparent 360deg
+  );
+  animation: spin-conic 3.5s linear infinite;
+}
+
+.conic-border-glow.listening::before {
+  content: '';
+  position: absolute;
+  top: -150%;
+  left: -150%;
+  width: 400%;
+  height: 400%;
+  background: conic-gradient(
+    from 0deg,
+    rgb(var(--accent-rgb)) 0deg,
+    rgb(104, 68, 214) 120deg,
+    rgb(var(--accent-rgb)) 240deg,
+    rgb(104, 68, 214) 360deg
+  );
+  animation: spin-conic 2s linear infinite;
+}
+
+/* Custom Subtle Scrollbar */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
@@ -33,10 +226,81 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(6, 182, 212, 0.3); /* cyan-500/30 */
+  background: rgba(22, 21, 40, 0.12);
   border-radius: 10px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(6, 182, 212, 0.6); /* cyan-500/60 */
+  background: rgba(22, 21, 40, 0.24);
+}
+
+/* Accessibility Focus Rings */
+:focus-visible {
+  outline: 2px solid rgb(var(--accent-rgb));
+  outline-offset: 2px;
+}
+
+/* Markdown prose in reply cards */
+.markdown-body {
+  font-family: 'Geist', sans-serif;
+  color: #16151f;
+  line-height: 1.6;
+}
+
+.markdown-body p {
+  margin-bottom: 0.5rem;
+}
+
+.markdown-body p:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body code {
+  font-family: 'Geist Mono', monospace;
+  background: rgba(22, 21, 40, 0.06);
+  padding: 0.15rem 0.35rem;
+  border-radius: 4px;
+  font-size: 0.85em;
+  color: rgb(var(--accent-dark-rgb));
+}
+
+.markdown-body pre {
+  margin: 0.5rem 0;
+  padding: 0.75rem;
+  background: rgba(22, 21, 40, 0.04);
+  border: 1px solid rgba(22, 21, 40, 0.08);
+  border-radius: 10px;
+  overflow-x: auto;
+}
+
+.markdown-body pre code {
+  background: transparent;
+  padding: 0;
+  color: #16151f;
+}
+
+/* Reduced motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Monaco Light Theme Diff Markers */
+.monaco-diff-added {
+  background-color: rgba(15, 157, 116, 0.12) !important;
+  border-left: 3px solid #0f9d74 !important;
+}
+
+.monaco-diff-modified {
+  background-color: rgba(217, 119, 6, 0.12) !important;
+  border-left: 3px solid #d97706 !important;
+}
+
+.monaco-diff-deleted-gutter {
+  color: #e5484d !important;
+  font-weight: bold;
 }

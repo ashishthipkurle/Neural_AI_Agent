@@ -100,7 +100,7 @@ export class TerminalWebSocketServer {
                 }
             })
 
-            ws.on('error', (err) => {
+            ws.on('error', (err: any) => {
                 console.error('Terminal WebSocket error:', err)
             })
         })
