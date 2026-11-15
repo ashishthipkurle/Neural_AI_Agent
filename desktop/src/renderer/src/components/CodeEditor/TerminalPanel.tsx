@@ -186,10 +186,14 @@ export default function TerminalPanel({
 
     // Save tabs to localStorage
     useEffect(() => {
-        const tabData = tabs.map(({ id, name, shell, cwd, aiWritable }) => ({
-            id, name, shell, cwd, aiWritable
-        }));
-        localStorage.setItem("terminal-tabs", JSON.stringify(tabData));
+        try {
+            const tabData = tabs.map(({ id, name, shell, cwd, aiWritable }) => ({
+                id, name, shell, cwd, aiWritable
+            }));
+            localStorage.setItem("terminal-tabs", JSON.stringify(tabData));
+        } catch (e) {
+            console.warn('[terminal] Failed to save terminal tabs to localStorage:', e);
+        }
     }, [tabs]);
 
     /* ========================= CLOSE TAB ========================= */

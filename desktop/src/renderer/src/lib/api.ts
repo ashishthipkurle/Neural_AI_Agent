@@ -56,6 +56,12 @@ const webAPI: Partial<ElectronAPI> = {
             { id: 'npm:test', name: 'npm run test', command: 'npm run test', source: 'npm' }
         ]
     },
+    extensions: {
+        list: async () => [],
+        install: async () => ({ success: true }),
+        uninstall: async () => ({ success: true }),
+        toggle: async () => ({ success: true })
+    },
     agent: {
         sendCommand: async () => { },
         onResponse: () => { },

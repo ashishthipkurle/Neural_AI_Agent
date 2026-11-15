@@ -14,6 +14,7 @@ import { registerGitHandlers } from './ipc/git.ipc'
 import { registerTasksHandlers } from './ipc/tasks.ipc'
 import { registerAgentHandlers } from './ipc/agent.ipc'
 import { registerSystemHandlers } from './ipc/system.ipc'
+import { registerExtensionsHandlers } from './ipc/extensions.ipc'
 
 console.log('DEBUG: Main process starting...')
 
@@ -266,6 +267,7 @@ app.whenReady().then(() => {
     registerTasksHandlers(ipcMain)
     registerAgentHandlers(ipcMain, mainWindow)
     registerSystemHandlers(ipcMain, mainWindow)
+    registerExtensionsHandlers(ipcMain)
 
     app.on('activate', function () {
         if (BrowserWindow.getAllWindows().length === 0) createWindow()

@@ -117,6 +117,18 @@ const tasksAPI = {
         ipcRenderer.invoke('tasks:detect', rootPath)
 }
 
+// Extensions API
+const extensionsAPI = {
+    list: (workspaceRoot?: string) =>
+        ipcRenderer.invoke('extensions:list', workspaceRoot),
+    install: (extensionId: string) =>
+        ipcRenderer.invoke('extensions:install', extensionId),
+    uninstall: (extensionId: string) =>
+        ipcRenderer.invoke('extensions:uninstall', extensionId),
+    toggle: (params: { extensionId: string; enabled: boolean }) =>
+        ipcRenderer.invoke('extensions:toggle', params)
+}
+
 // System API
 const systemAPI = {
     runCommand: (cmd: string): Promise<{ approved: boolean; output?: string; error?: string }> =>
@@ -164,6 +176,7 @@ if (process.contextIsolated) {
             fs: fsAPI,
             git: gitAPI,
             tasks: tasksAPI,
+            extensions: extensionsAPI,
             agent: agentAPI,
             system: systemAPI,
             menu: menuAPI,
@@ -173,6 +186,7 @@ if (process.contextIsolated) {
             fs: fsAPI,
             git: gitAPI,
             tasks: tasksAPI,
+            extensions: extensionsAPI,
             agent: agentAPI,
             system: systemAPI,
             menu: menuAPI,
@@ -186,7 +200,7 @@ if (process.contextIsolated) {
     // @ts-ignore
     window.terminalAPI = terminalAPI
     // @ts-ignore
-    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
+    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, extensions: extensionsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
     // @ts-ignore
-    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI }
+    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, extensions: extensionsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI }
 }

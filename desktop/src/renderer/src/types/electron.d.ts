@@ -52,6 +52,27 @@ export interface DetectedTask {
     description?: string
 }
 
+export interface ExtensionItem {
+    id: string
+    name: string
+    displayName: string
+    publisher: string
+    version: string
+    description: string
+    icon?: string
+    installed: boolean
+    enabled: boolean
+    downloads: number
+    rating: number
+    category: string
+    contributes?: {
+        commands?: Array<{ command: string; title: string; category?: string }>
+        themes?: Array<{ label: string; uiTheme: string; path: string }>
+        snippets?: Array<{ language: string; path: string }>
+        languages?: Array<{ id: string; extensions: string[]; aliases?: string[] }>
+    }
+}
+
 export interface ElectronAPI {
     terminal: {
         create: (data: { id: string; cwd: string; shell: string }) => Promise<any>
@@ -132,6 +153,12 @@ export interface ElectronAPI {
     tasks?: {
         detect: (rootPath: string) => Promise<DetectedTask[]>
     }
+    extensions?: {
+        list: (workspaceRoot?: string) => Promise<ExtensionItem[]>
+        install: (extensionId: string) => Promise<{ success: boolean }>
+        uninstall: (extensionId: string) => Promise<{ success: boolean }>
+        toggle: (params: { extensionId: string; enabled: boolean }) => Promise<{ success: boolean }>
+    }
     agent: {
         sendCommand: (text: string, context?: string) => Promise<void>
         onResponse: (callback: (chunk: string, done: boolean) => void) => void
@@ -164,6 +191,7 @@ declare global {
             fs: ElectronAPI['fs']
             git: ElectronAPI['git']
             tasks?: ElectronAPI['tasks']
+            extensions?: ElectronAPI['extensions']
             agent: ElectronAPI['agent']
             system: ElectronAPI['system']
             menu: ElectronAPI['menu']

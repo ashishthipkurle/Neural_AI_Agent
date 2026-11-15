@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { X, FolderOpen, ChevronRight, ChevronDown, FileText, Folder, Send, Sparkles, Code2, Wand2, Plus, FilePlus, Save, Copy, Scissors, Clipboard, RotateCcw, RotateCw, Eye, EyeOff, Terminal, Settings } from 'lucide-react';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 import TerminalPanel from './TerminalPanel';
@@ -80,6 +80,21 @@ const getLanguage = (filename: string): string => {
     return langMap[ext] || 'plaintext';
 };
 
+// Safe localStorage helper to prevent QuotaExceededError crashes
+function safeSetLocalStorage(key: string, value: string): void {
+    try {
+        localStorage.setItem(key, value);
+    } catch (e: any) {
+        console.warn(`[storage] Failed to save key "${key}" to localStorage:`, e?.message || e);
+        if (e?.name === 'QuotaExceededError' || e?.code === 22) {
+            try {
+                // If quota is exceeded, clear bulky legacy session keys to immediately reclaim storage quota
+                localStorage.removeItem('codeEditorSession');
+            } catch {}
+        }
+    }
+}
+
 export default function CodeEditorView({ onClose, initialProjectPath = null }: CodeEditorViewProps) {
     const [rootPath, setRootPath] = useState<string | null>(null);
     const [fileTree, setFileTree] = useState<FileNode[]>([]);
@@ -133,6 +148,24 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
     const abortControllerRef = useRef<AbortController | null>(null);
 
     const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'search' | 'git' | 'extensions'>('explorer');
+    const [installedExtensions, setInstalledExtensions] = useState<any[]>([]);
+
+    const refreshExtensions = useCallback(async () => {
+        try {
+            if (api?.extensions?.list) {
+                const list = await api.extensions.list(rootPath || undefined);
+                if (Array.isArray(list)) {
+                    setInstalledExtensions(list.filter((e: any) => e.installed && e.enabled));
+                }
+            }
+        } catch (err) {
+            console.warn('[extensions] Failed to query extensions:', err);
+        }
+    }, [rootPath]);
+
+    useEffect(() => {
+        refreshExtensions();
+    }, [refreshExtensions]);
     const [gitBranch, setGitBranch] = useState<string>('main');
     const [gitSyncCounts, setGitSyncCounts] = useState<{ ahead: number; behind: number }>({ ahead: 0, behind: 0 });
     const [isGitDirty, setIsGitDirty] = useState<boolean>(false);
@@ -168,19 +201,19 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
             document.documentElement.classList.remove('dark');
             document.body.classList.remove('dark');
         }
-        localStorage.setItem('neural_code_theme', themeMode);
+        safeSetLocalStorage('neural_code_theme', themeMode);
     }, [themeMode]);
 
     useEffect(() => {
-        localStorage.setItem('neural_code_font_size', String(fontSize));
+        safeSetLocalStorage('neural_code_font_size', String(fontSize));
     }, [fontSize]);
 
     useEffect(() => {
-        localStorage.setItem('neural_code_tab_size', String(tabSize));
+        safeSetLocalStorage('neural_code_tab_size', String(tabSize));
     }, [tabSize]);
 
     useEffect(() => {
-        localStorage.setItem('neural_code_minimap', String(minimap));
+        safeSetLocalStorage('neural_code_minimap', String(minimap));
     }, [minimap]);
 
     useEffect(() => {
@@ -188,15 +221,15 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
             if (isDraggingSidebar) {
                 const newW = Math.max(180, Math.min(450, e.clientX - 68));
                 setSidebarWidth(newW);
-                localStorage.setItem('neural_code_sidebar_width', newW.toString());
+                safeSetLocalStorage('neural_code_sidebar_width', newW.toString());
             } else if (isDraggingAgent) {
                 const newW = Math.max(300, Math.min(600, window.innerWidth - e.clientX - 12));
                 setAgentWidth(newW);
-                localStorage.setItem('neural_code_agent_width', newW.toString());
+                safeSetLocalStorage('neural_code_agent_width', newW.toString());
             } else if (isDraggingTerminal) {
                 const newH = Math.max(100, Math.min(500, window.innerHeight - e.clientY - 42));
                 setTerminalHeight(newH);
-                localStorage.setItem('neural_code_terminal_height', newH.toString());
+                safeSetLocalStorage('neural_code_terminal_height', newH.toString());
             }
         };
 
@@ -242,19 +275,19 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
     const agentResizeRef = useRef<{ dragging: boolean; startX: number; startWidth: number } | null>(null);
 
     useEffect(() => {
-        localStorage.setItem('obsidian_terminal_height', String(terminalHeight));
+        safeSetLocalStorage('obsidian_terminal_height', String(terminalHeight));
     }, [terminalHeight]);
 
     useEffect(() => {
-        localStorage.setItem('codeAgent_llm_model', selectedLlmModel);
+        safeSetLocalStorage('codeAgent_llm_model', selectedLlmModel);
     }, [selectedLlmModel]);
 
     useEffect(() => {
-        localStorage.setItem('obsidian_sidebar_width', String(sidebarWidth));
+        safeSetLocalStorage('obsidian_sidebar_width', String(sidebarWidth));
     }, [sidebarWidth]);
 
     useEffect(() => {
-        localStorage.setItem('obsidian_agent_width', String(agentWidth));
+        safeSetLocalStorage('obsidian_agent_width', String(agentWidth));
     }, [agentWidth]);
 
     // Derived state
@@ -453,7 +486,7 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
         try {
             const historyKey = getProjectHistoryKey(projectPath);
             // Keep last 50 messages per project
-            localStorage.setItem(historyKey, JSON.stringify(messages.slice(-50)));
+            safeSetLocalStorage(historyKey, JSON.stringify(messages.slice(-50)));
         } catch (e) {
             console.error('Failed to save project history:', e);
         }
@@ -463,19 +496,36 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
     useEffect(() => {
         let sessionLoaded = false;
         try {
+            // Self-healing: if legacy session is bulky (> 50KB), remove it to free up quota
+            const rawSession = localStorage.getItem('codeEditorSession');
+            if (rawSession && rawSession.length > 50000) {
+                console.warn('[session] Detected bloated legacy session in localStorage, evicting to recover quota...');
+                localStorage.removeItem('codeEditorSession');
+            }
+
             const savedSession = localStorage.getItem('codeEditorSession');
             if (savedSession) {
                 const session = JSON.parse(savedSession);
-                if (session.openFiles) setOpenFiles(session.openFiles);
-                if (session.activeFile) setActiveFile(session.activeFile);
+                if (session.openFiles && Array.isArray(session.openFiles)) {
+                    const sanitizedFiles: OpenFile[] = session.openFiles.map((f: any) => ({
+                        name: f.name || (f.path ? f.path.split(/[\/\\]/).pop() : 'untitled'),
+                        path: f.path || '',
+                        content: typeof f.content === 'string' && f.content.length < 50000 ? f.content : '',
+                        language: f.language || getLanguage(f.name || f.path || ''),
+                        modified: false
+                    }));
+                    setOpenFiles(sanitizedFiles);
+                }
+                if (session.activeFile) {
+                    setActiveFile(typeof session.activeFile === 'string' ? session.activeFile : session.activeFile.path);
+                }
                 if (session.rootPath) {
                     setRootPath(session.rootPath);
                     // Load project-specific agent history
                     loadProjectHistory(session.rootPath);
-                    // Note: rootHandleRef is NOT restored - user needs to reconnect
                     console.log('⚠️ Session restored but folder handle lost. User needs to re-select folder for file operations.');
                 }
-                if (session.fileTree && session.fileTree.length > 0) {
+                if (session.fileTree && session.fileTree.length > 0 && session.fileTree.length < 500) {
                     setFileTree(session.fileTree);
                     sessionLoaded = true;
                 }
@@ -483,6 +533,9 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
             }
         } catch (e) {
             console.error('Failed to restore session:', e);
+            try {
+                localStorage.removeItem('codeEditorSession');
+            } catch {}
         }
 
         // Prefer explicit project path from parent for newly generated projects
@@ -549,22 +602,28 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
         }
     };
 
-    // Save session to localStorage when state changes
+    // Save session to localStorage when state changes (lightweight metadata only - never store full file contents or full fileTree)
     useEffect(() => {
-        const session = {
-            openFiles,
-            activeFile,
-            rootPath,
-            fileTree
-            // Note: agentMessages now saved per-project separately
-        };
-        localStorage.setItem('codeEditorSession', JSON.stringify(session));
+        try {
+            const session = {
+                openFiles: openFiles.map(f => ({
+                    name: f.name,
+                    path: f.path,
+                    language: f.language
+                })),
+                activeFile,
+                rootPath
+            };
+            safeSetLocalStorage('codeEditorSession', JSON.stringify(session));
 
-        // Save agent history for current project
-        if (rootPath) {
-            saveProjectHistory(rootPath, agentMessages);
+            // Save agent history for current project
+            if (rootPath) {
+                saveProjectHistory(rootPath, agentMessages);
+            }
+        } catch (e) {
+            console.warn('[session] Failed to persist codeEditorSession:', e);
         }
-    }, [openFiles, activeFile, rootPath, fileTree, agentMessages]);
+    }, [openFiles, activeFile, rootPath, agentMessages]);
 
     useEffect(() => {
         messagesScrollRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1107,16 +1166,17 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
     useEffect(() => {
         if (rootPath && openFiles.length > 0) {
             const paths = openFiles.map(f => f.path);
-            localStorage.setItem(`neural_code_tabs_${rootPath}`, JSON.stringify(paths));
+            safeSetLocalStorage(`neural_code_tabs_${rootPath}`, JSON.stringify(paths));
         }
     }, [openFiles, rootPath]);
 
     useEffect(() => {
-        localStorage.setItem('neural_code_word_wrap', wordWrap);
+        safeSetLocalStorage('neural_code_word_wrap', wordWrap);
     }, [wordWrap]);
 
     // Command Palette actions
-    const paletteCommands: PaletteCommand[] = React.useMemo(() => [
+    const paletteCommands: PaletteCommand[] = React.useMemo(() => {
+        const baseCmds: PaletteCommand[] = [
         {
             id: 'file:open-folder',
             title: 'Open Folder…',
@@ -1265,7 +1325,29 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
             category: 'Editor',
             action: () => setIsLanguageModalOpen(true)
         }
-    ], [rootPath, activeFile, openFiles, wordWrap, themeMode]);
+        ];
+
+        // Contributed commands from active extensions
+        for (const ext of installedExtensions) {
+            if (ext.contributes?.commands && Array.isArray(ext.contributes.commands)) {
+                for (const cmd of ext.contributes.commands) {
+                    baseCmds.push({
+                        id: `ext:${ext.id}:${cmd.command}`,
+                        title: cmd.title,
+                        category: cmd.category || ext.displayName,
+                        action: () => {
+                            console.log(`[extension] Executed ${cmd.command} (${ext.id})`);
+                            if (cmd.command.toLowerCase().includes('format')) {
+                                editorRef.current?.getAction('editor.action.formatDocument')?.run();
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        return baseCmds;
+    }, [rootPath, activeFile, openFiles, wordWrap, themeMode, installedExtensions]);
 
     // Global keyboard shortcuts
     useEffect(() => {
@@ -2884,7 +2966,10 @@ USER REQUEST: ${originalMessage}`,
                         )}
                         {activeSidebarTab === 'extensions' && (
                             <div className="w-full h-full neural-glass-card overflow-hidden">
-                                <ExtensionsPanel rootPath={rootPath} />
+                                <ExtensionsPanel
+                                    rootPath={rootPath}
+                                    onExtensionStateChanged={refreshExtensions}
+                                />
                             </div>
                         )}
 
