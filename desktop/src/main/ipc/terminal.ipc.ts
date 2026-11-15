@@ -1,40 +1,30 @@
 import { IpcMain, BrowserWindow } from 'electron'
-
-interface PtyManager {
-    create: (shell: 'powershell' | 'cmd', id?: string, cwd?: string) => string
-    write: (id: string, data: string) => void
-    resize: (id: string, cols: number, rows: number) => void
-    dispose: (id: string) => void
-    onData: (id: string, callback: (data: string) => void) => void
-    onExit: (id: string, callback: (code: number) => void) => void
-}
+import { PtyManager, detectAvailableShells } from '../pty/ptyManager'
 
 export function registerTerminalHandlers(
     ipcMain: IpcMain,
     ptyManager: PtyManager,
     mainWindow: BrowserWindow | null
 ): void {
+    ipcMain.removeHandler('terminal:availableShells')
+    ipcMain.handle('terminal:availableShells', async () => {
+        return detectAvailableShells()
+    })
+
     ipcMain.removeHandler('terminal:create')
-    ipcMain.removeHandler('terminal:create')
-    ipcMain.handle('terminal:create', async (_, options: { id: string; shell: 'powershell' | 'cmd'; cwd?: string } | string) => {
-        // Handle both object (new frontend) and string (legacy/test)
-        let shell: 'powershell' | 'cmd' = 'powershell'
+    ipcMain.handle('terminal:create', async (_, options: { id: string; shell: string; cwd?: string } | string) => {
+        let shell = 'powershell'
         let id: string | undefined
         let cwd: string | undefined
 
         if (typeof options === 'string') {
-            shell = options as 'powershell' | 'cmd'
+            shell = options
         } else {
-            shell = options.shell
+            shell = options.shell || 'powershell'
             id = options.id
             cwd = options.cwd
         }
 
-        if (shell !== 'powershell' && shell !== 'cmd') {
-            throw new Error('Invalid shell type')
-        }
-
-        // Pass ID to manager so it matches frontend
         const sessionId = ptyManager.create(shell, id, cwd)
 
         ptyManager.onData(sessionId, (data: string) => {
@@ -52,10 +42,8 @@ export function registerTerminalHandlers(
         return sessionId
     })
 
-    // Add support for terminal:input (matching frontend)
     ipcMain.removeAllListeners('terminal:input')
     ipcMain.on('terminal:input', (_, data: { id: string; data: string } | string, legacyData?: string) => {
-        // Handle object style (invoke) or legacy (id, data) args
         let id: string
         let inputData: string
 

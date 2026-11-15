@@ -1,9 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
-// Terminal API - VS Code-grade terminal with tabs
+// Terminal API - VS Code-grade terminal with tabs & shells
 const terminalAPI = {
-    create: (data: { id: string; cwd: string; shell: 'powershell' | 'cmd' }) =>
+    create: (data: { id: string; cwd: string; shell: string }) =>
         ipcRenderer.invoke('terminal:create', data),
+    getAvailableShells: () =>
+        ipcRenderer.invoke('terminal:availableShells'),
     input: (data: { id: string; data: string }) => {
         ipcRenderer.send('terminal:input', data)
         return Promise.resolve()
@@ -62,6 +64,36 @@ const fsAPI = {
         ipcRenderer.invoke('fs:replaceInFile', filePath, searchPattern, replacement, isRegex, isCaseSensitive, isWholeWord),
     replaceAll: (params: any): Promise<{ filesModified: number; totalReplacements: number }> =>
         ipcRenderer.invoke('fs:replaceAll', params)
+}
+
+// Git API
+const gitAPI = {
+    status: (rootPath: string) =>
+        ipcRenderer.invoke('git:status', rootPath),
+    diff: (params: { rootPath: string; filePath: string; staged?: boolean }) =>
+        ipcRenderer.invoke('git:diff', params),
+    stage: (params: { rootPath: string; filePaths: string[] }) =>
+        ipcRenderer.invoke('git:stage', params),
+    stageAll: (rootPath: string) =>
+        ipcRenderer.invoke('git:stageAll', rootPath),
+    unstage: (params: { rootPath: string; filePaths: string[] }) =>
+        ipcRenderer.invoke('git:unstage', params),
+    unstageAll: (rootPath: string) =>
+        ipcRenderer.invoke('git:unstageAll', rootPath),
+    discard: (params: { rootPath: string; filePath: string; untracked?: boolean }) =>
+        ipcRenderer.invoke('git:discard', params),
+    commit: (params: { rootPath: string; message: string; amend?: boolean }) =>
+        ipcRenderer.invoke('git:commit', params),
+    branches: (rootPath: string) =>
+        ipcRenderer.invoke('git:branches', rootPath),
+    checkout: (params: { rootPath: string; branch: string }) =>
+        ipcRenderer.invoke('git:checkout', params),
+    createBranch: (params: { rootPath: string; branch: string }) =>
+        ipcRenderer.invoke('git:createBranch', params),
+    sync: (params: { rootPath: string; action: 'push' | 'pull' | 'fetch' }) =>
+        ipcRenderer.invoke('git:sync', params),
+    init: (rootPath: string) =>
+        ipcRenderer.invoke('git:init', rootPath)
 }
 
 // Agent API
@@ -124,6 +156,7 @@ if (process.contextIsolated) {
             win: windowAPI,
             terminal: terminalAPI,
             fs: fsAPI,
+            git: gitAPI,
             agent: agentAPI,
             system: systemAPI,
             menu: menuAPI,
@@ -131,6 +164,7 @@ if (process.contextIsolated) {
         contextBridge.exposeInMainWorld('electronAPI', {
             terminal: terminalAPI,
             fs: fsAPI,
+            git: gitAPI,
             agent: agentAPI,
             system: systemAPI,
             menu: menuAPI,
@@ -144,7 +178,7 @@ if (process.contextIsolated) {
     // @ts-ignore
     window.terminalAPI = terminalAPI
     // @ts-ignore
-    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
+    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, git: gitAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
     // @ts-ignore
-    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI }
+    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, git: gitAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI }
 }

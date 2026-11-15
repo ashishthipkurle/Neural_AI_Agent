@@ -8,9 +8,46 @@ export interface WindowApiWin {
     onState: (cb: (state: { isMaximized: boolean; isFullScreen: boolean }) => void) => () => void
 }
 
+export interface GitStatusFile {
+    path: string
+    status: 'M' | 'A' | 'D' | 'R' | 'C' | 'U' | '?'
+    staged: boolean
+    oldPath?: string
+}
+
+export interface GitStatusResult {
+    isRepo: boolean
+    branch: string
+    upstream?: string
+    ahead: number
+    behind: number
+    staged: GitStatusFile[]
+    unstaged: GitStatusFile[]
+    untracked: { path: string }[]
+}
+
+export interface GitDiffResult {
+    diff: string
+    original: string
+    modified: string
+}
+
+export interface GitBranchesResult {
+    current: string
+    local: string[]
+    remote: string[]
+}
+
+export interface AvailableShell {
+    id: string
+    name: string
+    path: string
+}
+
 export interface ElectronAPI {
     terminal: {
-        create: (data: { id: string; cwd: string; shell: 'powershell' | 'cmd' }) => Promise<any>
+        create: (data: { id: string; cwd: string; shell: string }) => Promise<any>
+        getAvailableShells?: () => Promise<AvailableShell[]>
         input: (data: { id: string; data: string }) => Promise<any>
         resize: (data: { id: string; cols: number; rows: number }) => Promise<any>
         kill: (id: string) => Promise<any>
@@ -69,6 +106,21 @@ export interface ElectronAPI {
             excludeGlob?: string
         }) => Promise<{ filesModified: number; totalReplacements: number }>
     }
+    git: {
+        status: (rootPath: string) => Promise<GitStatusResult>
+        diff: (params: { rootPath: string; filePath: string; staged?: boolean }) => Promise<GitDiffResult>
+        stage: (params: { rootPath: string; filePaths: string[] }) => Promise<{ success: boolean; error?: string }>
+        stageAll: (rootPath: string) => Promise<{ success: boolean; error?: string }>
+        unstage: (params: { rootPath: string; filePaths: string[] }) => Promise<{ success: boolean; error?: string }>
+        unstageAll: (rootPath: string) => Promise<{ success: boolean; error?: string }>
+        discard: (params: { rootPath: string; filePath: string; untracked?: boolean }) => Promise<{ success: boolean; error?: string }>
+        commit: (params: { rootPath: string; message: string; amend?: boolean }) => Promise<{ success: boolean; stdout?: string; error?: string }>
+        branches: (rootPath: string) => Promise<GitBranchesResult>
+        checkout: (params: { rootPath: string; branch: string }) => Promise<{ success: boolean; stdout?: string; error?: string }>
+        createBranch: (params: { rootPath: string; branch: string }) => Promise<{ success: boolean; stdout?: string; error?: string }>
+        sync: (params: { rootPath: string; action: 'push' | 'pull' | 'fetch' }) => Promise<{ success: boolean; stdout?: string; error?: string }>
+        init: (rootPath: string) => Promise<{ success: boolean; stdout?: string; error?: string }>
+    }
     agent: {
         sendCommand: (text: string, context?: string) => Promise<void>
         onResponse: (callback: (chunk: string, done: boolean) => void) => void
@@ -99,6 +151,7 @@ declare global {
             win: WindowApiWin
             terminal: ElectronAPI['terminal']
             fs: ElectronAPI['fs']
+            git: ElectronAPI['git']
             agent: ElectronAPI['agent']
             system: ElectronAPI['system']
             menu: ElectronAPI['menu']

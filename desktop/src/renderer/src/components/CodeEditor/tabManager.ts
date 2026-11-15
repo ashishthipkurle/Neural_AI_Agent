@@ -4,6 +4,10 @@ export interface TabFile {
     content: string;
     language: string;
     modified: boolean;
+    isDiff?: boolean;
+    diffOriginal?: string;
+    diffModified?: string;
+    diffStaged?: boolean;
 }
 
 export interface FuzzyMatchResult {

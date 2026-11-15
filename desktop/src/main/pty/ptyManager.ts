@@ -1,11 +1,53 @@
 import * as pty from 'node-pty'
 import os from 'os'
+import fs from 'fs'
+import path from 'path'
 import { randomUUID } from 'crypto'
+
+export interface AvailableShell {
+    id: string
+    name: string
+    path: string
+}
+
+export function detectAvailableShells(): AvailableShell[] {
+    const isWin = os.platform() === 'win32'
+    const shells: AvailableShell[] = []
+
+    if (isWin) {
+        shells.push({ id: 'powershell', name: 'PowerShell', path: 'powershell.exe' })
+        shells.push({ id: 'cmd', name: 'Command Prompt', path: 'cmd.exe' })
+
+        const gitBashPaths = [
+            'C:\\Program Files\\Git\\bin\\bash.exe',
+            'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+            path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Git', 'bin', 'bash.exe')
+        ]
+        for (const p of gitBashPaths) {
+            if (fs.existsSync(p)) {
+                shells.push({ id: 'git-bash', name: 'Git Bash', path: p })
+                break
+            }
+        }
+
+        const wslPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wsl.exe')
+        if (fs.existsSync(wslPath)) {
+            shells.push({ id: 'wsl', name: 'WSL (Linux)', path: wslPath })
+        }
+    } else {
+        const defaultShell = process.env.SHELL || '/bin/bash'
+        shells.push({ id: 'default', name: path.basename(defaultShell), path: defaultShell })
+        if (fs.existsSync('/bin/zsh')) shells.push({ id: 'zsh', name: 'Zsh', path: '/bin/zsh' })
+        if (fs.existsSync('/bin/bash')) shells.push({ id: 'bash', name: 'Bash', path: '/bin/bash' })
+    }
+
+    return shells
+}
 
 interface TerminalSession {
     id: string
     pty: pty.IPty
-    shell: 'powershell' | 'cmd'
+    shell: string
 }
 
 export class PtyManager {
@@ -13,15 +55,40 @@ export class PtyManager {
     private dataListeners: Map<string, (data: string) => void> = new Map()
     private exitListeners: Map<string, (code: number) => void> = new Map()
 
-    create(shell: 'powershell' | 'cmd', id?: string, cwd?: string): string {
+    create(shell: string = 'powershell', id?: string, cwd?: string): string {
         const sessionId = id || randomUUID()
-        const workingDir = cwd || os.homedir()
-        const shellPath = shell === 'powershell' ? 'powershell.exe' : 'cmd.exe'
-        // Use -NoExit to keep shell alive after commands complete
-        // Use -ExecutionPolicy Bypass to allow script execution
-        const shellArgs = shell === 'powershell'
-            ? ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass']
-            : ['/K']  // /K keeps cmd.exe running after command execution
+        const workingDir = (cwd && fs.existsSync(cwd)) ? cwd : os.homedir()
+        const isWin = os.platform() === 'win32'
+
+        let shellPath = 'powershell.exe'
+        let shellArgs: string[] = []
+
+        if (isWin) {
+            if (shell === 'cmd') {
+                shellPath = 'cmd.exe'
+                shellArgs = ['/K']
+            } else if (shell === 'git-bash' || shell === 'bash') {
+                const gitBashPaths = [
+                    'C:\\Program Files\\Git\\bin\\bash.exe',
+                    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+                    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Git', 'bin', 'bash.exe')
+                ]
+                const found = gitBashPaths.find(p => fs.existsSync(p))
+                shellPath = found || 'bash.exe'
+                shellArgs = ['--login', '-i']
+            } else if (shell === 'wsl') {
+                shellPath = 'wsl.exe'
+                shellArgs = []
+            } else {
+                shellPath = 'powershell.exe'
+                shellArgs = ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass']
+            }
+        } else {
+            shellPath = shell === 'zsh' && fs.existsSync('/bin/zsh')
+                ? '/bin/zsh'
+                : (process.env.SHELL || '/bin/bash')
+            shellArgs = ['-l']
+        }
 
         const ptyProcess = pty.spawn(shellPath, shellArgs, {
             name: 'xterm-256color',
@@ -31,15 +98,11 @@ export class PtyManager {
             env: {
                 ...process.env,
                 TERM: 'xterm-256color',
-                // Force Python to not buffer stdout/stderr
                 PYTHONUNBUFFERED: '1',
                 PYTHONIOENCODING: 'utf-8',
-                // Enable colors for frameworks that support it
                 FORCE_COLOR: '1',
-                // Prevent Flask from spawning reloader subprocess
                 WERKZEUG_RUN_MAIN: 'true'
             },
-            // Use legacy mode for better Flask/Werkzeug compatibility
             useConpty: false
         })
 

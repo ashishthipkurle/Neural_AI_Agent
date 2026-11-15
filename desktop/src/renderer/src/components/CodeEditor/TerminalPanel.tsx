@@ -3,16 +3,27 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import { Terminal as XTerm } from "xterm";
 import { FitAddon } from "xterm-addon-fit";
-import { ChevronUp, ChevronDown, Plus, X, Terminal as TerminalIcon, Lock, Unlock } from "lucide-react";
+import {
+    ChevronUp,
+    ChevronDown,
+    Plus,
+    X,
+    Terminal as TerminalIcon,
+    Lock,
+    Unlock,
+    Columns,
+    RotateCcw,
+    Trash2,
+    Check
+} from "lucide-react";
 import "xterm/css/xterm.css";
 import { api } from "../../lib/api";
+import type { AvailableShell } from "../../types/electron";
 
-type ShellType = "powershell" | "cmd";
-
-interface TerminalTab {
+export interface TerminalTab {
     id: string;
     name: string;
-    shell: ShellType;
+    shell: string;
     cwd: string;
     aiWritable: boolean;
 }
@@ -22,63 +33,91 @@ interface TerminalPanelProps {
     onToggle: () => void;
     cwd?: string;
     hideHeader?: boolean;
+    onOpenFile?: (filePath: string, line?: number, col?: number) => void;
 }
 
 const DEFAULT_CWD = "D:\\All Projects\\My AI Agent\\generated";
 
-export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = false }: TerminalPanelProps) {
-    const containerRef = useRef<HTMLDivElement>(null);
+interface TermInstanceRecord {
+    term: XTerm;
+    fit: FitAddon;
+    cleanup: () => void;
+}
+
+export default function TerminalPanel({
+    isOpen,
+    onToggle,
+    cwd,
+    hideHeader = false,
+    onOpenFile
+}: TerminalPanelProps) {
     const [tabs, setTabs] = useState<TerminalTab[]>([]);
     const [activeTabId, setActiveTabId] = useState<string | null>(null);
+    const [splitTabId, setSplitTabId] = useState<string | null>(null);
+    const [availableShells, setAvailableShells] = useState<AvailableShell[]>([
+        { id: "powershell", name: "PowerShell", path: "powershell.exe" },
+        { id: "cmd", name: "Command Prompt", path: "cmd.exe" }
+    ]);
+    const [showShellDropdown, setShowShellDropdown] = useState(false);
     const [restoreAttempted, setRestoreAttempted] = useState(false);
-    const termInstances = useRef<Map<string, { term: XTerm; fit: FitAddon; cleanup: () => void }>>(new Map());
+
+    // References to container elements
+    const primaryContainerRef = useRef<HTMLDivElement>(null);
+    const secondaryContainerRef = useRef<HTMLDivElement>(null);
+    const termInstances = useRef<Map<string, TermInstanceRecord>>(new Map());
+
+    /* ========================= FETCH AVAILABLE SHELLS ========================= */
+    useEffect(() => {
+        if (api?.terminal?.getAvailableShells) {
+            api.terminal.getAvailableShells().then((shells) => {
+                if (shells && shells.length > 0) {
+                    setAvailableShells(shells);
+                }
+            }).catch((err) => {
+                console.warn("Could not fetch available shells:", err);
+            });
+        }
+    }, []);
 
     /* =========================== CREATE TAB ============================ */
-
-    const createTab = useCallback((shell: ShellType = "powershell") => {
+    const createTab = useCallback((shellType = "powershell") => {
         const id = crypto.randomUUID();
-        // Use provided cwd or fallback to default
         const effectiveCwd = cwd || DEFAULT_CWD;
+        const shellObj = availableShells.find((s) => s.id === shellType);
+        const name = shellObj ? shellObj.name : shellType;
 
         const newTab: TerminalTab = {
             id,
-            name: shell === "powershell" ? "PowerShell" : "CMD",
-            shell,
+            name,
+            shell: shellType,
             cwd: effectiveCwd,
             aiWritable: true,
         };
 
         setTabs((prev) => [...prev, newTab]);
         setActiveTabId(id);
+        setShowShellDropdown(false);
 
-        // Create PTY session
         api.terminal.create({
             id,
             cwd: effectiveCwd,
-            shell,
+            shell: shellType,
         });
-    }, [cwd]);
 
-    useEffect(() => {
-        console.log("DEBUG: TerminalPanel mounted. API:", api);
-        if (!api?.terminal) console.error("CRITICAL: Electron API not available!");
-        else console.log("DEBUG: Terminal API found:", api.terminal);
-    }, []);
+        return id;
+    }, [cwd, availableShells]);
 
-    /* ========================= SESSION RESTORE ========================= */
-
+    /* ========================= RESTORE TABS ========================= */
     useEffect(() => {
         const saved = localStorage.getItem("terminal-tabs");
         if (saved) {
             try {
                 const parsed: TerminalTab[] = JSON.parse(saved);
                 if (parsed.length > 0) {
-                    // Override saved cwd with the current project cwd if available
                     const effectiveCwd = cwd || DEFAULT_CWD;
                     const updatedTabs = parsed.map((tab) => ({ ...tab, cwd: effectiveCwd }));
                     setTabs(updatedTabs);
                     setActiveTabId(updatedTabs[0].id);
-                    // Recreate PTY sessions with the current project cwd
                     updatedTabs.forEach((tab) => {
                         api.terminal.create({
                             id: tab.id,
@@ -91,23 +130,17 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
                 console.error("Failed to restore terminal sessions:", e);
             }
         }
-
         setRestoreAttempted(true);
     }, []);
 
-    // If opened and no restored tabs exist, create a default PowerShell tab so the terminal is usable.
+    // Auto-create initial tab if empty
     useEffect(() => {
-        if (!isOpen) return;
-        if (!restoreAttempted) return;
-        if (tabs.length > 0) return;
-
-        // Avoid auto-creating if the API isn't available.
+        if (!isOpen || !restoreAttempted || tabs.length > 0) return;
         if (!api?.terminal) return;
-
         createTab("powershell");
     }, [isOpen, restoreAttempted, tabs.length, createTab]);
 
-    // Save tabs to localStorage whenever they change
+    // Save tabs to localStorage
     useEffect(() => {
         const tabData = tabs.map(({ id, name, shell, cwd, aiWritable }) => ({
             id, name, shell, cwd, aiWritable
@@ -115,54 +148,19 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
         localStorage.setItem("terminal-tabs", JSON.stringify(tabData));
     }, [tabs]);
 
-    /* =============== RESET TERMINALS WHEN PROJECT CHANGES ============== */
-
-    const prevCwdRef = useRef<string | undefined>(cwd);
-
-    useEffect(() => {
-        // Skip the very first render (initial mount) — restore handler takes care of it
-        if (!restoreAttempted) return;
-        // Only act when cwd actually changes to a *different* value
-        if (cwd === prevCwdRef.current) return;
-        prevCwdRef.current = cwd;
-
-        if (!cwd) return;
-
-        // Tear down every existing terminal tab
-        tabs.forEach((tab) => {
-            api.terminal.kill(tab.id);
-            const instance = termInstances.current.get(tab.id);
-            if (instance) {
-                instance.cleanup();
-                instance.term.dispose();
-                termInstances.current.delete(tab.id);
-            }
-        });
-
-        // Clear old tabs and create a fresh one at the new project directory
-        setTabs([]);
-        setActiveTabId(null);
-        localStorage.removeItem("terminal-tabs");
-
-        // Small delay so React can flush the empty state before creating new tab
-        setTimeout(() => {
-            createTab("powershell");
-        }, 50);
-    }, [cwd, restoreAttempted]);
-
-    /* ============================ CLOSE TAB ============================ */
-
+    /* ========================= CLOSE TAB ========================= */
     const closeTab = useCallback((tabId: string) => {
-        // Kill PTY session
-        // Kill PTY session
         api.terminal.kill(tabId);
 
-        // Dispose xterm instance
         const instance = termInstances.current.get(tabId);
         if (instance) {
             instance.cleanup();
             instance.term.dispose();
             termInstances.current.delete(tabId);
+        }
+
+        if (splitTabId === tabId) {
+            setSplitTabId(null);
         }
 
         setTabs((prev) => {
@@ -174,10 +172,55 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
             }
             return remaining;
         });
-    }, [activeTabId]);
+    }, [activeTabId, splitTabId]);
 
-    /* ======================= TOGGLE AI PERMISSION ====================== */
+    /* ======================= CLEAR TERMINAL ====================== */
+    const handleClearTerminal = (tabId: string | null) => {
+        if (!tabId) return;
+        const instance = termInstances.current.get(tabId);
+        if (instance) {
+            instance.term.clear();
+        }
+    };
 
+    /* ===================== RESTART TERMINAL ===================== */
+    const handleRestartTerminal = (tabId: string | null) => {
+        if (!tabId) return;
+        const tab = tabs.find((t) => t.id === tabId);
+        if (!tab) return;
+
+        const instance = termInstances.current.get(tabId);
+        if (instance) {
+            instance.term.write("\r\n\x1b[33m--- Restarting Terminal Session ---\x1b[0m\r\n");
+        }
+
+        api.terminal.kill(tabId);
+        setTimeout(() => {
+            api.terminal.create({
+                id: tabId,
+                cwd: tab.cwd,
+                shell: tab.shell
+            });
+        }, 100);
+    };
+
+    /* ====================== TOGGLE SPLIT PANE ===================== */
+    const handleToggleSplit = () => {
+        if (splitTabId) {
+            setSplitTabId(null);
+        } else {
+            // Find another tab or create one
+            const other = tabs.find((t) => t.id !== activeTabId);
+            if (other) {
+                setSplitTabId(other.id);
+            } else {
+                const newId = createTab("cmd");
+                setSplitTabId(newId);
+            }
+        }
+    };
+
+    /* ================= TOGGLE AI PERMISSION ================= */
     const toggleAiPermission = useCallback((tabId: string) => {
         setTabs((prev) =>
             prev.map((t) =>
@@ -186,31 +229,25 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
         );
     }, []);
 
-    /* ======================== INITIALIZE TERMINAL ====================== */
-
-    useEffect(() => {
-        if (!isOpen || !containerRef.current || !activeTabId) return;
-
-        const tab = tabs.find((t) => t.id === activeTabId);
+    /* ================= SETUP XTERM INSTANCE HELPER ================= */
+    const setupXTerm = useCallback((tabId: string, containerEl: HTMLDivElement) => {
+        const tab = tabs.find((t) => t.id === tabId);
         if (!tab) return;
 
-        // Check if already initialized
-        if (termInstances.current.has(activeTabId)) {
-            // Just show the existing terminal
-            const instance = termInstances.current.get(activeTabId)!;
-            containerRef.current.innerHTML = "";
-            instance.term.open(containerRef.current);
-            instance.fit.fit();
+        // If instance already exists, re-mount it into the container
+        let existing = termInstances.current.get(tabId);
+        if (existing) {
+            containerEl.innerHTML = "";
+            existing.term.open(containerEl);
+            existing.fit.fit();
             return;
         }
 
-        // Clear container
-        containerRef.current.innerHTML = "";
+        containerEl.innerHTML = "";
 
-        // Create new xterm instance
         const term = new XTerm({
-            fontFamily: "JetBrains Mono, Consolas, monospace",
-            fontSize: 13,
+            fontFamily: "Geist Mono, JetBrains Mono, Consolas, monospace",
+            fontSize: 12.5,
             cursorBlink: true,
             cursorStyle: "block",
             theme: {
@@ -232,40 +269,90 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
 
         const fit = new FitAddon();
         term.loadAddon(fit);
-        term.open(containerRef.current);
+
+        // Clickable Links Provider (Web URLs & file:line)
+        term.registerLinkProvider({
+            provideLinks(bufferLineNumber, callback) {
+                const line = term.buffer.active.getLine(bufferLineNumber - 1);
+                if (!line) return callback(undefined);
+                const lineText = line.translateToString(true);
+                const links: any[] = [];
+
+                // 1. URLs (http/https)
+                const urlRegex = /https?:\/\/[^\s"'<>\(\)]+/g;
+                let match: RegExpExecArray | null;
+                while ((match = urlRegex.exec(lineText)) !== null) {
+                    const url = match[0];
+                    const startIndex = match.index + 1;
+                    links.push({
+                        range: {
+                            start: { x: startIndex, y: bufferLineNumber },
+                            end: { x: startIndex + url.length - 1, y: bufferLineNumber }
+                        },
+                        text: url,
+                        activate: () => {
+                            if (window.electronAPI?.system?.openUrl) {
+                                window.electronAPI.system.openUrl(url);
+                            } else {
+                                window.open(url, "_blank");
+                            }
+                        }
+                    });
+                }
+
+                // 2. File:Line links (e.g. src/index.ts:42, D:\folder\file.js:10:5)
+                const fileRegex = /(?:^|[\s"'\(])(([a-zA-Z]:[\\/][^\s:"'\)]+|\.{1,2}[\\/][^\s:"'\)]+|[a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9_]+)(?::(\d+))?(?::(\d+))?)/g;
+                while ((match = fileRegex.exec(lineText)) !== null) {
+                    const fullMatch = match[1];
+                    const rawPath = match[2];
+                    const lineNum = match[3] ? parseInt(match[3], 10) : 1;
+                    const colNum = match[4] ? parseInt(match[4], 10) : 1;
+
+                    if (rawPath.startsWith("http:") || rawPath.startsWith("https:")) continue;
+
+                    const matchStartInLine = match.index + (match[0].length - fullMatch.length) + 1;
+
+                    links.push({
+                        range: {
+                            start: { x: matchStartInLine, y: bufferLineNumber },
+                            end: { x: matchStartInLine + fullMatch.length - 1, y: bufferLineNumber }
+                        },
+                        text: fullMatch,
+                        activate: () => {
+                            if (onOpenFile) {
+                                onOpenFile(rawPath, lineNum, colNum);
+                            }
+                        }
+                    });
+                }
+
+                callback(links);
+            }
+        });
+
+        term.open(containerEl);
         fit.fit();
         term.focus();
 
-        // Subscribe to PTY data
-
-        // Subscribe to PTY data
-        let cleanupData = () => { };
-        let cleanupExit = () => { };
-
-        cleanupData = api.terminal.onData(activeTabId, (data: string) => {
+        const cleanupData = api.terminal.onData(tabId, (data: string) => {
             term.write(data);
         });
 
-        cleanupExit = api.terminal.onExit(activeTabId, (code: number) => {
+        const cleanupExit = api.terminal.onExit(tabId, (code: number) => {
             term.write(`\r\n\x1b[31m[Process exited with code ${code}]\x1b[0m\r\n`);
         });
 
-        // Handle user input - respects AI permission
         term.onData((data) => {
-            const currentTab = tabs.find((t) => t.id === activeTabId);
-            if (!currentTab?.aiWritable) {
-                // Show lock indicator if AI tries to write when locked
-                return;
-            }
-            api.terminal.input({ id: activeTabId, data });
+            const currentTab = tabs.find((t) => t.id === tabId);
+            if (!currentTab?.aiWritable) return;
+            api.terminal.input({ id: tabId, data });
         });
 
-        // Handle resize
         const handleResize = () => {
             fit.fit();
             if (api.terminal) {
                 api.terminal.resize({
-                    id: activeTabId,
+                    id: tabId,
                     cols: term.cols,
                     rows: term.rows,
                 });
@@ -278,10 +365,8 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
         const observer = new ResizeObserver(() => {
             handleResize();
         });
+        observer.observe(containerEl);
 
-        if (containerRef.current) observer.observe(containerRef.current);
-
-        // Store instance
         const cleanup = () => {
             window.removeEventListener("resize", handleResize);
             observer.disconnect();
@@ -289,16 +374,22 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
             cleanupExit();
         };
 
-        termInstances.current.set(activeTabId, { term, fit, cleanup });
+        termInstances.current.set(tabId, { term, fit, cleanup });
+    }, [tabs, onOpenFile]);
 
-        return () => {
-            window.removeEventListener("resize", handleResize);
-            observer.disconnect();
-        };
-    }, [activeTabId, isOpen, tabs]);
+    /* ================= INITIALIZE PRIMARY PANE ================= */
+    useEffect(() => {
+        if (!isOpen || !primaryContainerRef.current || !activeTabId) return;
+        setupXTerm(activeTabId, primaryContainerRef.current);
+    }, [isOpen, activeTabId, setupXTerm]);
 
-    /* ================================ UI ================================ */
+    /* ================= INITIALIZE SECONDARY PANE (SPLIT) ================= */
+    useEffect(() => {
+        if (!isOpen || !splitTabId || !secondaryContainerRef.current) return;
+        setupXTerm(splitTabId, secondaryContainerRef.current);
+    }, [isOpen, splitTabId, setupXTerm]);
 
+    /* ================================ UI RENDER ================================ */
     if (!isOpen) {
         return (
             <div
@@ -320,84 +411,124 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
 
     return (
         <div className={`flex flex-col h-full ${hideHeader ? 'bg-transparent' : 'bg-white border-t border-[rgba(22,21,40,0.08)]'}`}>
-            {/* Tab Bar */}
+            {/* Tab Bar & Action Controls */}
             {!hideHeader && (
-                <div className="h-[38px] bg-[#f5f6fb]/90 flex items-center px-2 border-b border-[rgba(22,21,40,0.08)] overflow-x-auto shrink-0 select-none">
-                    <div className="flex items-center gap-1">
+                <div className="h-[38px] bg-[#f5f6fb]/90 flex items-center px-2 border-b border-[rgba(22,21,40,0.08)] overflow-x-auto shrink-0 select-none relative">
+                    <div className="flex items-center gap-1 shrink-0">
                         <span className="text-[10px] uppercase font-semibold text-[#8a879c] px-1 mr-1">Views:</span>
                         <button className="px-2.5 py-1 rounded-md text-xs font-medium bg-[#7c5cff]/10 text-[#5838d6]">
                             Terminal
                         </button>
-                        <button className="px-2.5 py-1 rounded-md text-xs font-medium text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]">
-                            Output
-                        </button>
-                        <button className="px-2.5 py-1 rounded-md text-xs font-medium text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]">
-                            Agent Log
-                        </button>
-                        <button className="px-2.5 py-1 rounded-md text-xs font-medium text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]">
-                            Problems
-                        </button>
                     </div>
 
-                    <div className="w-px h-3.5 bg-[rgba(22,21,40,0.12)] mx-2" />
+                    <div className="w-px h-3.5 bg-[rgba(22,21,40,0.12)] mx-2 shrink-0" />
 
                     {/* Shell tabs */}
-                    {tabs.map((tab) => (
-                        <div
-                            key={tab.id}
-                            className={`flex items-center gap-1.5 px-2.5 py-1 mr-1 rounded-md text-xs font-mono cursor-pointer group transition-colors ${
-                                activeTabId === tab.id
-                                    ? "bg-white border border-[rgba(22,21,40,0.10)] text-[#16151f] shadow-xs"
-                                    : "text-[#6d6b80] hover:bg-black/[0.03] hover:text-[#16151f]"
-                            }`}
-                            onClick={() => setActiveTabId(tab.id)}
-                        >
-                            <TerminalIcon size={11} className="text-[#7c5cff]" />
-                            <span>{tab.name}</span>
-                            {/* AI Permission Indicator */}
-                            <button
-                                onClick={(e) => {
-                                    e.stopPropagation();
-                                    toggleAiPermission(tab.id);
-                                }}
-                                className="ml-1 opacity-60 hover:opacity-100"
-                                title={tab.aiWritable ? "AI can type (click to lock)" : "AI locked (click to unlock)"}
+                    <div className="flex items-center gap-1 overflow-x-auto">
+                        {tabs.map((tab) => (
+                            <div
+                                key={tab.id}
+                                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono cursor-pointer group transition-colors ${
+                                    activeTabId === tab.id
+                                        ? "bg-white border border-[rgba(22,21,40,0.10)] text-[#16151f] shadow-xs"
+                                        : "text-[#6d6b80] hover:bg-black/[0.03] hover:text-[#16151f]"
+                                }`}
+                                onClick={() => setActiveTabId(tab.id)}
                             >
-                                {tab.aiWritable ? (
-                                    <Unlock size={10} className="text-[#0f9d74]" />
-                                ) : (
-                                    <Lock size={10} className="text-[#e5484d]" />
-                                )}
-                            </button>
-                            {/* Close Button */}
-                            <button
-                                onClick={(e) => {
-                                    e.stopPropagation();
-                                    closeTab(tab.id);
-                                }}
-                                className="ml-1 opacity-0 group-hover:opacity-60 hover:opacity-100"
-                            >
-                                <X size={11} />
-                            </button>
-                        </div>
-                    ))}
+                                <TerminalIcon size={11} className="text-[#7c5cff]" />
+                                <span>{tab.name}</span>
+                                {/* AI Permission Indicator */}
+                                <button
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        toggleAiPermission(tab.id);
+                                    }}
+                                    className="ml-1 opacity-60 hover:opacity-100"
+                                    title={tab.aiWritable ? "AI can type (click to lock)" : "AI locked (click to unlock)"}
+                                >
+                                    {tab.aiWritable ? (
+                                        <Unlock size={10} className="text-[#0f9d74]" />
+                                    ) : (
+                                        <Lock size={10} className="text-[#e5484d]" />
+                                    )}
+                                </button>
+                                {/* Close Button */}
+                                <button
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        closeTab(tab.id);
+                                    }}
+                                    className="ml-1 opacity-0 group-hover:opacity-60 hover:opacity-100"
+                                >
+                                    <X size={11} />
+                                </button>
+                            </div>
+                        ))}
+                    </div>
 
-                    {/* New Tab Buttons */}
-                    <div className="ml-auto flex items-center gap-1 text-[#6d6b80]">
+                    {/* Action controls */}
+                    <div className="ml-auto flex items-center gap-1 text-[#6d6b80] shrink-0 pl-2">
+                        {/* Shell Dropdown / Plus Button */}
+                        <div className="relative">
+                            <button
+                                onClick={() => setShowShellDropdown((prev) => !prev)}
+                                className="h-6 px-2 flex items-center gap-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] text-xs transition-colors"
+                                title="New terminal shell"
+                            >
+                                <Plus size={12} />
+                                <ChevronDown size={11} />
+                            </button>
+
+                            {showShellDropdown && (
+                                <div
+                                    className="absolute right-0 top-full mt-1 w-44 bg-white rounded-xl shadow-xl border border-[rgba(22,21,40,0.12)] p-1 z-50 text-xs font-mono"
+                                >
+                                    <div className="px-2 py-1 text-[10px] text-[#8a879c] uppercase font-semibold">
+                                        Select Shell
+                                    </div>
+                                    {availableShells.map((sh) => (
+                                        <button
+                                            key={sh.id}
+                                            onClick={() => createTab(sh.id)}
+                                            className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[#7c5cff]/10 hover:text-[#5838d6] flex items-center justify-between text-[#16151f] transition-colors"
+                                        >
+                                            <span>{sh.name}</span>
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Split Toggle */}
                         <button
-                            onClick={() => createTab("powershell")}
+                            onClick={handleToggleSplit}
+                            className={`p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors ${
+                                splitTabId ? "text-[#5838d6] bg-[#7c5cff]/15" : ""
+                            }`}
+                            title={splitTabId ? "Close Split Pane" : "Split Terminal (Side-by-side)"}
+                        >
+                            <Columns size={13} />
+                        </button>
+
+                        {/* Clear Active Terminal */}
+                        <button
+                            onClick={() => handleClearTerminal(activeTabId)}
                             className="p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors"
-                            title="New PowerShell"
+                            title="Clear Terminal"
                         >
-                            <Plus size={13} />
+                            <Trash2 size={13} />
                         </button>
+
+                        {/* Restart Active Terminal */}
                         <button
-                            onClick={() => createTab("cmd")}
-                            className="px-2 py-0.5 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] text-[10px] font-mono transition-colors"
-                            title="New CMD"
+                            onClick={() => handleRestartTerminal(activeTabId)}
+                            className="p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors"
+                            title="Restart Terminal"
                         >
-                            CMD
+                            <RotateCcw size={13} />
                         </button>
+
+                        {/* Collapse */}
                         <button
                             onClick={onToggle}
                             className="ml-1 p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors"
@@ -409,22 +540,48 @@ export default function TerminalPanel({ isOpen, onToggle, cwd, hideHeader = fals
                 </div>
             )}
 
-            {/* Terminal Container */}
+            {/* Terminal Body */}
             {tabs.length === 0 ? (
-                <div className={`flex-1 min-h-0 flex items-center justify-center text-gray-500 ${hideHeader ? '' : ''}`}>
+                <div className="flex-1 min-h-0 flex items-center justify-center text-[#8a879c]">
                     <div className="text-center">
-                        <TerminalIcon size={32} className="mx-auto mb-2 opacity-40" />
-                        <p className="text-sm">No terminals open</p>
+                        <TerminalIcon size={28} className="mx-auto mb-2 opacity-40 text-[#5838d6]" />
+                        <p className="text-xs">No terminals active</p>
                         <button
                             onClick={() => createTab("powershell")}
-                            className="mt-2 px-3 py-1 bg-white/5 rounded text-gray-200 text-sm hover:bg-white/10"
+                            className="mt-2 px-3 py-1 bg-[#5838d6] text-white rounded-lg text-xs hover:bg-[#492bc4] transition-colors"
                         >
                             New Terminal
                         </button>
                     </div>
                 </div>
+            ) : splitTabId ? (
+                /* Split Panes (2 Side-by-side) */
+                <div className="flex-1 min-h-0 flex divide-x divide-[rgba(22,21,40,0.08)] bg-white">
+                    <div className="flex-1 min-h-0 flex flex-col p-1">
+                        <div className="text-[10px] font-mono text-[#8a879c] px-2 py-0.5 border-b border-[rgba(22,21,40,0.06)] flex justify-between items-center">
+                            <span>Pane 1: {tabs.find((t) => t.id === activeTabId)?.name || "Active"}</span>
+                            <span className="text-[9px] text-[#0f9d74]">online</span>
+                        </div>
+                        <div ref={primaryContainerRef} className="flex-1 min-h-0 w-full" />
+                    </div>
+
+                    <div className="flex-1 min-h-0 flex flex-col p-1">
+                        <div className="text-[10px] font-mono text-[#8a879c] px-2 py-0.5 border-b border-[rgba(22,21,40,0.06)] flex justify-between items-center">
+                            <span>Pane 2: {tabs.find((t) => t.id === splitTabId)?.name || "Secondary"}</span>
+                            <button
+                                onClick={() => setSplitTabId(null)}
+                                className="hover:text-red-500"
+                                title="Close split"
+                            >
+                                <X size={10} />
+                            </button>
+                        </div>
+                        <div ref={secondaryContainerRef} className="flex-1 min-h-0 w-full" />
+                    </div>
+                </div>
             ) : (
-                <div ref={containerRef} className="flex-1 min-h-0 w-full" />
+                /* Single Active Pane */
+                <div ref={primaryContainerRef} className="flex-1 min-h-0 w-full p-1 bg-white" />
             )}
         </div>
     );

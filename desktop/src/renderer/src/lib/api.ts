@@ -7,6 +7,10 @@ const isElectron = typeof window !== 'undefined' && (window as any).electronAPI 
 const webAPI: Partial<ElectronAPI> = {
     terminal: {
         create: async () => { console.warn('Terminal not supported on web yet'); return '' },
+        getAvailableShells: async () => [
+            { id: 'powershell', name: 'PowerShell', path: 'powershell.exe' },
+            { id: 'cmd', name: 'Command Prompt', path: 'cmd.exe' }
+        ],
         input: async () => { console.log('Terminal input not supported') },
         resize: async () => { },
         kill: async () => { },
@@ -29,6 +33,21 @@ const webAPI: Partial<ElectronAPI> = {
         searchWorkspace: async () => [],
         replaceInFile: async () => 0,
         replaceAll: async () => ({ filesModified: 0, totalReplacements: 0 })
+    },
+    git: {
+        status: async () => ({ isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }),
+        diff: async () => ({ diff: '', original: '', modified: '' }),
+        stage: async () => ({ success: true }),
+        stageAll: async () => ({ success: true }),
+        unstage: async () => ({ success: true }),
+        unstageAll: async () => ({ success: true }),
+        discard: async () => ({ success: true }),
+        commit: async () => ({ success: true }),
+        branches: async () => ({ current: 'main', local: ['main'], remote: [] }),
+        checkout: async () => ({ success: true }),
+        createBranch: async () => ({ success: true }),
+        sync: async () => ({ success: true }),
+        init: async () => ({ success: true })
     },
     agent: {
         sendCommand: async () => { },

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { X, FolderOpen, ChevronRight, ChevronDown, FileText, Folder, Send, Sparkles, Code2, Wand2, Plus, FilePlus, Save, Copy, Scissors, Clipboard, RotateCcw, RotateCw, Eye, EyeOff, Terminal, Settings } from 'lucide-react';
-import Editor from '@monaco-editor/react';
+import Editor, { DiffEditor } from '@monaco-editor/react';
 import TerminalPanel from './TerminalPanel';
 import { DiffPreview } from './DiffPreview';
 import { registerInlineCompletionProvider } from './InlineCompletionProvider';
@@ -48,6 +48,10 @@ interface OpenFile {
     content: string;
     language: string;
     modified: boolean;
+    isDiff?: boolean;
+    diffOriginal?: string;
+    diffModified?: string;
+    diffStaged?: boolean;
 }
 
 interface CodeEditorViewProps {
@@ -126,6 +130,9 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
     const abortControllerRef = useRef<AbortController | null>(null);
 
     const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'search' | 'git' | 'extensions'>('explorer');
+    const [gitBranch, setGitBranch] = useState<string>('main');
+    const [gitSyncCounts, setGitSyncCounts] = useState<{ ahead: number; behind: number }>({ ahead: 0, behind: 0 });
+    const [isGitDirty, setIsGitDirty] = useState<boolean>(false);
 
     const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
         return (localStorage.getItem('neural_code_theme') as ThemeMode) || 'light';
@@ -843,6 +850,58 @@ export default function CodeEditorView({ onClose, initialProjectPath = null }: C
         if (initialProjectPath === rootPath) return;
         openProjectFolder(initialProjectPath);
     }, [initialProjectPath]);
+
+    const refreshGitStatus = React.useCallback(async () => {
+        if (!rootPath || !api?.git?.status) return;
+        try {
+            const res = await api.git.status(rootPath);
+            if (res.isRepo) {
+                setGitBranch(res.branch || 'main');
+                setGitSyncCounts({ ahead: res.ahead, behind: res.behind });
+                setIsGitDirty(res.staged.length > 0 || res.unstaged.length > 0 || res.untracked.length > 0);
+            }
+        } catch (err) {
+            console.error('Failed to update git status in CodeEditorView:', err);
+        }
+    }, [rootPath]);
+
+    useEffect(() => {
+        refreshGitStatus();
+    }, [refreshGitStatus]);
+
+    const handleOpenDiff = async (filePath: string, staged: boolean) => {
+        if (!rootPath || !api?.git?.diff) return;
+        try {
+            const diffData = await api.git.diff({ rootPath, filePath, staged });
+            const diffTabPath = `diff://${filePath}?staged=${staged}`;
+            const name = `Diff: ${filePath.split(/[\\/]/).pop()}${staged ? ' (staged)' : ''}`;
+
+            setOpenFiles(prev => {
+                const existing = prev.find(f => f.path === diffTabPath);
+                if (existing) {
+                    return prev.map(f => f.path === diffTabPath ? {
+                        ...f,
+                        diffOriginal: diffData.original,
+                        diffModified: diffData.modified,
+                    } : f);
+                }
+                return [...prev, {
+                    path: diffTabPath,
+                    name,
+                    content: diffData.diff,
+                    language: getLanguage(filePath),
+                    modified: false,
+                    isDiff: true,
+                    diffOriginal: diffData.original,
+                    diffModified: diffData.modified,
+                    diffStaged: staged
+                }];
+            });
+            setActiveFile(diffTabPath);
+        } catch (err) {
+            console.error('Failed to open git diff:', err);
+        }
+    };
 
     // Handle folder selection - uses Electron IPC for proper file system access
     const handleSelectFolder = async () => {
@@ -2685,7 +2744,17 @@ USER REQUEST: ${originalMessage}`,
                             />
                         )}
                         {activeSidebarTab === 'git' && (
-                            <SourceControlSidebar branchName="main" onClose={() => setShowSidebar(false)} />
+                            <SourceControlSidebar
+                                rootPath={rootPath}
+                                branchName={gitBranch}
+                                onClose={() => setShowSidebar(false)}
+                                onOpenDiff={handleOpenDiff}
+                                onOpenFile={(filePath) => handleOpenSearchMatch(filePath, 1)}
+                                onBranchChange={(b) => {
+                                    setGitBranch(b);
+                                    refreshGitStatus();
+                                }}
+                            />
                         )}
                         {activeSidebarTab === 'extensions' && (
                             <div className="w-full h-full neural-glass-card overflow-hidden">
@@ -2741,6 +2810,11 @@ USER REQUEST: ${originalMessage}`,
                                             : 'bg-transparent text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.03] dark:hover:bg-white/[0.03]'
                                     }`}
                                 >
+                                    {file.isDiff && (
+                                        <span className="px-1 py-0.5 rounded text-[9px] font-semibold bg-[#7c5cff]/15 text-[#5838d6] mr-1">
+                                            diff
+                                        </span>
+                                    )}
                                     <span className="truncate max-w-[160px] mr-1.5">{file.name}</span>
                                     {file.modified ? (
                                         <span
@@ -2849,37 +2923,59 @@ USER REQUEST: ${originalMessage}`,
                                     </div>
                                 )}
 
-                                <Editor
-                                    height="100%"
-                                    path={activeFile}
-                                    defaultLanguage={getLanguage(activeFile)}
-                                    defaultValue={openFiles.find(f => f.path === activeFile)?.content || ''}
-                                    value={openFiles.find(f => f.path === activeFile)?.content || ''}
-                                    theme={themeMode === 'dark' ? 'neural-dark' : 'neural-light'}
-                                    onMount={handleEditorDidMount}
-                                    onChange={(value) => {
-                                        if (value !== undefined) handleEditorChange(value);
-                                    }}
-                                    options={{
-                                        minimap: { enabled: minimap },
-                                        fontSize: fontSize,
-                                        tabSize: tabSize,
-                                        wordWrap: wordWrap,
-                                        fontFamily: "'Geist Mono', monospace",
-                                        lineHeight: 24,
-                                        padding: { top: 14 },
-                                        scrollBeyondLastLine: false,
-                                        smoothScrolling: true,
-                                        cursorBlinking: "smooth",
-                                        cursorSmoothCaretAnimation: "on",
-                                        renderLineHighlight: "all",
-                                        bracketPairColorization: { enabled: true },
-                                        guides: {
-                                            indentation: true,
-                                            bracketPairs: true
-                                        }
-                                    }}
-                                />
+                                {openFiles.find(f => f.path === activeFile)?.isDiff ? (
+                                    <DiffEditor
+                                        height="100%"
+                                        original={openFiles.find(f => f.path === activeFile)?.diffOriginal || ''}
+                                        modified={openFiles.find(f => f.path === activeFile)?.diffModified || ''}
+                                        language={getLanguage((openFiles.find(f => f.path === activeFile)?.name || '').replace(/^Diff:\s*/i, ''))}
+                                        theme={themeMode === 'dark' ? 'neural-dark' : 'neural-light'}
+                                        options={{
+                                            readOnly: true,
+                                            renderSideBySide: true,
+                                            minimap: { enabled: minimap },
+                                            fontSize: fontSize,
+                                            fontFamily: "'Geist Mono', monospace",
+                                            lineHeight: 24,
+                                            padding: { top: 14 },
+                                            scrollBeyondLastLine: false,
+                                            smoothScrolling: true,
+                                            automaticLayout: true
+                                        }}
+                                    />
+                                ) : (
+                                    <Editor
+                                        height="100%"
+                                        path={activeFile}
+                                        defaultLanguage={getLanguage(activeFile)}
+                                        defaultValue={openFiles.find(f => f.path === activeFile)?.content || ''}
+                                        value={openFiles.find(f => f.path === activeFile)?.content || ''}
+                                        theme={themeMode === 'dark' ? 'neural-dark' : 'neural-light'}
+                                        onMount={handleEditorDidMount}
+                                        onChange={(value) => {
+                                            if (value !== undefined) handleEditorChange(value);
+                                        }}
+                                        options={{
+                                            minimap: { enabled: minimap },
+                                            fontSize: fontSize,
+                                            tabSize: tabSize,
+                                            wordWrap: wordWrap,
+                                            fontFamily: "'Geist Mono', monospace",
+                                            lineHeight: 24,
+                                            padding: { top: 14 },
+                                            scrollBeyondLastLine: false,
+                                            smoothScrolling: true,
+                                            cursorBlinking: "smooth",
+                                            cursorSmoothCaretAnimation: "on",
+                                            renderLineHighlight: "all",
+                                            bracketPairColorization: { enabled: true },
+                                            guides: {
+                                                indentation: true,
+                                                bracketPairs: true
+                                            }
+                                        }}
+                                    />
+                                )}
                             </>
                         ) : (
                             <div className="flex-1 flex flex-col items-center justify-center bg-[#f5f6fb]/50 dark:bg-[#0c0b14]/50 relative w-full h-full p-6 text-center select-none">
@@ -2928,6 +3024,7 @@ USER REQUEST: ${originalMessage}`,
                             onToggle={() => setTerminalOpen(prev => !prev)}
                             cwd={rootPath || undefined}
                             hideHeader={false}
+                            onOpenFile={(filePath, line) => handleOpenSearchMatch(filePath, line || 1)}
                         />
                     </div>
                 </div>
@@ -3005,8 +3102,9 @@ USER REQUEST: ${originalMessage}`,
                             : 'idle'
                     }
                     diffSummary={diffSummary}
-                    gitBranch="main"
-                    isGitDirty={openFiles.some(f => f.modified) || changedFiles.size > 0}
+                    gitBranch={gitBranch}
+                    syncCounts={gitSyncCounts}
+                    isGitDirty={isGitDirty || openFiles.some(f => f.modified)}
                     tabSize={tabSize}
                     encoding="UTF-8"
                     onToggleTerminal={() => setTerminalOpen(prev => !prev)}

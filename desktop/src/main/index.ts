@@ -1,5 +1,8 @@
-import { app, shell, BrowserWindow, ipcMain, Menu, dialog, globalShortcut } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, Menu, dialog, globalShortcut, session } from 'electron'
 import { join } from 'path'
+
+// Allow Web Audio and autoplay without user gesture requirements
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 // import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 
 import { PtyManager } from './pty/ptyManager'
@@ -7,6 +10,7 @@ import { registerPtyHandlers, cleanupAllSessions } from './pty/ptyServer'
 import { TerminalWebSocketServer } from './terminal/terminalServer'
 import { registerTerminalHandlers } from './ipc/terminal.ipc'
 import { registerFileSystemHandlers } from './ipc/filesystem.ipc'
+import { registerGitHandlers } from './ipc/git.ipc'
 import { registerAgentHandlers } from './ipc/agent.ipc'
 import { registerSystemHandlers } from './ipc/system.ipc'
 
@@ -69,8 +73,10 @@ function createWindow(): void {
         minWidth: 1200,
         minHeight: 800,
         show: false,
-        backgroundColor: '#0a0a0f',
-        autoHideMenuBar: false,
+        frame: false,
+        titleBarStyle: 'hidden',
+        backgroundColor: '#f5f6fb',
+        autoHideMenuBar: true,
         webPreferences: {
             preload: join(__dirname, '../preload/index.js'),
             sandbox: false,
@@ -83,6 +89,19 @@ function createWindow(): void {
     mainWindow.on('ready-to-show', () => {
         mainWindow?.show()
     })
+
+    const broadcastWindowState = (): void => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('window:state', {
+                isMaximized: mainWindow.isMaximized(),
+                isFullScreen: mainWindow.isFullScreen()
+            })
+        }
+    }
+    mainWindow.on('maximize', broadcastWindowState)
+    mainWindow.on('unmaximize', broadcastWindowState)
+    mainWindow.on('enter-full-screen', broadcastWindowState)
+    mainWindow.on('leave-full-screen', broadcastWindowState)
 
     mainWindow.webContents.setWindowOpenHandler((details) => {
         shell.openExternal(details.url)
@@ -176,6 +195,14 @@ app.whenReady().then(() => {
     // Start WebSocket terminal server
     terminalServer.start()
 
+    // Allow media / microphone permissions for speech and audio analysis
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+        callback(permission === 'media')
+    })
+    session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+        return permission === 'media'
+    })
+
     createWindow()
     createOverlayWindow()
 
@@ -234,6 +261,7 @@ app.whenReady().then(() => {
 
     registerTerminalHandlers(ipcMain, ptyManager, mainWindow)
     registerFileSystemHandlers(ipcMain)
+    registerGitHandlers(ipcMain)
     registerAgentHandlers(ipcMain, mainWindow)
     registerSystemHandlers(ipcMain, mainWindow)
 
