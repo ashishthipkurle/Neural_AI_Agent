@@ -39,6 +39,33 @@ class TelegramBot:
         setup_commands(self.application, self.auth)
         
         await self.application.initialize()
+        try:
+            from telegram import BotCommand
+            await self.application.bot.set_my_commands([
+                BotCommand("start", "Open remote control dashboard"),
+                BotCommand("agents", "Switch between all 7 AI agents"),
+                BotCommand("agent", "Switch active agent by name"),
+                BotCommand("research", "Deep research topic + send PDF"),
+                BotCommand("task", "Run multi-step autonomous task"),
+                BotCommand("pc", "Control PC apps, settings, OS"),
+                BotCommand("screenshot", "Capture & send desktop screen"),
+                BotCommand("status", "System & agent diagnostics"),
+                BotCommand("stop", "Stop active task and voice"),
+                BotCommand("workflows", "List saved workflows"),
+                BotCommand("run", "Run a saved workflow"),
+                BotCommand("reports", "List generated PDF/MD reports"),
+                BotCommand("getfile", "Download a workspace file"),
+                BotCommand("indra", "Message Indra (Home & Research)"),
+                BotCommand("vayu", "Message Vayu (PC Control)"),
+                BotCommand("shilpi", "Message Shilpi (Coding)"),
+                BotCommand("kubera", "Message Kubera (Trading)"),
+                BotCommand("vajra", "Message Vajra (Cybersecurity)"),
+                BotCommand("setu", "Message Setu (Workflows)"),
+                BotCommand("vani", "Message Vani (Content Studio)"),
+                BotCommand("help", "Show all commands"),
+            ])
+        except Exception as menu_err:
+            logger.debug(f"Could not publish Telegram command menu: {menu_err}")
         logger.info("Telegram Bot Initialized.")
 
     async def start(self):

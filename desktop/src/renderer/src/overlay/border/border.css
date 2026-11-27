@@ -1,0 +1,19 @@
+/* DO NOT EDIT. Blur lives on the .ov-blur PARENT because CSS applies filter BEFORE mask. */
+:root{--ov-in:24px;
+ --ov-c1:#FF9F0A;--ov-c2:#FF375F;--ov-c3:#BF5AF2;--ov-c4:#5E5CE6;--ov-c5:#0A84FF;--ov-c6:#64D2FF;--ov-c7:#30D158}
+html,body{margin:0;height:100%;background:transparent;overflow:hidden}
+.ov-edge{position:fixed;inset:0;overflow:hidden;pointer-events:none;opacity:0;transition:opacity .35s ease}
+.ov-edge.on{opacity:1}
+.ov-blur{--e:16px;--t:3px;position:absolute;inset:0;filter:blur(2px)}
+.ov-blur.glow{--e:24px;--t:8px;filter:blur(8px);opacity:.85}
+.ov-blur.haze{--e:32px;--t:16px;filter:blur(18px);opacity:.25}
+.ov-blur.trail{--t:8px;filter:blur(5px);opacity:.8}
+.ov-ring{position:absolute;inset:calc(var(--e) * -1);padding:calc(var(--e) + var(--t));
+ border-radius:calc(var(--ov-in) + var(--e) + var(--t));overflow:hidden;
+ -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;
+ mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude}
+.ov-sweep{position:absolute;left:50%;top:50%;width:max(250vw,250vh);aspect-ratio:1;translate:-50% -50%;
+ background:conic-gradient(var(--ov-c1),var(--ov-c2),var(--ov-c3),var(--ov-c4),var(--ov-c5),var(--ov-c6),var(--ov-c7),var(--ov-c1))}
+.ov-sweep.drift{background:conic-gradient(from 90deg,transparent 0 16%,#FF375F 32%,transparent 50%,#64D2FF 70%,transparent 86%,transparent 100%)}
+.ov-sweep.comet{background:conic-gradient(transparent 0 66%,rgba(255,255,255,.7) 94%,transparent 100%)}
+

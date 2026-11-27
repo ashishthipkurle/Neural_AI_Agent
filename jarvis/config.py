@@ -17,7 +17,7 @@ def get_available_models():
     except Exception:
         return []
 
-def verify_model_works(model_name: str) -> bool:
+def verify_model_works(model_name: str, timeout: int = 45) -> bool:
     """Send a tiny request to verify the model actually loads (catches 403 AND 500 OOM)."""
     try:
         req = urllib.request.Request("http://localhost:11434/api/generate", method="POST")
@@ -26,9 +26,9 @@ def verify_model_works(model_name: str) -> bool:
             "model": model_name,
             "prompt": "hi",
             "stream": False,
-            "options": {"num_predict": 1}
+            "options": {"num_predict": 1, "num_ctx": 2048}
         })
-        with urllib.request.urlopen(req, payload.encode(), timeout=30) as response:
+        with urllib.request.urlopen(req, payload.encode(), timeout=timeout) as response:
             return response.status == 200
     except Exception:
         return False
@@ -40,18 +40,20 @@ def get_chat_model():
     """
     models = get_available_models()
 
-    # Priority list -- matches installed cloud models on this system
+    # Priority list -- Local models first for fast, instant, offline execution
     priority = [
-        # -- Cloud Models (no local RAM needed) --
+        # -- Local Fast & Reliable (works offline, zero rate limits, fits low RAM) --
+        "qwen2.5:1.5b",
+        "phi3:mini",
+        "deepseek-coder:6.7b",
+        "qwen2.5-coder:7b",
+        "llama3.1:8b",
+        # -- Cloud Models --
         "minimax-m2:cloud",
         "glm-5:cloud",
         "gpt-oss:120b-cloud",
         "kimi-k2.5:cloud",
         "gpt-oss:20b-cloud",
-        "qwen3-coder:480b-cloud",
-        # -- Local Fallback (works offline, no rate limits) --
-        "phi3:mini",
-        "deepseek-coder:6.7b",
     ]
 
     for m in priority:
@@ -74,14 +76,13 @@ def get_vision_model():
     models = get_available_models()
 
     priority = [
-        # -- Cloud Vision Model --
-        "qwen3-vl:235b-instruct-cloud",
-        # -- Cloud fallbacks that can handle vision --
-        "minimax-m2:cloud",
-        "glm-5:cloud",
-        # -- Local Vision (works offline!) --
+        # -- Local Vision (Fast, works offline on disk) --
         "llava:latest",
         "llava",
+        # -- Cloud Vision Model --
+        "qwen3-vl:235b-instruct-cloud",
+        "minimax-m2:cloud",
+        "glm-5:cloud",
     ]
 
     for m in priority:

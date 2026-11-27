@@ -79,5 +79,41 @@ export function registerSystemHandlers(ipcMain: IpcMain, mainWindow: BrowserWind
         }
     })
 
+    // Window controls for frameless window
+    ipcMain.removeHandler('window:minimize')
+    ipcMain.handle('window:minimize', () => {
+        const win = BrowserWindow.getFocusedWindow() || mainWindow
+        win?.minimize()
+    })
 
+    ipcMain.removeHandler('window:maximize')
+    ipcMain.handle('window:maximize', () => {
+        const win = BrowserWindow.getFocusedWindow() || mainWindow
+        if (win) {
+            win.isMaximized() ? win.unmaximize() : win.maximize()
+        }
+    })
+
+    ipcMain.removeHandler('window:toggleFullScreen')
+    ipcMain.handle('window:toggleFullScreen', () => {
+        const win = BrowserWindow.getFocusedWindow() || mainWindow
+        if (win) {
+            win.setFullScreen(!win.isFullScreen())
+        }
+    })
+
+    ipcMain.removeHandler('window:close')
+    ipcMain.handle('window:close', () => {
+        const win = BrowserWindow.getFocusedWindow() || mainWindow
+        win?.close()
+    })
+
+    ipcMain.removeHandler('window:getState')
+    ipcMain.handle('window:getState', () => {
+        const win = BrowserWindow.getFocusedWindow() || mainWindow
+        return {
+            isMaximized: !!win?.isMaximized(),
+            isFullScreen: !!win?.isFullScreen()
+        }
+    })
 }

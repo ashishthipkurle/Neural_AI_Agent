@@ -308,16 +308,17 @@ async def coder_node(state: AgentState, config: RunnableConfig) -> Dict[str, Any
     No subagent dispatch. No plan mode. The LLM decides what to do.
     """
     from agent.core.llm_provider import get_llm_with_tools
-    from agent.graph.tools import CODER_TOOLS
+    from agent.graph.tools import CODER_TOOLS, get_active_workspace_root
 
     app_config = config.get("configurable", {}).get("app_config", {})
-    cwd = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    cwd = get_active_workspace_root()
+    requested_model = app_config.get("llm", {}).get("coding_model") or app_config.get("llm", {}).get("model_name")
 
     try:
-        llm = get_llm_with_tools(app_config, CODER_TOOLS)
+        llm = get_llm_with_tools(app_config, CODER_TOOLS, model_name=requested_model)
     except Exception:
         from agent.core.llm_provider import get_llm
-        llm = get_llm(app_config)
+        llm = get_llm(app_config, model_name=requested_model)
 
     # Build system prompt
     git_info = _get_git_info(cwd)

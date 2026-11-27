@@ -25,6 +25,12 @@ logger = logging.getLogger("graph.executor")
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
+def get_active_workspace_root() -> str:
+    env_root = os.environ.get("ACTIVE_WORKSPACE_ROOT")
+    if env_root and os.path.exists(env_root):
+        return os.path.abspath(env_root)
+    return WORKSPACE_ROOT
+
 MAX_TOOL_ROUNDS = 12
 LLM_RETRY_ATTEMPTS = 2
 
@@ -109,13 +115,14 @@ CRITICAL RULES:
 
 def _get_workspace_listing() -> str:
     """Get a compact listing of the workspace root."""
+    root = get_active_workspace_root()
     try:
-        entries = os.listdir(WORKSPACE_ROOT)
-        dirs = [e + "/" for e in entries if os.path.isdir(os.path.join(WORKSPACE_ROOT, e)) and not e.startswith('.')]
-        files = [e for e in entries if os.path.isfile(os.path.join(WORKSPACE_ROOT, e)) and not e.startswith('.')]
+        entries = os.listdir(root)
+        dirs = [e + "/" for e in entries if os.path.isdir(os.path.join(root, e))]
+        files = [e for e in entries if os.path.isfile(os.path.join(root, e))]
         return "\n".join(sorted(dirs) + sorted(files))
-    except Exception:
-        return "(could not list)"
+    except Exception as err:
+        return f"(could not list: {err})"
 
 
 def _get_tool_map():
@@ -227,9 +234,10 @@ async def executor_node(state: AgentState, config: RunnableConfig) -> Dict[str, 
         pass
 
     workspace_listing = _get_workspace_listing()
+    active_root = get_active_workspace_root()
     messages = [
         SystemMessage(content=EXECUTOR_PROMPT.format(
-            workspace=WORKSPACE_ROOT,
+            workspace=active_root,
             workspace_listing=workspace_listing
         )),
         HumanMessage(content=f"EXECUTE: {task_desc}"),

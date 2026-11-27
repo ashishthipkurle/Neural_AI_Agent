@@ -97,31 +97,29 @@ class TelegramSkill(BaseSkill):
         super().on_load()
 
     async def on_start(self):
-        """Start polling on start (with increased timeout handling)."""
+        """Start Telegram skill. Primary polling is handled by main agent bot."""
         if self.application and not self._polling_started:
-            self.logger.info("Starting Telegram polling...")
             try:
-                self.logger.info("Initializing Telegram app...")
+                self.logger.info("Initializing Telegram skill app...")
                 await self.application.initialize()
-                
-                self.logger.info("Starting Telegram app...")
                 await self.application.start()
                 
-                self.logger.info("Starting updaters...")
-                # start_polling returns after starting the updater; updater keeps running in background.
-                await self.application.updater.start_polling()
-                self._polling_started = True
-                self._ensure_polling_monitor()
-                self.logger.info("Telegram polling started.")
+                # Only start polling if explicitly enabled for skill (otherwise main TelegramBot handles polling)
+                if os.environ.get("TELEGRAM_SKILL_POLL", "false").lower() == "true":
+                    self.logger.info("Starting Telegram skill polling...")
+                    await self.application.updater.start_polling()
+                    self._polling_started = True
+                    self._ensure_polling_monitor()
+                    self.logger.info("Telegram skill polling started.")
+                else:
+                    self.logger.info("Telegram skill ready for outgoing notifications (inbound handled by main bot).")
                 
-                if self.trading_loop:
+                if self.trading_loop and os.environ.get("TRADING_ENABLED", "false").lower() == "true":
                     self.logger.info("Starting Autonomous Trading Loop...")
                     self.trading_loop.start()
                     
             except Exception as e:
-                self.logger.error(f"Failed to start polling: {e}")
-                import traceback
-                self.logger.error(traceback.format_exc())
+                self.logger.warning(f"Telegram skill init note: {e}")
         elif self.application and self._polling_started:
             # Polling was started previously; ensure monitor exists.
             self._ensure_polling_monitor()
@@ -955,7 +953,7 @@ class TelegramSkill(BaseSkill):
             name=self.name,
             version="1.1.0",
             description="Telegram messaging and approval system (Bidirectional).",
-            actions=["send_message", "request_approval", "send_document"],
+            actions=["send_message", "request_approval", "send_document", "send_photo"],
             requires=["python-telegram-bot"],
             permissions=["network"]
         )
@@ -982,13 +980,15 @@ class TelegramSkill(BaseSkill):
             approved = await self.request_approval(description, risk_level)
             return SkillResult(success=True, data={"approved": approved})
 
-        elif action == "send_document":
+        elif action in ("send_document", "send_photo"):
+            is_photo = action == "send_photo"
+            media_label = "Photo" if is_photo else "Document"
             path = params.get('path')
             caption = params.get('caption')
             chat_id = params.get('chat_id')
 
             if not path:
-                return SkillResult(success=False, error="No document path provided.")
+                return SkillResult(success=False, error=f"No {media_label.lower()} path provided.")
 
             if not self.bot:
                 return SkillResult(success=False, error="Telegram bot not initialized.")
@@ -1003,28 +1003,21 @@ class TelegramSkill(BaseSkill):
 
             try:
                 # Robustly handle sending:
-                # If self.bot is the wrapper, it has send_document(document_path=...)
-                # If self.bot is ExtBot (raw), it needs send_document(chat_id=..., document=open(...))
-                
-                # Check if it's the wrapper (has 'auth' attribute usually, or check method signature?)
-                # Safest: Try wrapper signature, fallback to raw.
-                
-                # Actually, based on logs, self.bot IS the ExtBot. Use the raw interface directly.
+                # If self.bot is ExtBot (raw), it expects chat_id=..., document/photo=open(...).
                 with open(path, 'rb') as f:
-                    await self.bot.send_document(
-                        chat_id=target_chat,
-                        document=f,
-                        caption=caption
-                    )
+                    if is_photo:
+                        await self.bot.send_photo(chat_id=target_chat, photo=f, caption=caption)
+                    else:
+                        await self.bot.send_document(chat_id=target_chat, document=f, caption=caption)
 
-                # Track that a document was sent for this chat, so the inbound handler can avoid duplicating output.
+                # Track that an attachment was sent for this chat, so the inbound handler can avoid duplicating output.
                 cid = str(target_chat)
                 self._sent_document_counter[cid] = self._sent_document_counter.get(cid, 0) + 1
-                return SkillResult(success=True, message=f"Document sent: {path}")
+                return SkillResult(success=True, message=f"{media_label} sent: {path}")
             except Exception as e:
-                self.logger.error(f"Failed to send document: {e}")
+                self.logger.error(f"Failed to send {media_label.lower()}: {e}")
                 return SkillResult(success=False, error=f"Send failed: {e}")
-            
+
         return SkillResult(success=False, error=f"Unknown action: {action}")
 
     async def send_message(self, text: str, chat_id: str = None) -> bool:

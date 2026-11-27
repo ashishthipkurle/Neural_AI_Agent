@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, clipboard } from 'electron'
 
 // Terminal API - VS Code-grade terminal with tabs & shells
 const terminalAPI = {
@@ -38,8 +38,10 @@ const terminalAPI = {
 const fsAPI = {
     openFolder: (): Promise<string | null> =>
         ipcRenderer.invoke('fs:openFolder'),
-    listDir: (dirPath: string): Promise<Array<{ name: string; path: string; type: 'file' | 'directory' }>> =>
+    listDir: (dirPath: string): Promise<Array<{ name: string; path: string; type: 'file' | 'directory'; kind?: string; relativePath?: string; isIgnored?: boolean; isHidden?: boolean; error?: string }>> =>
         ipcRenderer.invoke('fs:listDir', dirPath),
+    readDir: (workspaceRoot: string, relativePath?: string): Promise<Array<any>> =>
+        ipcRenderer.invoke('fs:readDir', workspaceRoot, relativePath),
     listFilesRecursive: (rootPath: string, maxDepth?: number): Promise<Array<{ name: string; relativePath: string; absolutePath: string; isDirectory: boolean }>> =>
         ipcRenderer.invoke('fs:listFilesRecursive', rootPath, maxDepth),
     readFile: (filePath: string): Promise<string> =>
@@ -52,6 +54,8 @@ const fsAPI = {
         ipcRenderer.invoke('fs:createFolder', dirPath),
     rename: (oldPath: string, newPath: string): Promise<void> =>
         ipcRenderer.invoke('fs:rename', oldPath, newPath),
+    copyPath: (sourcePath: string, destPath: string): Promise<void> =>
+        ipcRenderer.invoke('fs:copyPath', sourcePath, destPath),
     delete: (targetPath: string): Promise<boolean> =>
         ipcRenderer.invoke('fs:delete', targetPath),
     reveal: (targetPath: string): Promise<void> =>
@@ -92,8 +96,16 @@ const gitAPI = {
         ipcRenderer.invoke('git:createBranch', params),
     sync: (params: { rootPath: string; action: 'push' | 'pull' | 'fetch' }) =>
         ipcRenderer.invoke('git:sync', params),
+    remotes: (rootPath: string) =>
+        ipcRenderer.invoke('git:remotes', rootPath),
+    setRemote: (params: { rootPath: string; name?: string; url: string }) =>
+        ipcRenderer.invoke('git:setRemote', params),
     init: (rootPath: string) =>
-        ipcRenderer.invoke('git:init', rootPath)
+        ipcRenderer.invoke('git:init', rootPath),
+    log: (params: { rootPath: string; maxCount?: number }) =>
+        ipcRenderer.invoke('git:log', params),
+    commitDetails: (params: { rootPath: string; hash: string }) =>
+        ipcRenderer.invoke('git:commitDetails', params)
 }
 
 // Agent API
@@ -108,7 +120,9 @@ const agentAPI = {
         ipcRenderer.on('agent:sync', handler)
         return () => ipcRenderer.removeListener('agent:sync', handler)
     },
-    cancel: (): void => ipcRenderer.send('agent:cancel')
+    cancel: (): void => ipcRenderer.send('agent:cancel'),
+    setOverlayIgnoreMouse: (ignore: boolean): void => ipcRenderer.send('overlay:setIgnoreMouse', ignore),
+    setOverlayMotion: (motion: 'reduced' | 'normal' | boolean): void => ipcRenderer.send('overlay:setMotion', motion)
 }
 
 // Tasks API
@@ -121,12 +135,35 @@ const tasksAPI = {
 const extensionsAPI = {
     list: (workspaceRoot?: string) =>
         ipcRenderer.invoke('extensions:list', workspaceRoot),
+    search: (query: string) =>
+        ipcRenderer.invoke('extensions:search', query),
     install: (extensionId: string) =>
         ipcRenderer.invoke('extensions:install', extensionId),
     uninstall: (extensionId: string) =>
         ipcRenderer.invoke('extensions:uninstall', extensionId),
     toggle: (params: { extensionId: string; enabled: boolean }) =>
-        ipcRenderer.invoke('extensions:toggle', params)
+        ipcRenderer.invoke('extensions:toggle', params),
+    getTheme: (params: { extensionId: string; themePath: string }) =>
+        ipcRenderer.invoke('extensions:getTheme', params)
+}
+
+// Workspace API
+const workspaceAPI = {
+    getDiagnostics: () =>
+        ipcRenderer.invoke('workspace:getDiagnostics'),
+    getBuildStamp: () =>
+        ipcRenderer.invoke('workspace:getBuildStamp'),
+    detectProject: (rootPath: string) =>
+        ipcRenderer.invoke('workspace:detectProject', rootPath),
+    compareWithDisk: (params: { rootPath: string; explorerPaths: string[] }) =>
+        ipcRenderer.invoke('workspace:compareWithDisk', params),
+    setActiveRoot: (rootPath: string | null) =>
+        ipcRenderer.invoke('workspace:setActiveRoot', rootPath),
+    onIpcLog: (callback: (record: any) => void): (() => void) => {
+        const handler = (_: any, record: any) => callback(record)
+        ipcRenderer.on('workspace:ipcLog', handler)
+        return () => ipcRenderer.removeListener('workspace:ipcLog', handler)
+    }
 }
 
 // System API
@@ -177,6 +214,7 @@ if (process.contextIsolated) {
             git: gitAPI,
             tasks: tasksAPI,
             extensions: extensionsAPI,
+            workspace: workspaceAPI,
             agent: agentAPI,
             system: systemAPI,
             menu: menuAPI,
@@ -187,11 +225,15 @@ if (process.contextIsolated) {
             git: gitAPI,
             tasks: tasksAPI,
             extensions: extensionsAPI,
+            workspace: workspaceAPI,
             agent: agentAPI,
             system: systemAPI,
             menu: menuAPI,
             window: windowAPI,
             win: windowAPI,
+            clipboard: {
+                writeText: (text: string) => clipboard.writeText(text),
+            },
         })
     } catch (error) {
         console.error(error)
@@ -200,7 +242,7 @@ if (process.contextIsolated) {
     // @ts-ignore
     window.terminalAPI = terminalAPI
     // @ts-ignore
-    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, extensions: extensionsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
+    window.api = { win: windowAPI, terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, extensions: extensionsAPI, workspace: workspaceAPI, agent: agentAPI, system: systemAPI, menu: menuAPI }
     // @ts-ignore
-    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, extensions: extensionsAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI }
+    window.electronAPI = { terminal: terminalAPI, fs: fsAPI, git: gitAPI, tasks: tasksAPI, extensions: extensionsAPI, workspace: workspaceAPI, agent: agentAPI, system: systemAPI, menu: menuAPI, window: windowAPI, win: windowAPI, clipboard: { writeText: (text: string) => clipboard.writeText(text) } }
 }

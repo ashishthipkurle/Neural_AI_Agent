@@ -15,7 +15,7 @@ class VoiceEvents:
     def __init__(self, broadcast_callback: Optional[Callable] = None):
         self.broadcast_callback = broadcast_callback
 
-    def publish(self, state: str, level: float = 0.0, transcript: str = "", message: str = "", task_id: str = "", step: str = ""):
+    def publish(self, state: str, level: float = 0.0, transcript: str = "", message: str = "", task_id: str = "", step: str = "", spectrum=None):
         event = {
             "type": "voice_state",
             "state": state,
@@ -26,6 +26,8 @@ class VoiceEvents:
             "step": step,
             "timestamp": datetime.utcnow().isoformat()
         }
+        if spectrum is not None:
+            event["spectrum"] = spectrum
         if self.broadcast_callback:
             try:
                 self.broadcast_callback(event)

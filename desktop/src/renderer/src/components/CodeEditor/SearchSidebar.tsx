@@ -192,8 +192,7 @@ export const SearchSidebar: React.FC<SearchSidebarProps> = ({
     return (
         <section
             aria-label="Search workspace"
-            className="w-full h-full neural-glass-card flex flex-col select-none overflow-hidden animate-panel-rise"
-            style={{ animationDelay: '50ms' }}
+            className="w-full h-full bg-[#fafbfe] dark:bg-[#141320] flex flex-col select-none overflow-hidden"
         >
             {/* Header */}
             <div className="h-10 px-3 border-b border-[rgba(22,21,40,0.06)] dark:border-[rgba(255,255,255,0.06)] flex items-center justify-between">

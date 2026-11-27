@@ -1,7 +1,8 @@
 import { createRoot } from "react-dom/client";
-import App from "./App";
-import VoiceOverlay from "./components/VoiceOverlay";
-import "./index.css";
+import { purgeOversizedStorage } from "./lib/safeStorage";
+
+// Purge any bloated legacy keys on boot to guarantee quota availability
+purgeOversizedStorage();
 
 function formatUnknownError(err: unknown): string {
 	if (err instanceof Error) return `${err.name}: ${err.message}\n${err.stack ?? ''}`.trim();
@@ -44,11 +45,32 @@ function showFatalOverlay(title: string, err: unknown) {
 }
 
 window.addEventListener('error', (event) => {
-	showFatalOverlay('Renderer error', (event as ErrorEvent).error ?? (event as ErrorEvent).message);
+	const error = (event as ErrorEvent).error;
+	const msg = String(error?.message || (event as ErrorEvent).message || '');
+	// Never fatal-crash the UI on storage quota warnings; auto-heal instead
+	if (error?.name === 'QuotaExceededError' || msg.includes('exceeded the quota') || msg.includes('QuotaExceededError')) {
+		console.warn('[main] Suppressed QuotaExceededError in window.onerror; purging storage...');
+		try {
+			purgeOversizedStorage();
+		} catch {}
+		event.preventDefault?.();
+		return;
+	}
+	showFatalOverlay('Renderer error', error ?? (event as ErrorEvent).message);
 });
 
 window.addEventListener('unhandledrejection', (event) => {
-	showFatalOverlay('Unhandled promise rejection', (event as PromiseRejectionEvent).reason);
+	const reason = (event as PromiseRejectionEvent).reason;
+	const msg = String(reason?.message || reason || '');
+	if (reason?.name === 'QuotaExceededError' || msg.includes('exceeded the quota') || msg.includes('QuotaExceededError')) {
+		console.warn('[main] Suppressed unhandled QuotaExceededError rejection; purging storage...');
+		try {
+			purgeOversizedStorage();
+		} catch {}
+		event.preventDefault?.();
+		return;
+	}
+	showFatalOverlay('Unhandled promise rejection', reason);
 });
 
 try {
@@ -56,10 +78,24 @@ try {
 	if (!rootEl) {
 		showFatalOverlay('Fatal', 'Missing #root element in index.html');
 	} else {
-		if (window.location.hash === '#/overlay') {
-			createRoot(rootEl).render(<VoiceOverlay />);
+		const isOverlay = window.location.hash === '#/overlay' || window.location.hash === '#overlay';
+		if (isOverlay) {
+			document.documentElement.style.background = 'transparent';
+			document.body.className = '';
+			document.body.style.background = 'transparent';
+			rootEl.style.background = 'transparent';
+			rootEl.innerHTML = '';
+			import('./components/VoiceOverlay')
+				.then(({ default: VoiceOverlay }) => {
+					createRoot(rootEl).render(<VoiceOverlay />);
+				})
+				.catch((err) => showFatalOverlay('Overlay startup error', err));
 		} else {
-			createRoot(rootEl).render(<App />);
+			Promise.all([import('./index.css'), import('./App')])
+				.then(([, { default: App }]) => {
+					createRoot(rootEl).render(<App />);
+				})
+				.catch((err) => showFatalOverlay('App startup error', err));
 		}
 	}
 } catch (err) {

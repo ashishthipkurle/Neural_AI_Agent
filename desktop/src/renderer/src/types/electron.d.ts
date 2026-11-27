@@ -73,6 +73,34 @@ export interface ExtensionItem {
     }
 }
 
+export interface WorkspaceDiagnosticState {
+    activeRoot: string | null
+    workspaceId: string | null
+    indexStatus: {
+        state: 'uninitialized' | 'indexing' | 'ready' | 'error'
+        fileCount: number
+        lastIndexedAt?: number
+    }
+    watcherStatus: {
+        active: boolean
+        watchedPath: string | null
+    }
+    sandboxRoots: string[]
+    agentBoundRoot: string | null
+    gitRoot: string | null
+    terminalCwds: string[]
+    lastIpcErrors: Array<{
+        timestamp: number
+        channel: string
+        error: string
+        workspaceId?: string
+    }>
+    buildStamp?: {
+        commit: string
+        builtAt: string
+    }
+}
+
 export interface ElectronAPI {
     terminal: {
         create: (data: { id: string; cwd: string; shell: string }) => Promise<any>
@@ -86,13 +114,15 @@ export interface ElectronAPI {
     }
     fs: {
         openFolder: () => Promise<string | null>
-        listDir: (dirPath: string) => Promise<Array<{ name: string; path: string; type: 'file' | 'directory' }>>
+        listDir: (dirPath: string) => Promise<Array<{ name: string; path: string; type: 'file' | 'directory'; kind?: string; relativePath?: string; isIgnored?: boolean; isHidden?: boolean; error?: string }>>
+        readDir?: (workspaceRoot: string, relativePath?: string) => Promise<Array<any>>
         listFilesRecursive: (rootPath: string, maxDepth?: number) => Promise<Array<{ name: string; relativePath: string; absolutePath: string; isDirectory: boolean }>>
         readFile: (filePath: string) => Promise<string>
         writeFile: (filePath: string, content: string) => Promise<void>
         createFile: (filePath: string, initialContent?: string) => Promise<void>
         createFolder: (dirPath: string) => Promise<void>
         rename: (oldPath: string, newPath: string) => Promise<void>
+        copyPath?: (sourcePath: string, destPath: string) => Promise<void>
         delete: (targetPath: string) => Promise<boolean>
         reveal: (targetPath: string) => Promise<void>
         exists: (filePath: string) => Promise<boolean>
@@ -147,23 +177,39 @@ export interface ElectronAPI {
         branches: (rootPath: string) => Promise<GitBranchesResult>
         checkout: (params: { rootPath: string; branch: string }) => Promise<{ success: boolean; stdout?: string; error?: string }>
         createBranch: (params: { rootPath: string; branch: string }) => Promise<{ success: boolean; stdout?: string; error?: string }>
-        sync: (params: { rootPath: string; action: 'push' | 'pull' | 'fetch' }) => Promise<{ success: boolean; stdout?: string; error?: string }>
-        init: (rootPath: string) => Promise<{ success: boolean; stdout?: string; error?: string }>
+        sync: (params: { rootPath: string; action: 'push' | 'pull' | 'fetch' }) => Promise<{ success: boolean; stdout?: string; error?: string; needsRemote?: boolean }>
+        remotes?: (rootPath: string) => Promise<{ remotes: Array<{ name: string; fetchUrl: string; pushUrl: string }> }>
+        setRemote?: (params: { rootPath: string; name?: string; url: string }) => Promise<{ success: boolean; error?: string; remotes: Array<{ name: string; fetchUrl: string; pushUrl: string }> }>
+        init: (rootPath: string) => Promise<{ success: boolean; branch?: string; stdout?: string; error?: string }>
+        log?: (params: { rootPath: string; maxCount?: number }) => Promise<{ commits: Array<{ hash: string; shortHash: string; parents: string[]; author: string; email: string; date: string; subject: string; refs: string[] }> }>
+        commitDetails?: (params: { rootPath: string; hash: string }) => Promise<{ files: Array<{ status: string; path: string }> }>
     }
     tasks?: {
         detect: (rootPath: string) => Promise<DetectedTask[]>
     }
     extensions?: {
         list: (workspaceRoot?: string) => Promise<ExtensionItem[]>
-        install: (extensionId: string) => Promise<{ success: boolean }>
+        search?: (query: string) => Promise<ExtensionItem[]>
+        install: (extensionId: string | Partial<ExtensionItem>) => Promise<{ success: boolean; manifest?: any }>
         uninstall: (extensionId: string) => Promise<{ success: boolean }>
         toggle: (params: { extensionId: string; enabled: boolean }) => Promise<{ success: boolean }>
+        getTheme?: (params: { extensionId: string; themePath: string }) => Promise<any>
+    }
+    workspace?: {
+        getDiagnostics: () => Promise<WorkspaceDiagnosticState>
+        getBuildStamp?: () => Promise<{ commit: string; builtAt: string }>
+        detectProject?: (rootPath: string) => Promise<any>
+        compareWithDisk?: (params: { rootPath: string; explorerPaths: string[] }) => Promise<any>
+        setActiveRoot: (rootPath: string | null) => Promise<{ success: boolean; workspaceId: string | null }>
+        onIpcLog?: (callback: (record: any) => void) => (() => void)
     }
     agent: {
         sendCommand: (text: string, context?: string) => Promise<void>
         onResponse: (callback: (chunk: string, done: boolean) => void) => void
         onSync: (callback: (data: any) => void) => (() => void)
         cancel: () => void
+        setOverlayIgnoreMouse?: (ignore: boolean) => void
+        setOverlayMotion?: (motion: 'reduced' | 'normal' | boolean) => void
     }
     system: {
         runCommand: (cmd: string) => Promise<{ approved: boolean, output?: string, error?: string }>
@@ -180,10 +226,19 @@ export interface ElectronAPI {
     }
     window?: WindowApiWin
     win?: WindowApiWin
+    clipboard?: {
+        writeText: (text: string) => void
+    }
 }
+
+declare module '*borderMotion.js'
 
 declare global {
     interface Window {
+        ovBorder?: {
+            show: (reduced?: boolean) => void
+            hide: () => void
+        }
         electronAPI: ElectronAPI
         api?: {
             win: WindowApiWin
@@ -192,6 +247,7 @@ declare global {
             git: ElectronAPI['git']
             tasks?: ElectronAPI['tasks']
             extensions?: ElectronAPI['extensions']
+            workspace?: ElectronAPI['workspace']
             agent: ElectronAPI['agent']
             system: ElectronAPI['system']
             menu: ElectronAPI['menu']

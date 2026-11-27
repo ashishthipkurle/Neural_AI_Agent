@@ -33,12 +33,14 @@ class Speaker:
     return immediately. A daemon thread consumes the queue and plays audio.
     """
 
-    def __init__(self, tts):
+    def __init__(self, tts, on_state_change=None):
         """
         Args:
             tts: A voice.tts.TTS instance for text-to-speech conversion.
+            on_state_change: Optional callback(state: str) called on speaking/idle transitions.
         """
         self.tts = tts
+        self.on_state_change = on_state_change
         self._queue = queue.Queue()
         self._stop_event = threading.Event()
         self._current_playing = False
@@ -73,6 +75,11 @@ class Speaker:
             try:
                 text = self._queue.get(timeout=0.1)
                 self._current_playing = True
+                if self.on_state_change:
+                    try:
+                        self.on_state_change("speaking")
+                    except Exception as ex:
+                        logger.warning(f"Error notifying speaking: {ex}")
 
                 try:
                     audio_bytes = self.tts.synthesise(text)
@@ -84,6 +91,11 @@ class Speaker:
                     logger.error(f"TTS/playback error: {e}")
 
                 self._current_playing = False
+                if self.on_state_change:
+                    try:
+                        self.on_state_change("idle")
+                    except Exception as ex:
+                        logger.warning(f"Error notifying idle: {ex}")
                 try:
                     self._queue.task_done()
                 except ValueError:
@@ -94,6 +106,11 @@ class Speaker:
             except Exception as e:
                 logger.error(f"Speaker worker error: {e}")
                 self._current_playing = False
+                if self.on_state_change:
+                    try:
+                        self.on_state_change("idle")
+                    except Exception:
+                        pass
 
         logger.info("Speaker playback worker stopped")
 
@@ -131,6 +148,11 @@ class Speaker:
                 pass
 
         self._current_playing = False
+        if self.on_state_change:
+            try:
+                self.on_state_change("idle")
+            except Exception:
+                pass
         logger.info("Speaker: emergency stop -- queue cleared, audio stopped")
 
     def start(self):

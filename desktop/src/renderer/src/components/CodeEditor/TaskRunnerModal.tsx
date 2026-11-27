@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { Play, Search, X, Terminal, Cpu, CheckCircle2 } from 'lucide-react';
 import type { DetectedTask } from '../../types/electron';
 
@@ -62,9 +63,9 @@ export const TaskRunnerModal: React.FC<TaskRunnerModalProps> = ({
         }
     };
 
-    return (
+    const modal = (
         <div
-            className="fixed inset-0 z-[10000] flex items-start justify-center pt-24 bg-black/40 backdrop-blur-xs select-none animate-in fade-in duration-150"
+            className="fixed inset-0 z-[99999] flex items-start justify-center pt-24 bg-black/50 backdrop-blur-sm select-none animate-in fade-in duration-150"
             onClick={onClose}
         >
             <div
@@ -139,4 +140,7 @@ export const TaskRunnerModal: React.FC<TaskRunnerModalProps> = ({
             </div>
         </div>
     );
+
+    if (typeof document === 'undefined') return modal;
+    return createPortal(modal, document.body);
 };

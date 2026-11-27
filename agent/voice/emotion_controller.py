@@ -5,6 +5,7 @@ This module provides emotional context for TTS output,
 adjusting prosody based on conversation context and action types.
 """
 import logging
+import re
 from typing import Optional, Dict, Any
 from dataclasses import dataclass
 from enum import Enum
@@ -35,13 +36,13 @@ class EmotionSettings:
 # Emotion to TTS settings mapping
 # Speed: 1.0=normal, >1=faster, <1=slower
 EMOTION_PROFILES: Dict[Emotion, EmotionSettings] = {
-    Emotion.NEUTRAL: EmotionSettings(1.0, 1.0, 1.0, True),
-    Emotion.HAPPY: EmotionSettings(1.1, 1.1, 1.0, False),     # +10% speed
-    Emotion.EXCITED: EmotionSettings(1.2, 1.15, 1.1, False),  # +20% speed
-    Emotion.CALM: EmotionSettings(0.85, 0.95, 0.9, True),     # -15% speed
-    Emotion.APOLOGETIC: EmotionSettings(0.8, 0.9, 0.9, True), # -20% speed
-    Emotion.CONFIDENT: EmotionSettings(1.0, 1.05, 1.05, False),
-    Emotion.CONCERNED: EmotionSettings(0.9, 0.95, 0.95, True),
+    Emotion.NEUTRAL: EmotionSettings(1.00, 1.0, 1.0, True),
+    Emotion.HAPPY: EmotionSettings(1.04, 1.08, 1.02, True),
+    Emotion.EXCITED: EmotionSettings(1.06, 1.12, 1.05, True),
+    Emotion.CALM: EmotionSettings(0.95, 0.96, 0.94, True),
+    Emotion.APOLOGETIC: EmotionSettings(0.94, 0.94, 0.94, True),
+    Emotion.CONFIDENT: EmotionSettings(1.02, 1.04, 1.04, True),
+    Emotion.CONCERNED: EmotionSettings(0.95, 0.95, 0.95, True),
 }
 
 
@@ -58,12 +59,12 @@ class EmotionController:
     
     # Keywords that suggest emotions
     EMOTION_KEYWORDS = {
-        Emotion.HAPPY: {"great", "awesome", "wonderful", "happy", "success", "done"},
-        Emotion.CONCERNED: {"error", "fail", "problem", "issue", "sorry", "unfortunately"},
+        Emotion.CONCERNED: {"error", "fail", "failed", "problem", "issue", "issues", "sorry", "unfortunately", "unable"},
+        Emotion.APOLOGETIC: {"sorry", "apologize", "apologies", "mistake", "wrong", "couldn't"},
+        Emotion.HAPPY: {"great", "awesome", "wonderful", "happy", "success", "done", "finished", "ready", "everything", "welcome", "delighted", "pleasure", "wrapped"},
         Emotion.EXCITED: {"new", "discover", "found", "interesting", "wow"},
-        Emotion.CALM: {"okay", "sure", "alright", "understood"},
-        Emotion.APOLOGETIC: {"sorry", "apologize", "mistake", "wrong"},
-        Emotion.CONFIDENT: {"will", "can", "definitely", "absolutely"},
+        Emotion.CALM: {"okay", "sure", "alright", "understood", "right"},
+        Emotion.CONFIDENT: {"will", "can", "definitely", "absolutely", "certainly", "completed"},
     }
     
     # Action types to emotions
@@ -100,7 +101,7 @@ class EmotionController:
             Detected Emotion.
         """
         text_lower = text.lower()
-        text_words = set(text_lower.split())
+        text_words = set(re.findall(r"[a-z']+", text_lower))
         
         # Check each emotion's keywords
         best_emotion = Emotion.NEUTRAL

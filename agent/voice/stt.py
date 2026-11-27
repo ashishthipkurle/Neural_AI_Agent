@@ -36,19 +36,28 @@ class SpeechToText:
             self.model = None
             return
 
-        logger.info(f"Loading faster-whisper ({model_size}) on {device} for STT...")
-        self.model = WhisperModel(model_size, device=device, compute_type="float16" if device=="cuda" else "int8")
-        logger.info("STT model loaded.")
+        try:
+            logger.info(f"Loading faster-whisper ({model_size}) on {device} for STT...")
+            self.model = WhisperModel(model_size, device=device, compute_type="float16" if device=="cuda" else "int8")
+        except Exception as e:
+            logger.warning(f"Failed to load Whisper STT on {device} ({e}), falling back to CPU...")
+            self.device = "cpu"
+            self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        logger.info(f"STT model loaded on {self.device}.")
 
-    def listen(self, audio_stream, timeout=15):
+    def listen(self, audio_stream, timeout=15, should_stop_callback=None):
         """
         Listens for a command and transcribes it.
-        Ends on VAD silence threshold or timeout.
+        Ends on VAD silence threshold, stop callback, or timeout.
         """
         if not self.model or not self.vad:
             return ""
 
-        audio_stream.start()
+        if should_stop_callback and should_stop_callback():
+            return ""
+
+        if not audio_stream.start():
+            return ""
         audio_stream.clear_buffer()
 
         frame_duration_ms = 30
@@ -59,7 +68,7 @@ class SpeechToText:
         speech_frames = []
         is_speaking = False
         silence_counter = 0
-        silence_threshold = int(1.5 * 1000 / frame_duration_ms) # 1.5s of silence marks end
+        silence_threshold = int(1.3 * 1000 / frame_duration_ms) # 1.3s of silence marks end
         
         pre_roll = []
         pre_roll_max = 15
@@ -68,6 +77,8 @@ class SpeechToText:
         start_time = time.time()
 
         while (time.time() - start_time) < timeout:
+            if should_stop_callback and should_stop_callback():
+                return ""
             block = audio_stream.get_audio_block(timeout=0.1)
             if block is None:
                 continue
@@ -108,18 +119,19 @@ class SpeechToText:
         return ""
                                     
     def _transcribe(self, audio_bytes):
-        wav_io = io.BytesIO()
-        with wave.open(wav_io, 'wb') as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(16000)
-            wav_file.writeframes(audio_bytes)
-            
-        wav_io.seek(0)
-        
         try:
-            segments, info = self.model.transcribe(wav_io, beam_size=5, vad_filter=True)
-            text = " ".join([segment.text for segment in segments])
+            audio_np = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            if float(np.sqrt(np.mean(np.square(audio_np)))) < 0.006:
+                return ""
+            segments, info = self.model.transcribe(
+                audio_np,
+                beam_size=2,
+                vad_filter=True,
+                language="en",
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+            )
+            text = " ".join([segment.text for segment in segments if getattr(segment, "no_speech_prob", 0.0) < 0.65])
             res = text.strip()
             if res:
                 logger.info(f"Heard: {res}")

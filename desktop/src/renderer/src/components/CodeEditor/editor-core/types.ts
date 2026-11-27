@@ -30,6 +30,8 @@ export interface PatchEntry {
   proposalId?: string; // optional: backed by /api/copilot/refactor
   changedLineNumbers: number[];
   isNewFile?: boolean;
+  addedLines?: number;
+  removedLines?: number;
 }
 
 export interface PendingPatchSet {

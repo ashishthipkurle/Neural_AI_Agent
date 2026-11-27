@@ -28,15 +28,14 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
     onSelectTool,
     onToggleAgentPanel,
     agentHasPendingPlan,
-    gitChangeCount = 2,
-    extensionUpdateCount = 1,
+    gitChangeCount = 0,
+    extensionUpdateCount = 0,
     onOpenSettings
 }) => {
     return (
         <aside
             aria-label="Activity rail"
-            className="w-[56px] h-full neural-glass-card flex flex-col items-center justify-between py-2.5 shrink-0 select-none z-30 animate-panel-rise"
-            style={{ animationDelay: '0ms' }}
+            className="w-[52px] h-full bg-[#f6f7fb] dark:bg-[#12111c] border-r border-[rgba(22,21,40,0.08)] dark:border-white/[0.08] flex flex-col items-center justify-between py-2.5 shrink-0 select-none z-30"
         >
             {/* Top group: Explorer, Search, Source Control, Extensions, Run & Debug */}
             <div className="w-full flex flex-col items-center gap-1.5">
@@ -45,11 +44,10 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                     title="Explorer (Ctrl+Shift+E)"
                     aria-label="Explorer"
                     onClick={() => onSelectTool('explorer')}
-                    className={`w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${
-                        activeTool === 'explorer'
-                            ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
-                            : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
-                    }`}
+                    className={`activity-rail-btn w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${activeTool === 'explorer'
+                        ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
+                        : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
+                        }`}
                 >
                     {activeTool === 'explorer' && (
                         <div className="absolute left-0 top-2 bottom-2 w-[3px] bg-[#7c5cff] rounded-r" />
@@ -62,11 +60,10 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                     title="Search (Ctrl+Shift+F)"
                     aria-label="Search"
                     onClick={() => onSelectTool('search')}
-                    className={`w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${
-                        activeTool === 'search'
-                            ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
-                            : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
-                    }`}
+                    className={`activity-rail-btn w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${activeTool === 'search'
+                        ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
+                        : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
+                        }`}
                 >
                     {activeTool === 'search' && (
                         <div className="absolute left-0 top-2 bottom-2 w-[3px] bg-[#7c5cff] rounded-r" />
@@ -79,11 +76,10 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                     title="Source Control (Ctrl+Shift+G)"
                     aria-label="Source Control"
                     onClick={() => onSelectTool('git')}
-                    className={`w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${
-                        activeTool === 'git'
-                            ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
-                            : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
-                    }`}
+                    className={`activity-rail-btn w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${activeTool === 'git'
+                        ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
+                        : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
+                        }`}
                 >
                     {activeTool === 'git' && (
                         <div className="absolute left-0 top-2 bottom-2 w-[3px] bg-[#7c5cff] rounded-r" />
@@ -101,11 +97,10 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                     title="Extensions (Ctrl+Shift+X)"
                     aria-label="Extensions"
                     onClick={() => onSelectTool('extensions')}
-                    className={`w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${
-                        activeTool === 'extensions'
-                            ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
-                            : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
-                    }`}
+                    className={`activity-rail-btn w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${activeTool === 'extensions'
+                        ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
+                        : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
+                        }`}
                 >
                     {activeTool === 'extensions' && (
                         <div className="absolute left-0 top-2 bottom-2 w-[3px] bg-[#7c5cff] rounded-r" />
@@ -133,11 +128,10 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                     title="Code Agent (Toggle)"
                     aria-label="Code Agent"
                     onClick={onToggleAgentPanel}
-                    className={`w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${
-                        isAgentPanelOpen
-                            ? 'bg-[#7c5cff]/[0.16] text-[#5838d6] dark:text-[#a78bfa]'
-                            : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
-                    }`}
+                    className={`activity-rail-btn w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${isAgentPanelOpen
+                        ? 'bg-[#7c5cff]/[0.16] text-[#5838d6] dark:text-[#a78bfa]'
+                        : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
+                        }`}
                 >
                     {isAgentPanelOpen && (
                         <div className="absolute left-0 top-2 bottom-2 w-[3px] bg-[#7c5cff] rounded-r" />
@@ -156,11 +150,10 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
                         if (onOpenSettings) onOpenSettings();
                         else onSelectTool('settings');
                     }}
-                    className={`w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${
-                        activeTool === 'settings'
-                            ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
-                            : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
-                    }`}
+                    className={`activity-rail-btn w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${activeTool === 'settings'
+                        ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
+                        : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
+                        }`}
                 >
                     <Settings size={19} strokeWidth={1.8} className="group-hover:rotate-45 transition-transform duration-300" />
                 </button>

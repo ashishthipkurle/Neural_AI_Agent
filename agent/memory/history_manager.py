@@ -215,12 +215,30 @@ Examples: Stock Market Analysis, Weather Forecast, Python Debugging, Browser Aut
                     "stream": False,
                     "options": {
                         "temperature": 0.3,
-                        "num_predict": 20
+                        "num_predict": 20,
+                        "num_ctx": 2048
                     }
                 },
-                timeout=10.0
+                timeout=15.0
             )
             
+            if response.status_code != 200:
+                # Retry with lightweight qwen2.5:1.5b
+                response = httpx.post(
+                    "http://localhost:11434/api/generate",
+                    json={
+                        "model": "qwen2.5:1.5b",
+                        "prompt": prompt,
+                        "stream": False,
+                        "options": {
+                            "temperature": 0.3,
+                            "num_predict": 20,
+                            "num_ctx": 2048
+                        }
+                    },
+                    timeout=15.0
+                )
+
             if response.status_code == 200:
                 data = response.json()
                 title = data.get("response", "").strip()

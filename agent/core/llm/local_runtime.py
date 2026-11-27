@@ -94,49 +94,51 @@ class OllamaBackend(BaseLLMBackend):
             return False
     
     def generate(self, prompt: str, config: GenerationConfig, images: Optional[List[str]] = None) -> GenerationResult:
-        if not self.client:
+        start_time = time.time()
+        try:
+            import requests
+
+            user_msg = {"role": "user", "content": prompt}
+            if images:
+                user_msg["images"] = images
+
+            payload = {
+                "model": self.model_name,
+                "messages": [user_msg],
+                "stream": False,
+                "options": {
+                    "num_ctx": 2048,
+                    "temperature": config.temperature,
+                    "num_predict": config.max_tokens,
+                }
+            }
+
+            resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=120)
+            if resp.status_code != 200 and "requires more system memory" in resp.text.lower() and self.model_name != "qwen2.5:1.5b":
+                self.logger.warning(f"Ollama RAM limit hit for {self.model_name}. Retrying with qwen2.5:1.5b...")
+                payload["model"] = "qwen2.5:1.5b"
+                resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=120)
+
+            if resp.status_code == 200:
+                data = resp.json()
+                msg = data.get("message", {}).get("content", "").strip()
+                tokens = data.get("eval_count", 0)
+                eval_dur = data.get("eval_duration", 0)
+                tps = tokens / (eval_dur / 1e9) if eval_dur > 0 else 0.0
+
+                return GenerationResult(
+                    text=msg,
+                    tokens_generated=tokens,
+                    finish_reason="stop",
+                    model_name=self.model_name,
+                    tokens_per_second=tps
+                )
+
             return GenerationResult(
-                text="Error: Ollama backend not available",
+                text=f"Error: Ollama returned {resp.status_code}: {resp.text}",
                 tokens_generated=0,
                 finish_reason="error",
                 model_name=self.model_name
-            )
-        
-        start_time = time.time()
-        try:
-            # Construct message with standard OpenAI Vision format
-            if images:
-                content_parts = [{"type": "text", "text": prompt}]
-                for img in images:
-                    # Ensure base64 prefix is present
-                    img_url = img if img.startswith("data:") else f"data:image/jpeg;base64,{img}"
-                    content_parts.append({
-                        "type": "image_url",
-                        "image_url": {"url": img_url}
-                    })
-                messages = [{"role": "user", "content": content_parts}]
-            else:
-                messages = [{"role": "user", "content": prompt}]
-
-            response = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=messages,
-                max_tokens=config.max_tokens,
-                temperature=config.temperature,
-                top_p=config.top_p,
-                stop=config.stop_sequences if config.stop_sequences else None
-            )
-            
-            duration = time.time() - start_time
-            tokens = response.usage.completion_tokens if response.usage else 0
-            tps = tokens / duration if duration > 0 else 0.0
-            
-            return GenerationResult(
-                text=response.choices[0].message.content,
-                tokens_generated=tokens,
-                finish_reason=response.choices[0].finish_reason,
-                model_name=self.model_name,
-                tokens_per_second=tps
             )
         except Exception as e:
             self.logger.error(f"Ollama generation failed: {e}")
@@ -148,35 +150,41 @@ class OllamaBackend(BaseLLMBackend):
             )
     
     def generate_stream(self, prompt: str, config: GenerationConfig, images: Optional[List[str]] = None) -> Generator[str, None, None]:
-        if not self.client:
-            yield "Error: Ollama backend not available"
-            return
-        
         try:
-            # Construct message with standard OpenAI Vision format
-            if images:
-                content_parts = [{"type": "text", "text": prompt}]
-                for img in images:
-                    img_url = img if img.startswith("data:") else f"data:image/jpeg;base64,{img}"
-                    content_parts.append({
-                        "type": "image_url",
-                        "image_url": {"url": img_url}
-                    })
-                messages = [{"role": "user", "content": content_parts}]
-            else:
-                messages = [{"role": "user", "content": prompt}]
+            import requests
+            import json
 
-            stream = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=messages,
-                max_tokens=config.max_tokens,
-                temperature=config.temperature,
-                stream=True
+            user_msg = {"role": "user", "content": prompt}
+            if images:
+                user_msg["images"] = images
+
+            payload = {
+                "model": self.model_name,
+                "messages": [user_msg],
+                "stream": True,
+                "options": {
+                    "num_ctx": 4096,
+                    "temperature": config.temperature,
+                    "num_predict": config.max_tokens,
+                }
+            }
+
+            resp = requests.post(
+                f"{self.base_url}/api/chat",
+                json=payload,
+                stream=True,
+                timeout=120
             )
             
-            for chunk in stream:
-                if chunk.choices[0].delta.content:
-                    yield chunk.choices[0].delta.content
+            if resp.status_code == 200:
+                for line in resp.iter_lines():
+                    if line:
+                        chunk = json.loads(line.decode("utf-8"))
+                        content = chunk.get("message", {}).get("content", "")
+                        if content:
+                            yield content
+            else:
+                yield f"Error: Ollama returned {resp.status_code}: {resp.text}"
         except Exception as e:
             self.logger.error(f"Ollama stream failed: {e}")
             yield f"Error: {e}"
@@ -389,44 +397,68 @@ class LocalLLMRuntime:
             self.last_tps = result.tokens_per_second
             return result.text
         
-        # Use proper chat format for Ollama to prevent hallucinated conversations
+        # Use native Ollama API with explicit num_ctx to prevent unconstrained 26GB memory allocations
         start_time = time.time()
         try:
-            if not self._backend.client:
-                return "Error: LLM not available"
-            
-            # Construct message with standard OpenAI Vision format
-            if images:
-                content_parts = [{"type": "text", "text": user_input}]
-                for img in images:
-                    img_url = img if img.startswith("data:") else f"data:image/jpeg;base64,{img}"
-                    content_parts.append({
-                        "type": "image_url",
-                        "image_url": {"url": img_url}
-                    })
-                user_message = {"role": "user", "content": content_parts}
-            else:
-                user_message = {"role": "user", "content": user_input}
+            import requests
 
             target_model = model_name if model_name else self._backend.model_name
-            response = self._backend.client.chat.completions.create(
-                model=target_model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    user_message
-                ],
-                max_tokens=1500,  # Increased strictly for complex JSON outputs from Vision LLMs
-                temperature=0.7,
-                stop=["User:", "Human:", "\n\nUser", "\n\nHuman"]  # Stop before hallucinating next turn
+            user_msg = {"role": "user", "content": user_input}
+            if images:
+                user_msg["images"] = images
+
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append(user_msg)
+
+            payload = {
+                "model": target_model,
+                "messages": messages,
+                "stream": False,
+                "options": {
+                    "num_ctx": 4096,
+                    "temperature": 0.7,
+                    "num_predict": 1024,
+                }
+            }
+
+            resp = requests.post(
+                f"{self._backend.base_url}/api/chat",
+                json=payload,
+                timeout=120
             )
+
+            if resp.status_code == 200:
+                data = resp.json()
+                msg = data.get("message", {}).get("content", "").strip()
+                eval_count = data.get("eval_count", 0)
+                eval_duration = data.get("eval_duration", 0)
+                if eval_duration > 0:
+                    self.last_tps = eval_count / (eval_duration / 1e9)
+                return msg
+
+            # If model returned error, log and try fallback model
+            err_data = resp.text
+            self.logger.error(f"Ollama native /api/chat returned status {resp.status_code}: {err_data}")
             
-            duration = time.time() - start_time
-            tokens = response.usage.completion_tokens if response.usage else 0
-            tps = tokens / duration if duration > 0 else 0.0
-            self.last_tps = tps # Update tracker
-            
-            return response.choices[0].message.content.strip()
-            
+            # Auto-fallback to ultra-lightweight qwen2.5:1.5b if system RAM is constrained
+            if "requires more system memory" in err_data.lower() and target_model != "qwen2.5:1.5b":
+                self.logger.warning(f"Target model '{target_model}' exceeded available RAM. Seamlessly falling back to lightweight qwen2.5:1.5b...")
+                payload["model"] = "qwen2.5:1.5b"
+                payload["options"]["num_ctx"] = 2048
+                fallback_resp = requests.post(f"{self._backend.base_url}/api/chat", json=payload, timeout=120)
+                if fallback_resp.status_code == 200:
+                    fb_data = fallback_resp.json()
+                    fb_msg = fb_data.get("message", {}).get("content", "").strip()
+                    eval_count = fb_data.get("eval_count", 0)
+                    eval_duration = fb_data.get("eval_duration", 0)
+                    if eval_duration > 0:
+                        self.last_tps = eval_count / (eval_duration / 1e9)
+                    return fb_msg
+
+            return f"Error from Ollama ({resp.status_code}): {err_data}"
+
         except Exception as e:
             self.logger.error(f"Chat failed: {e}")
             return f"Error: {e}"

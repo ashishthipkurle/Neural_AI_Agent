@@ -1,12 +1,16 @@
-import { app, shell, BrowserWindow, ipcMain, Menu, dialog, globalShortcut, session } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, Menu, dialog, globalShortcut, session, screen } from 'electron'
 import { join } from 'path'
 
 // Allow Web Audio and autoplay without user gesture requirements
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
+// Prevent Windows Chromium window occlusion & background throttling freezes on minimize/restore
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,IntensiveWakeUpThrottling')
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+app.commandLine.appendSwitch('disable-renderer-backgrounding')
+app.commandLine.appendSwitch('disable-background-timer-throttling')
 // import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 
 import { PtyManager } from './pty/ptyManager'
-import { registerPtyHandlers, cleanupAllSessions } from './pty/ptyServer'
 import { TerminalWebSocketServer } from './terminal/terminalServer'
 import { registerTerminalHandlers } from './ipc/terminal.ipc'
 import { registerFileSystemHandlers } from './ipc/filesystem.ipc'
@@ -15,6 +19,7 @@ import { registerTasksHandlers } from './ipc/tasks.ipc'
 import { registerAgentHandlers } from './ipc/agent.ipc'
 import { registerSystemHandlers } from './ipc/system.ipc'
 import { registerExtensionsHandlers } from './ipc/extensions.ipc'
+import { registerWorkspaceIpc } from './ipc/workspace.ipc'
 
 console.log('DEBUG: Main process starting...')
 
@@ -39,24 +44,85 @@ process.on('uncaughtException', (error: Error) => {
 
 let mainWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
+let overlayHideTimer: NodeJS.Timeout | null = null
+let overlayKeepTopTimer: NodeJS.Timeout | null = null
+let wsReconnectTimer: NodeJS.Timeout | null = null
+let isQuitting = false
+let multitaskOverlayActive = false
+let overlayInteractiveHover = false
+let overlayMotionReduced = false
 const ptyManager = new PtyManager()
 const terminalServer = new TerminalWebSocketServer(8765)
 
+function sendOverlayLayoutVars(): void {
+    if (!overlayWindow || overlayWindow.isDestroyed()) return
+    const display = screen.getPrimaryDisplay()
+    const b = display.bounds
+    const w = display.workArea
+    const bottomTaskbar = Math.max(0, (b.y + b.height) - (w.y + w.height))
+    const vars = {
+        '--ov-cx': `${w.x - b.x + w.width / 2}px`,
+        '--ov-bottom': `${Math.max(bottomTaskbar + 24, 64)}px`,
+        '--ov-top': `${w.y - b.y + 24}px`,
+    }
+    overlayWindow.webContents.send('agent:sync', { type: 'overlay_layout', vars })
+}
+
+function ensureOverlayOnTop(updateBounds = false): void {
+    if (!overlayWindow || overlayWindow.isDestroyed()) return
+    if (updateBounds) {
+        const bounds = screen.getPrimaryDisplay().bounds
+        overlayWindow.setBounds(bounds)
+        sendOverlayLayoutVars()
+    }
+    overlayWindow.setAlwaysOnTop(true, 'screen-saver')
+    if (!overlayInteractiveHover) {
+        overlayWindow.setIgnoreMouseEvents(true, { forward: true })
+    }
+    if (!overlayWindow.isVisible()) {
+        overlayWindow.showInactive()
+    }
+    overlayWindow.moveTop()
+}
+
 function createOverlayWindow(): void {
+    const primaryBounds = screen.getPrimaryDisplay().bounds;
     overlayWindow = new BrowserWindow({
-        width: 300,
-        height: 300,
+        x: primaryBounds.x,
+        y: primaryBounds.y,
+        width: primaryBounds.width,
+        height: primaryBounds.height,
         transparent: true,
         frame: false,
-        alwaysOnTop: true,
+        thickFrame: false,
+        alwaysOnTop: false,
         skipTaskbar: true,
+        resizable: false,
+        movable: false,
+        focusable: false,
         hasShadow: false,
+        backgroundColor: '#00000000',
         show: false, // Start hidden
         webPreferences: {
             preload: join(__dirname, '../preload/index.js'),
             sandbox: false,
             contextIsolation: true,
             nodeIntegration: false,
+            backgroundThrottling: false,
+            zoomFactor: 1.0,
+        }
+    });
+    overlayWindow.setBounds(primaryBounds);
+
+    overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+    overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    overlayWindow.webContents.on('did-finish-load', () => {
+        if (overlayWindow && !overlayWindow.isDestroyed()) {
+            overlayWindow.webContents.setZoomFactor(1);
+            overlayWindow.webContents.send('agent:sync', {
+                type: 'overlay_motion',
+                reduced: overlayMotionReduced,
+            });
         }
     });
 
@@ -84,6 +150,7 @@ function createWindow(): void {
             sandbox: false,
             contextIsolation: true,
             nodeIntegration: false,
+            backgroundThrottling: false,
             webviewTag: true // Added to allow embedding external trading sites
         }
     })
@@ -91,6 +158,14 @@ function createWindow(): void {
     mainWindow.on('ready-to-show', () => {
         mainWindow?.show()
     })
+
+    const refreshCompositorOnResume = (): void => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            try {
+                mainWindow.webContents.invalidate()
+            } catch {}
+        }
+    }
 
     const broadcastWindowState = (): void => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -104,6 +179,14 @@ function createWindow(): void {
     mainWindow.on('unmaximize', broadcastWindowState)
     mainWindow.on('enter-full-screen', broadcastWindowState)
     mainWindow.on('leave-full-screen', broadcastWindowState)
+    mainWindow.on('restore', refreshCompositorOnResume)
+    mainWindow.on('focus', refreshCompositorOnResume)
+    mainWindow.on('show', refreshCompositorOnResume)
+    mainWindow.on('blur', () => {
+        if (multitaskOverlayActive) {
+            ensureOverlayOnTop()
+        }
+    })
 
     mainWindow.webContents.setWindowOpenHandler((details) => {
         shell.openExternal(details.url)
@@ -208,6 +291,29 @@ app.whenReady().then(() => {
     createWindow()
     createOverlayWindow()
 
+    ipcMain.removeAllListeners('overlay:setIgnoreMouse')
+    ipcMain.on('overlay:setIgnoreMouse', (_evt, ignore: boolean) => {
+        overlayInteractiveHover = !ignore
+        if (overlayWindow && !overlayWindow.isDestroyed()) {
+            if (ignore) {
+                overlayWindow.setIgnoreMouseEvents(true, { forward: true })
+            } else {
+                overlayWindow.setIgnoreMouseEvents(false)
+            }
+        }
+    })
+
+    ipcMain.removeAllListeners('overlay:setMotion')
+    ipcMain.on('overlay:setMotion', (_evt, motion: string | boolean) => {
+        overlayMotionReduced = motion === 'reduced' || motion === true
+        if (overlayWindow && !overlayWindow.isDestroyed()) {
+            overlayWindow.webContents.send('agent:sync', {
+                type: 'overlay_motion',
+                reduced: overlayMotionReduced,
+            })
+        }
+    })
+
     globalShortcut.register('Alt+Space', () => {
         if (overlayWindow) {
             if (overlayWindow.isVisible()) {
@@ -233,6 +339,40 @@ app.whenReady().then(() => {
         ws.on('message', (data: Buffer) => {
             try {
                 const event = JSON.parse(data.toString());
+
+                // Show/hide screen-wide Apple Intelligence border + floating task HUD on multitasking events
+                if (event.type === 'multitask_start' || event.type === 'multitask_update') {
+                    multitaskOverlayActive = true;
+                    if (overlayHideTimer) {
+                        clearTimeout(overlayHideTimer);
+                        overlayHideTimer = null;
+                    }
+                    ensureOverlayOnTop(true);
+                    if (!overlayKeepTopTimer) {
+                        overlayKeepTopTimer = setInterval(() => {
+                            if (multitaskOverlayActive) {
+                                ensureOverlayOnTop(false);
+                            }
+                        }, 350);
+                    }
+                } else if (event.type === 'multitask_end') {
+                    if (overlayHideTimer) clearTimeout(overlayHideTimer);
+                    overlayHideTimer = setTimeout(() => {
+                        multitaskOverlayActive = false;
+                        overlayInteractiveHover = false;
+                        if (overlayKeepTopTimer) {
+                            clearInterval(overlayKeepTopTimer);
+                            overlayKeepTopTimer = null;
+                        }
+                            if (overlayWindow && !overlayWindow.isDestroyed()) {
+                                overlayWindow.setAlwaysOnTop(false);
+                                overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+                                overlayWindow.hide();
+                            }
+                            overlayHideTimer = null;
+                        }, 3500);
+                }
+
                 for (const win of BrowserWindow.getAllWindows()) {
                     if (!win.isDestroyed()) {
                         win.webContents.send('agent:sync', event);
@@ -244,8 +384,10 @@ app.whenReady().then(() => {
         });
 
         ws.on('close', () => {
-            console.log('❌ Python Sync WebSocket closed. Retrying in 5s...');
-            setTimeout(connectToPythonSync, 5000);
+            ws.removeAllListeners();
+            if (isQuitting) return;
+            if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+            wsReconnectTimer = setTimeout(connectToPythonSync, 5000);
         });
 
         ws.on('error', (err: Error) => {
@@ -256,11 +398,7 @@ app.whenReady().then(() => {
     // Attempt connection
     connectToPythonSync();
 
-    // Register PTY handlers for VS Code-style terminal
-    if (mainWindow) {
-        registerPtyHandlers(mainWindow)
-    }
-
+    // PTY handlers for VS Code / Antigravity-style terminal are registered cleanly below
     registerTerminalHandlers(ipcMain, ptyManager, mainWindow)
     registerFileSystemHandlers(ipcMain)
     registerGitHandlers(ipcMain)
@@ -268,16 +406,20 @@ app.whenReady().then(() => {
     registerAgentHandlers(ipcMain, mainWindow)
     registerSystemHandlers(ipcMain, mainWindow)
     registerExtensionsHandlers(ipcMain)
+    registerWorkspaceIpc(ipcMain)
 
     app.on('activate', function () {
         if (BrowserWindow.getAllWindows().length === 0) createWindow()
     })
 
     app.on('before-quit', () => {
+        isQuitting = true
+        if (wsReconnectTimer) clearTimeout(wsReconnectTimer)
+        if (overlayKeepTopTimer) clearInterval(overlayKeepTopTimer)
+        if (overlayHideTimer) clearTimeout(overlayHideTimer)
         globalShortcut.unregisterAll()
         ptyManager.disposeAll()
         terminalServer.stop()
-        cleanupAllSessions()
     })
 })
 

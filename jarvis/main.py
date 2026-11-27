@@ -330,7 +330,7 @@ def startup():
     context_mgr = ContextManager()
     
     tts = TTS()
-    speaker = Speaker(tts)
+    speaker = Speaker(tts, on_state_change=api.broadcast_state)
     
     chat_brain = ChatBrain(speaker, context_mgr, memory)
     vision_brain = VisionBrain()
@@ -362,30 +362,31 @@ def startup():
     logger.info("Warming up models...")
     try:
         import ollama
-        ollama.chat(model=CHAT_MODEL, messages=[{"role":"user","content":"ready"}])
+        ollama.chat(model=CHAT_MODEL, messages=[{"role":"user","content":"ready"}], options={"num_ctx": 2048})
         logger.info("Models warm.")
     except Exception as e:
         logger.warning(f"Model warmup failed (is Ollama running?): {e}")
         
-    # 5. Build and speak greeting
+    # 5. Start API Bridge for UI integration (started first so the UI receives 'speaking' state for the greeting)
+    api.init_bridge(router, chat_brain, executor, speaker, latency, memory, injection_guard)
+    api.init_conv_logger(conv_logger)
+    api.start_api_server_in_thread(port=8001)
+    import time as _t
+    _t.sleep(0.2)  # Brief pause so the bridge server thread binds port 8001
+
+    # 6. Build and speak greeting
     memory_context, project_briefing = load_startup_context(memory, projects)
     greeting = chat_brain.build_greeting(memory_context, project_briefing)
-    
     logger.info(f"Greeting: {greeting}")
     speaker.enqueue(greeting)
     
-    # 6. Register F9 emergency stop
+    # 7. Register F9 emergency stop
     if HAS_KEYBOARD_LIB:
         try:
             keyboard.add_hotkey('f9', emergency_stop)
             logger.info("F9 emergency stop registered")
         except Exception as e:
             logger.warning(f"Could not register F9 hotkey: {e} (Must run as Administrator)")
-            
-    # 7. Start API Bridge for UI integration
-    api.init_bridge(router, chat_brain, executor, speaker, latency, memory, injection_guard)
-    api.init_conv_logger(conv_logger)
-    api.start_api_server_in_thread(port=8001)
     
     # 8. Boot INDRA OS Agent Framework
     _boot_agent_framework(chat_brain, speaker, vision_brain)
@@ -421,6 +422,7 @@ def _boot_agent_framework(chat_brain_instance, speaker_instance, vision_brain_in
             response = ollama.chat(
                 model=CHAT_MODEL,
                 messages=[{"role": "user", "content": prompt}],
+                options={"num_ctx": 2048}
             )
             return response["message"]["content"]
         except Exception as e:

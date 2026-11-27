@@ -1,11 +1,20 @@
-import { IpcMain, dialog, BrowserWindow, shell } from 'electron'
-import { readdir, readFile, writeFile, mkdir, access, rename, rm, stat } from 'fs/promises'
+import { IpcMain, dialog, BrowserWindow, shell, IpcMainInvokeEvent } from 'electron'
+import { readdir, readFile, writeFile, mkdir, access, rename, rm, stat, cp } from 'fs/promises'
 import { join, isAbsolute, normalize, dirname, relative, basename } from 'path'
+import { listDirSafe, WorkspaceFileEntry } from '../services/workspaceListing'
+import { normalizeWorkspacePath } from '../services/canonicalPath'
 
 export interface FileEntry {
     name: string
     path: string
     type: 'file' | 'directory'
+    kind?: 'file' | 'dir' | 'symlink'
+    relativePath?: string
+    size?: number
+    mtime?: number
+    isIgnored?: boolean
+    isHidden?: boolean
+    error?: string
 }
 
 export interface RecursiveFileEntry {
@@ -62,18 +71,36 @@ const IGNORED_NAMES = new Set([
 ])
 
 const BINARY_EXTENSIONS = new Set([
+    'apk', 'exe', 'dll', 'so', 'dylib', 'bin', 'iso',
     'png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico', 'webp', 'svg',
     'pdf', 'zip', 'tar', 'gz', '7z', 'rar',
-    'exe', 'dll', 'so', 'dylib', 'bin', 'iso',
     'mp3', 'wav', 'ogg', 'mp4', 'webm', 'mov', 'avi',
     'woff', 'woff2', 'ttf', 'eot', 'otf',
     'db', 'sqlite', 'sqlite3', 'db-wal', 'db-shm'
 ])
 
+function logFsCall(event: IpcMainInvokeEvent, channel: string, args: any, resolvedPath: string, count?: number, error?: string): void {
+    const record = {
+        timestamp: Date.now(),
+        channel,
+        args,
+        resolvedPath,
+        entryCount: count,
+        error
+    }
+    console.log(`[FS IPC][${channel}] path="${resolvedPath}" count=${count ?? 0}${error ? ' error=' + error : ''}`)
+    try {
+        const win = BrowserWindow.fromWebContents(event.sender)
+        if (win && !win.isDestroyed()) {
+            win.webContents.send('workspace:ipcLog', record)
+        }
+    } catch {}
+}
+
 function validatePath(filePath: string): boolean {
     if (!filePath || typeof filePath !== 'string') return false
-    const normalized = normalize(filePath)
-    return isAbsolute(normalized) && !normalized.includes('..')
+    const normalized = normalizeWorkspacePath(filePath)
+    return isAbsolute(normalized)
 }
 
 function matchesGlob(relPath: string, globPattern: string): boolean {
@@ -135,28 +162,39 @@ export function registerFileSystemHandlers(ipcMain: IpcMain): void {
         })
 
         // 2. List Immediate Directory
-        ipcMain.handle('fs:listDir', async (_, dirPath: string): Promise<FileEntry[]> => {
-            if (!validatePath(dirPath)) throw new Error('Invalid path')
-            const entries = await readdir(dirPath, { withFileTypes: true })
-            const result: FileEntry[] = []
-
-            for (const entry of entries) {
-                if (entry.name.startsWith('.') && entry.name !== '.env') continue
-                if (IGNORED_NAMES.has(entry.name)) continue
-
-                result.push({
-                    name: entry.name,
-                    path: join(dirPath, entry.name),
-                    type: entry.isDirectory() ? 'directory' : 'file'
-                })
+        ipcMain.handle('fs:listDir', async (event, dirPath: string): Promise<FileEntry[]> => {
+            const norm = normalizeWorkspacePath(dirPath)
+            if (!validatePath(norm)) {
+                logFsCall(event, 'fs:listDir', { dirPath }, norm, 0, 'Invalid path')
+                throw new Error('Invalid path')
             }
+            try {
+                const entries = await listDirSafe(norm)
+                logFsCall(event, 'fs:listDir', { dirPath }, norm, entries.length)
+                return entries
+            } catch (err: any) {
+                logFsCall(event, 'fs:listDir', { dirPath }, norm, 0, err.message)
+                throw err
+            }
+        })
 
-            result.sort((a, b) => {
-                if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
-                return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
-            })
-
-            return result
+        // 2b. Read Workspace Directory (resolves relativePath against workspace root)
+        ipcMain.handle('fs:readDir', async (event, workspaceRoot: string, relativePath?: string): Promise<FileEntry[]> => {
+            const normRoot = normalizeWorkspacePath(workspaceRoot)
+            const target = relativePath ? join(normRoot, relativePath) : normRoot
+            const normTarget = normalizeWorkspacePath(target)
+            if (!validatePath(normTarget)) {
+                logFsCall(event, 'fs:readDir', { workspaceRoot, relativePath }, normTarget, 0, 'Invalid path')
+                throw new Error('Invalid path')
+            }
+            try {
+                const entries = await listDirSafe(normTarget, normRoot)
+                logFsCall(event, 'fs:readDir', { workspaceRoot, relativePath }, normTarget, entries.length)
+                return entries
+            } catch (err: any) {
+                logFsCall(event, 'fs:readDir', { workspaceRoot, relativePath }, normTarget, 0, err.message)
+                throw err
+            }
         })
 
         // 3. Fast Recursive File Listing (for Quick Open / Ctrl+P)
@@ -207,56 +245,139 @@ export function registerFileSystemHandlers(ipcMain: IpcMain): void {
         })
 
         // 4. Read File
-        ipcMain.handle('fs:readFile', async (_, filePath: string): Promise<string> => {
-            if (!validatePath(filePath)) throw new Error('Invalid path')
-            return readFile(filePath, 'utf-8')
+        ipcMain.handle('fs:readFile', async (event, filePath: string): Promise<string> => {
+            const norm = normalizeWorkspacePath(filePath)
+            if (!validatePath(norm)) {
+                logFsCall(event, 'fs:readFile', { filePath }, norm, 0, 'Invalid path')
+                throw new Error('Invalid path')
+            }
+            try {
+                const content = await readFile(norm, 'utf-8')
+                logFsCall(event, 'fs:readFile', { filePath }, norm, content.length)
+                return content
+            } catch (err: any) {
+                logFsCall(event, 'fs:readFile', { filePath }, norm, 0, err.message)
+                throw err
+            }
         })
 
         // 5. Write File
-        ipcMain.handle('fs:writeFile', async (_, filePath: string, content: string): Promise<void> => {
-            if (!validatePath(filePath)) throw new Error('Invalid path')
-            await mkdir(dirname(filePath), { recursive: true })
-            await writeFile(filePath, content, 'utf-8')
+        ipcMain.handle('fs:writeFile', async (event, filePath: string, content: string): Promise<void> => {
+            const norm = normalizeWorkspacePath(filePath)
+            if (!validatePath(norm)) {
+                logFsCall(event, 'fs:writeFile', { filePath }, norm, 0, 'Invalid path')
+                throw new Error('Invalid path')
+            }
+            try {
+                await mkdir(dirname(norm), { recursive: true })
+                await writeFile(norm, content, 'utf-8')
+                logFsCall(event, 'fs:writeFile', { filePath }, norm, content.length)
+            } catch (err: any) {
+                logFsCall(event, 'fs:writeFile', { filePath }, norm, 0, err.message)
+                throw err
+            }
         })
 
         // 6. Create New File
-        ipcMain.handle('fs:createFile', async (_, filePath: string, initialContent = ''): Promise<void> => {
-            if (!validatePath(filePath)) throw new Error('Invalid path')
-            try {
-                await access(filePath)
-                throw new Error(`File already exists: ${basename(filePath)}`)
-            } catch (err: any) {
-                if (err.code !== 'ENOENT') throw err
+        ipcMain.handle('fs:createFile', async (event, filePath: string, initialContent = ''): Promise<void> => {
+            const norm = normalizeWorkspacePath(filePath)
+            if (!validatePath(norm)) {
+                logFsCall(event, 'fs:createFile', { filePath }, norm, 0, 'Invalid path')
+                throw new Error('Invalid path')
             }
-            await mkdir(dirname(filePath), { recursive: true })
-            await writeFile(filePath, initialContent, 'utf-8')
+            try {
+                await access(norm)
+                throw new Error(`File already exists: ${basename(norm)}`)
+            } catch (err: any) {
+                if (err.code !== 'ENOENT') {
+                    logFsCall(event, 'fs:createFile', { filePath }, norm, 0, err.message)
+                    throw err
+                }
+            }
+            try {
+                await mkdir(dirname(norm), { recursive: true })
+                await writeFile(norm, initialContent, 'utf-8')
+                logFsCall(event, 'fs:createFile', { filePath }, norm, 1)
+            } catch (err: any) {
+                logFsCall(event, 'fs:createFile', { filePath }, norm, 0, err.message)
+                throw err
+            }
         })
 
         // 7. Create New Folder
-        ipcMain.handle('fs:createFolder', async (_, dirPath: string): Promise<void> => {
-            if (!validatePath(dirPath)) throw new Error('Invalid path')
-            await mkdir(dirPath, { recursive: true })
+        ipcMain.handle('fs:createFolder', async (event, dirPath: string): Promise<void> => {
+            const norm = normalizeWorkspacePath(dirPath)
+            if (!validatePath(norm)) {
+                logFsCall(event, 'fs:createFolder', { dirPath }, norm, 0, 'Invalid path')
+                throw new Error('Invalid path')
+            }
+            try {
+                await mkdir(norm, { recursive: true })
+                logFsCall(event, 'fs:createFolder', { dirPath }, norm, 1)
+            } catch (err: any) {
+                logFsCall(event, 'fs:createFolder', { dirPath }, norm, 0, err.message)
+                throw err
+            }
         })
 
         // 8. Rename Path
-        ipcMain.handle('fs:rename', async (_, oldPath: string, newPath: string): Promise<void> => {
-            if (!validatePath(oldPath) || !validatePath(newPath)) throw new Error('Invalid path')
-            await rename(oldPath, newPath)
+        ipcMain.handle('fs:rename', async (event, oldPath: string, newPath: string): Promise<void> => {
+            const normOld = normalizeWorkspacePath(oldPath)
+            const normNew = normalizeWorkspacePath(newPath)
+            if (!validatePath(normOld) || !validatePath(normNew)) {
+                logFsCall(event, 'fs:rename', { oldPath, newPath }, normOld, 0, 'Invalid path')
+                throw new Error('Invalid path')
+            }
+            try {
+                await rename(normOld, normNew)
+                logFsCall(event, 'fs:rename', { oldPath, newPath }, normNew, 1)
+            } catch (err: any) {
+                logFsCall(event, 'fs:rename', { oldPath, newPath }, normOld, 0, err.message)
+                throw err
+            }
+        })
+
+        // 8b. Copy Path (File or Folder)
+        ipcMain.handle('fs:copyPath', async (event, sourcePath: string, destPath: string): Promise<void> => {
+            const normSrc = normalizeWorkspacePath(sourcePath)
+            const normDest = normalizeWorkspacePath(destPath)
+            if (!validatePath(normSrc) || !validatePath(normDest)) {
+                logFsCall(event, 'fs:copyPath', { sourcePath, destPath }, normSrc, 0, 'Invalid path')
+                throw new Error('Invalid path')
+            }
+            try {
+                await cp(normSrc, normDest, { recursive: true, force: false, errorOnExist: true })
+                logFsCall(event, 'fs:copyPath', { sourcePath, destPath }, normDest, 1)
+            } catch (err: any) {
+                logFsCall(event, 'fs:copyPath', { sourcePath, destPath }, normSrc, 0, err.message)
+                throw err
+            }
         })
 
         // 9. Delete Path (Trash to OS Recycle Bin, fallback to rm)
-        ipcMain.handle('fs:delete', async (_, targetPath: string): Promise<boolean> => {
-            if (!validatePath(targetPath)) throw new Error('Invalid path')
+        ipcMain.handle('fs:delete', async (event, targetPath: string): Promise<boolean> => {
+            const norm = normalizeWorkspacePath(targetPath)
+            if (!validatePath(norm)) {
+                logFsCall(event, 'fs:delete', { targetPath }, norm, 0, 'Invalid path')
+                throw new Error('Invalid path')
+            }
             try {
                 if (shell && typeof shell.trashItem === 'function') {
-                    await shell.trashItem(targetPath)
+                    await shell.trashItem(norm)
+                    logFsCall(event, 'fs:delete', { targetPath }, norm, 1)
                     return true
                 }
             } catch (trashErr) {
                 console.warn('[fs:delete] trashItem failed, falling back to permanent rm:', trashErr)
             }
-            await rm(targetPath, { recursive: true, force: true })
-            return true
+            try {
+                await rm(norm, { recursive: true, force: true })
+                logFsCall(event, 'fs:delete', { targetPath }, norm, 1)
+                return true
+            } catch (err: any) {
+                logFsCall(event, 'fs:delete', { targetPath }, norm, 0, err.message)
+                throw err
+            }
         })
 
         // 10. Reveal in OS File Manager

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import TopBar from "./components/TopBar";
 import Sidebar from "./components/Sidebar";
 import AIGlobe from "./components/AIGlobe";
@@ -22,6 +22,7 @@ import { useSystemStats } from "./hooks/useSystemStats";
 import { useAudioLevels } from "./hooks/useAudioLevels";
 import { useAIState } from "./hooks/useAIState";
 import DebugOverlay from "./components/DebugOverlay";
+import { safeSet, safeGet } from "./lib/safeStorage";
 
 // Types
 import type { AgentId, FeatureId } from "./types/neural";
@@ -183,25 +184,46 @@ export default function App() {
   const [activeFeature, setActiveFeature] = useState<FeatureId | null>(null);
   const [liveFeedMode, setLiveFeedMode] = useState<"idle" | "camera" | "cctv">("idle");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
+    return safeGet("neural_sidebar_collapsed") === "true";
+  });
 
-  // Overlay Panels State
-  const [showCodeEditor, setShowCodeEditor] = useState(false);
-  const [codeEditorProjectPath, setCodeEditorProjectPath] = useState<string | null>(null);
-  const [showTradingPanel, setShowTradingPanel] = useState(false);
-  const [showCyberSecurity, setShowCyberSecurity] = useState(false);
-  const [showComputerControl, setShowComputerControl] = useState(false);
-  const [showWorkflow, setShowWorkflow] = useState(false);
-  const [showContentCreator, setShowContentCreator] = useState(false);
+  // Feature overlays
   const [showDashboard, setShowDashboard] = useState(false);
+  const [codeEditorProjectPath, setCodeEditorProjectPath] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const [stageDimensions, setStageDimensions] = useState({ width: 800, height: 600 });
-  const [globeFps, setGlobeFps] = useState(60);
-  const [globeSpd, setGlobeSpd] = useState(0.16);
+  const [globeFps] = useState(60);
+  const [globeSpd] = useState(0.16);
+  const handleCloseToGeneral = useCallback(() => {
+    setActiveAgent("general");
+    setActiveFeature(null);
+  }, []);
 
   // System Stats and Audio Hooks
   const stats = useSystemStats();
+
+  const toggleSidebarCollapse = useCallback(() => {
+    setIsSidebarCollapsed((prev) => {
+      const next = !prev;
+      safeSet("neural_sidebar_collapsed", String(next));
+      return next;
+    });
+  }, []);
+
+  // Ctrl+B shortcut to toggle sidebar collapse
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        toggleSidebarCollapse();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [toggleSidebarCollapse]);
 
   // Forward audio-triggered state changes (e.g. TTS finished -> idle)
   const handleAudioStateChange = useRef<((nextState: any, reason: string) => void) | null>(null);
@@ -277,41 +299,8 @@ export default function App() {
     return () => window.removeEventListener("resize", updateSize);
   }, []);
 
-  // Global helper bindings for Electron menus
-  useEffect(() => {
-    window.electronAPI?.menu?.onToggleCodeEditor?.(() => {
-      setShowCodeEditor((prev) => !prev);
-    });
-
-    (window as any).__openAgent = (agentKey: string | null) => {
-      if (agentKey === "computer_control") setShowComputerControl(true);
-      else if (agentKey === "workflow") setShowWorkflow(true);
-      else if (agentKey === "content_creator") setShowContentCreator(true);
-      else if (agentKey === "trading") setShowTradingPanel(true);
-      else if (agentKey === "hacking") setShowCyberSecurity(true);
-      else if (agentKey === "coding") setShowCodeEditor(true);
-    };
-
-    (window as any).__closeAllPanels = () => {
-      setShowTradingPanel(false);
-      setShowCyberSecurity(false);
-      setShowCodeEditor(false);
-      setShowDashboard(false);
-      setShowComputerControl(false);
-      setShowWorkflow(false);
-      setShowContentCreator(false);
-      setLiveFeedMode("idle");
-      setActiveFeature(null);
-    };
-
-    return () => {
-      delete (window as any).__openAgent;
-      delete (window as any).__closeAllPanels;
-    };
-  }, []);
-
-  // Agent selection handler: recolors UI, triggers brief working spin, opens view if specialized
-  const handleSelectAgent = (id: AgentId) => {
+  // Agent selection handler: recolors UI, triggers brief working spin, routes active view
+  const handleSelectAgent = useCallback((id: AgentId) => {
     setActiveAgent(id);
     setActiveFeature(null);
 
@@ -320,24 +309,32 @@ export default function App() {
     setTimeout(() => {
       setAiState("idle");
     }, 700);
+  }, [setAiState]);
 
-    // Route to specialized views
-    if (id === "general") {
-      (window as any).__closeAllPanels?.();
-    } else if (id === "trading") {
-      setShowTradingPanel(true);
-    } else if (id === "hacking") {
-      setShowCyberSecurity(true);
-    } else if (id === "coding") {
-      setShowCodeEditor(true);
-    } else if (id === "computer_control") {
-      setShowComputerControl(true);
-    } else if (id === "workflow") {
-      setShowWorkflow(true);
-    } else if (id === "content_creator") {
-      setShowContentCreator(true);
-    }
-  };
+  // Global helper bindings for Electron menus
+  useEffect(() => {
+    window.electronAPI?.menu?.onToggleCodeEditor?.(() => {
+      setActiveAgent((prev) => (prev === "coding" ? "general" : "coding"));
+    });
+
+    (window as any).__openAgent = (agentKey: string | null) => {
+      if (agentKey && agentKey in AGENTS) {
+        handleSelectAgent(agentKey as AgentId);
+      }
+    };
+
+    (window as any).__closeAllPanels = () => {
+      handleSelectAgent("general");
+      setShowDashboard(false);
+      setLiveFeedMode("idle");
+      setActiveFeature(null);
+    };
+
+    return () => {
+      delete (window as any).__openAgent;
+      delete (window as any).__closeAllPanels;
+    };
+  }, [handleSelectAgent]);
 
   // Feature selection handler
   const handleSelectFeature = (id: FeatureId) => {
@@ -358,19 +355,17 @@ export default function App() {
     (m) => m.id !== "init" && m.role !== "system"
   );
 
-  // Trigger TTS voice playback in renderer when an assistant message arrives
+  // Backend VoiceSession handles Piper TTS natively and streams live spectrum over WebSocket.
+  // Keeping track of last spoken message id cleanly without firing redundant /api/tts browser calls
   const lastSpokenMsgId = useRef<string>("init");
   useEffect(() => {
     if (messages.length > 0) {
       const lastMsg = messages[messages.length - 1];
       if (lastMsg.role === "assistant" && lastMsg.id !== "init" && lastMsg.id !== lastSpokenMsgId.current) {
         lastSpokenMsgId.current = lastMsg.id;
-        // Clean markdown blocks for natural speech
-        const textToSpeak = lastMsg.content.replace(/```[\s\S]*?```/g, "Code block provided.").slice(0, 400);
-        playTTS(textToSpeak);
       }
     }
-  }, [messages, playTTS]);
+  }, [messages]);
 
   // Handle New Chat: clears messages and restores greeting
   const handleCreateChat = async () => {
@@ -415,15 +410,20 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col neural-bg select-none">
-      {/* Edge Lights Indicator for INDRA Voice Pipeline */}
-      <EdgeLights />
+      {/* Edge Lights Indicator for Indra Voice Pipeline */}
+      <EdgeLights aiState={aiState} />
 
       {/* Top Bar (52px, drag region, telemetry, wordmark, window controls) */}
-      <TopBar aiState={aiState} stats={stats} accentRgb={currentAccent} />
+      <TopBar
+        aiState={aiState}
+        stats={stats}
+        accentRgb={currentAccent}
+        activeAgent={activeAgent}
+      />
 
       {/* Main Content Area */}
       <div className="flex-1 flex pt-[52px] relative overflow-hidden">
-        {/* Floating Glass Sidebar (268px) */}
+        {/* Floating Glass Sidebar (268px expanded or 56px collapsed) */}
         <Sidebar
           activeAgent={activeAgent}
           onSelectAgent={handleSelectAgent}
@@ -432,18 +432,30 @@ export default function App() {
           conversations={conversations}
           indraConversations={indraConversations}
           activeConversationId={activeConversationId}
-          onSelectChat={loadChat}
-          onCreateChat={handleCreateChat}
+          onSelectChat={(id) => {
+            setActiveAgent("general");
+            loadChat(id);
+          }}
+          onCreateChat={() => {
+            setActiveAgent("general");
+            handleCreateChat();
+          }}
           onDeleteChat={deleteChat}
           onDeleteIndraChat={deleteIndraChat}
           isOpenMobile={isMobileSidebarOpen}
           onCloseMobile={() => setIsMobileSidebarOpen(false)}
+          isCollapsed={isSidebarCollapsed}
+          onToggleCollapse={toggleSidebarCollapse}
+          aiState={aiState}
+          liveFeedMode={liveFeedMode}
+          showDashboard={showDashboard}
         />
 
         {/* Mobile Sidebar Toggle Button (<820px) */}
         <button
           onClick={() => setIsMobileSidebarOpen(true)}
-          className="md:hidden fixed left-4 top-[64px] z-30 p-2 rounded-xl bg-white/80 border border-[rgba(22,21,40,0.1)] shadow-sm text-[#16151f]"
+          className="md:hidden fixed left-4 top-[64px] z-[1060] p-2 rounded-xl bg-white/90 border border-[rgba(22,21,40,0.12)] shadow-sm text-[#16151f] backdrop-blur-md transition-all"
+          title="Toggle Navigation Menu"
         >
           <Menu size={18} />
         </button>
@@ -451,9 +463,11 @@ export default function App() {
         {/* STAGE: Globe, Hero, Replies & Composer */}
         <main
           ref={stageRef}
-          className="flex-1 flex flex-col items-center justify-between relative px-6 pb-6 overflow-hidden md:ml-[288px]"
+          className={`flex-1 flex flex-col items-center justify-between relative px-6 pb-6 overflow-hidden transition-all duration-300 ${
+            isSidebarCollapsed ? "md:ml-[84px]" : "md:ml-[296px]"
+          } ${activeAgent !== "general" ? "hidden pointer-events-none" : ""}`}
         >
-          {/* THE GLOBE: Full stage canvas with internal RAF positioning and easing */}
+          {/* THE GLOBE: Paused completely when hidden or on another agent tab */}
           <div className="absolute inset-0 pointer-events-none z-0 overflow-hidden">
             <AIGlobe
               aiState={aiState}
@@ -463,12 +477,9 @@ export default function App() {
               reducedMotion={prefersReducedMotion}
               hasReplies={hasMessages}
               sizeScale={1.0}
+              paused={activeAgent !== "general" || showDashboard}
               getByteFrequencyData={getByteFrequencyData}
               onStateChange={(next, _reason) => setAiState(next)}
-              onFpsUpdate={(fps, spd) => {
-                setGlobeFps(fps);
-                setGlobeSpd(spd);
-              }}
             />
           </div>
 
@@ -520,16 +531,14 @@ export default function App() {
               isMuted={isMuted}
               onToggleMute={() => {
                 if (isMuted) {
-                  // Currently muted -> Turn mic ON and start listening
+                  // Turn mic ON -> enable wake-word detection ("hey indra", "hii indra", "hey bro", "hii bro")
                   toggleMute(false);
-                  setAiState("listening");
-                } else if (aiState === "listening") {
-                  // Currently listening -> Turn mic OFF
-                  toggleMute(true);
-                  setAiState("idle");
                 } else {
-                  // Currently unmuted & idle -> Turn mic OFF
+                  // Turn mic OFF -> disable wake-word & voice capture
                   toggleMute(true);
+                  if (aiState === "listening") {
+                    setAiState("idle");
+                  }
                 }
               }}
               accentRgb={currentAccent}
@@ -543,7 +552,10 @@ export default function App() {
           <LiveFeedPanel
             mode={liveFeedMode}
             videoRef={videoRef}
-            onClose={() => setLiveFeedMode("idle")}
+            onClose={() => {
+              setLiveFeedMode("idle");
+              setActiveFeature(null);
+            }}
           />
         )}
       </div>
@@ -559,29 +571,53 @@ export default function App() {
         onUseSimulated={(sim) => setForceSimulated(sim)}
       />
 
-      {/* Specialized Agent & Feature Full-Screen Overlays */}
-      {showCodeEditor && (
+      {/* Specialized Agent Views (Rendered alongside persistent Sidebar) */}
+      {activeAgent === "coding" && (
         <CodeEditorView
-          onClose={() => setShowCodeEditor(false)}
+          onClose={handleCloseToGeneral}
           initialProjectPath={codeEditorProjectPath}
+          isSidebarCollapsed={isSidebarCollapsed}
         />
       )}
-      {showTradingPanel && (
-        <TradingTerminal onClose={() => setShowTradingPanel(false)} />
+      {activeAgent === "trading" && (
+        <TradingTerminal
+          onClose={() => handleSelectAgent("general")}
+          isSidebarCollapsed={isSidebarCollapsed}
+        />
       )}
-      {showCyberSecurity && (
-        <CyberSecurityView onClose={() => setShowCyberSecurity(false)} />
+      {activeAgent === "hacking" && (
+        <CyberSecurityView
+          onClose={() => handleSelectAgent("general")}
+          isSidebarCollapsed={isSidebarCollapsed}
+        />
       )}
-      {showComputerControl && (
-        <ComputerControlView onClose={() => setShowComputerControl(false)} />
+      {activeAgent === "computer_control" && (
+        <ComputerControlView
+          onClose={() => handleSelectAgent("general")}
+          isSidebarCollapsed={isSidebarCollapsed}
+        />
       )}
-      {showWorkflow && (
-        <WorkflowBuilderView onClose={() => setShowWorkflow(false)} />
+      {activeAgent === "workflow" && (
+        <WorkflowBuilderView
+          onClose={() => handleSelectAgent("general")}
+          isSidebarCollapsed={isSidebarCollapsed}
+        />
       )}
-      {showContentCreator && (
-        <ContentCreatorView onClose={() => setShowContentCreator(false)} />
+      {activeAgent === "content_creator" && (
+        <ContentCreatorView
+          onClose={() => handleSelectAgent("general")}
+          isSidebarCollapsed={isSidebarCollapsed}
+        />
       )}
-      <Dashboard isOpen={showDashboard} onClose={() => setShowDashboard(false)} />
+      <Dashboard
+        isOpen={showDashboard}
+        onClose={() => {
+          setShowDashboard(false);
+          if (activeFeature === "dashboard" || activeFeature === "system_analysis") {
+            setActiveFeature(null);
+          }
+        }}
+      />
     </div>
   );
 }

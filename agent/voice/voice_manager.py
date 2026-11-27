@@ -116,8 +116,86 @@ class VoiceManager:
         self._running = False
         self.is_busy = False
         self.is_muted = False  # User can mute via UI
+        self._speech_cancel = False
+        self._speech_queue: Optional[asyncio.Queue] = None
+        self._speech_queue_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._speech_worker_task: Optional[asyncio.Task] = None
         
         self.logger.info("VoiceManager initialized.")
+
+    def reset_speech_cancel(self) -> None:
+        """Reset cancellation state before starting a new command."""
+        self._speech_cancel = False
+
+    def stop_speaking(self) -> None:
+        """Immediately halt active TTS playback and clear queued real-time narration."""
+        self._speech_cancel = True
+        if self._speech_queue is not None:
+            while not self._speech_queue.empty():
+                try:
+                    self._speech_queue.get_nowait()
+                    self._speech_queue.task_done()
+                except Exception:
+                    break
+        if self.tts and hasattr(self.tts, "stop"):
+            try:
+                self.tts.stop()
+            except Exception as e:
+                self.logger.debug(f"TTS stop error: {e}")
+
+    def cancel_current_action(self) -> None:
+        """Cancel active voice output/action."""
+        self.stop_speaking()
+
+    async def _speech_worker(self) -> None:
+        """Drain queued real-time narration sequentially so spoken phrases never overlap."""
+        q = self._speech_queue
+        if q is None:
+            return
+        try:
+            while True:
+                try:
+                    text, emotion = await asyncio.wait_for(q.get(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    break
+                try:
+                    if not self._speech_cancel and not self.is_muted and text:
+                        await self.speak(text, emotion=emotion, suppress_sync=True)
+                except Exception as e:
+                    self.logger.debug(f"Realtime speech worker error: {e}")
+                finally:
+                    q.task_done()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._speech_worker_task = None
+
+    def speak_realtime(self, text: str, emotion: Emotion = None) -> None:
+        """Queue a brief non-blocking voice cue for real-time task narration."""
+        if not text or not self.tts or self.is_muted or self._speech_cancel:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._speech_queue is None or self._speech_queue_loop is not loop:
+            self._speech_queue = asyncio.Queue()
+            self._speech_queue_loop = loop
+            self._speech_worker_task = None
+        self._speech_queue.put_nowait((text, emotion))
+        if self._speech_worker_task is None or self._speech_worker_task.done():
+            self._speech_worker_task = loop.create_task(self._speech_worker())
+
+    async def drain_speech(self, timeout: float = 10.0) -> None:
+        """Wait for queued real-time narration to finish before speaking final summary."""
+        if self._speech_cancel or self._speech_queue is None or self._speech_queue.empty() and (
+            self._speech_worker_task is None or self._speech_worker_task.done()
+        ):
+            return
+        try:
+            await asyncio.wait_for(self._speech_queue.join(), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
     
     def set_busy(self, busy: bool):
         """Set voice system busy state."""
@@ -184,6 +262,11 @@ class VoiceManager:
             await asyncio.sleep(0.05)
 
         self._state = VoiceState.SPEAKING
+        if hasattr(self, 'on_voice_state') and self.on_voice_state:
+            try:
+                self.on_voice_state("SPEAKING")
+            except Exception as e:
+                self.logger.warning(f"Voice state broadcast error: {e}")
         
         try:
             # Detect emotion if not provided
@@ -211,6 +294,11 @@ class VoiceManager:
                 self._state = VoiceState.PROCESSING
             else:
                 self._state = VoiceState.IDLE
+            if hasattr(self, 'on_voice_state') and self.on_voice_state:
+                try:
+                    self.on_voice_state("IDLE")
+                except Exception as e:
+                    self.logger.warning(f"Voice state broadcast error: {e}")
     
     async def listen(self, timeout: float = 10.0) -> Optional[str]:
         """
@@ -389,29 +477,29 @@ class VoiceManager:
         self.logger.info("Voice loop stopped.")
     
     async def acknowledge(self, variation: int = 0) -> None:
-        """Speak acknowledgment."""
+        """Speak formal acknowledgment."""
         acknowledgments = [
-            "Got it.",
-            "Understood.",
-            "On it.",
-            "Alright.",
-            "Sure thing."
+            "Very well, sir.",
+            "Right away, sir.",
+            "Certainly, sir.",
+            "At once, sir.",
+            "Understood, sir."
         ]
         acknowledgment = acknowledgments[variation % len(acknowledgments)]
         if self.on_status:
             self.on_status(acknowledgment, "system")
         await self.speak(acknowledgment, suppress_sync=True)
     
-    async def report_success(self, action: str = "done") -> None:
+    async def report_success(self, action: str = "completed") -> None:
         """Report successful action completion."""
-        message = f"Done. {action}"
+        message = f"Completed, sir. {action}"
         if self.on_status:
             self.on_status(message, "system")
         await self.speak(message, emotion=Emotion.HAPPY, suppress_sync=True)
     
     async def report_error(self, error: str) -> None:
         """Report an error."""
-        message = f"I ran into an issue. {error}"
+        message = f"My apologies, sir. I encountered an issue: {error}"
         if self.on_status:
             self.on_status(message, "system")
         await self.speak(

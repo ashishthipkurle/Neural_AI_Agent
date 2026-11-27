@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import {
     Search,
     FileText,
@@ -215,10 +216,10 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
         );
     };
 
-    return (
+    const modal = (
         <div
             onClick={onClose}
-            className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-start justify-center pt-[10vh] animate-in fade-in duration-150"
+            className="fixed inset-0 z-[99999] bg-black/50 backdrop-blur-sm flex items-start justify-center pt-[10vh] animate-in fade-in duration-150"
         >
             <div
                 onClick={(e) => e.stopPropagation()}
@@ -352,4 +353,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
             </div>
         </div>
     );
+
+    if (typeof document === 'undefined') return modal;
+    return createPortal(modal, document.body);
 };

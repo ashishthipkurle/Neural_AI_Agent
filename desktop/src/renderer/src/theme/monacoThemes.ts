@@ -33,7 +33,19 @@ export const NEURAL_LIGHT_MONACO_THEME: editor.IStandaloneThemeData = {
         'editorGutter.addedBackground': '#0f9d74',
         'editorGutter.deletedBackground': '#e5484d',
         'diffEditor.insertedTextBackground': '#0f9d741a',
-        'diffEditor.removedTextBackground': '#e5484d1a'
+        'diffEditor.removedTextBackground': '#e5484d1a',
+        'scrollbar.shadow': '#16151f0d',
+        'minimap.background': '#f7f8fc',
+        'minimap.selectionHighlight': '#7c5cff44',
+        'minimap.findMatchHighlight': '#d9770688',
+        'minimap.errorHighlight': '#e5484d',
+        'minimap.warningHighlight': '#d97706',
+        'minimapSlider.background': '#7c5cff1f',
+        'minimapSlider.hoverBackground': '#7c5cff36',
+        'minimapSlider.activeBackground': '#7c5cff52',
+        'minimapGutter.addedBackground': '#0f9d74',
+        'minimapGutter.modifiedBackground': '#d97706',
+        'minimapGutter.deletedBackground': '#e5484d'
     }
 };
 
@@ -70,7 +82,19 @@ export const NEURAL_DARK_MONACO_THEME: editor.IStandaloneThemeData = {
         'editorGutter.addedBackground': '#10b981',
         'editorGutter.deletedBackground': '#f43f5e',
         'diffEditor.insertedTextBackground': '#10b98126',
-        'diffEditor.removedTextBackground': '#f43f5e26'
+        'diffEditor.removedTextBackground': '#f43f5e26',
+        'scrollbar.shadow': '#00000033',
+        'minimap.background': '#141320',
+        'minimap.selectionHighlight': '#8e72ff55',
+        'minimap.findMatchHighlight': '#f59e0b88',
+        'minimap.errorHighlight': '#f43f5e',
+        'minimap.warningHighlight': '#f59e0b',
+        'minimapSlider.background': '#ffffff1a',
+        'minimapSlider.hoverBackground': '#ffffff2e',
+        'minimapSlider.activeBackground': '#ffffff40',
+        'minimapGutter.addedBackground': '#10b981',
+        'minimapGutter.modifiedBackground': '#f59e0b',
+        'minimapGutter.deletedBackground': '#f43f5e'
     }
 };
 

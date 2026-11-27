@@ -18,7 +18,9 @@ import asyncio
 import logging
 import sys
 import os
+import time
 import uuid
+import re
 from pathlib import Path
 from typing import Dict, Optional, Any
 
@@ -111,6 +113,7 @@ class NeuralAgent:
         self._audit_logger = None
         self._voice_manager = None
         self._lock_controller = None
+        self._cancel_requested = False
         
         # New Core Modules
         self.personal_memory = None  # Module 1
@@ -208,9 +211,14 @@ class NeuralAgent:
                 skills = self._skill_router.list_skills()
                 logger.info(f"✓ Skill Router initialized ({len(skills)} skills loaded)")
                 
-                # Link to ToolRouter for cross-skill execution
+                # Link to ToolRouter and fast CommandRouter for cross-skill execution
                 if hasattr(self._tool_router, 'set_skill_router'):
                     self._tool_router.set_skill_router(self._skill_router)
+                if getattr(self, 'fast_command_router', None) is not None:
+                    self.fast_command_router.skill_router = self._skill_router
+                    self.fast_command_router.progress_callback = self.sync_broadcast
+                    self.fast_command_router.realtime_speaker = self._speak_realtime
+                    self.fast_command_router.async_speaker = self._speak_step
                     
             except Exception as skill_err:
                 logger.warning(f"⚠ Skill Router partial: {skill_err}")
@@ -370,9 +378,44 @@ class NeuralAgent:
         
         try:
             from agent.voice.session import VoiceSession
-            self._voice_session = VoiceSession(device="cuda")
+            try:
+                self._voice_session = VoiceSession(broadcast_callback=self.sync_broadcast, device="cuda")
+            except Exception as cuda_err:
+                logger.info(f"CUDA voice init note ({cuda_err}), falling back to CPU...")
+                self._voice_session = VoiceSession(broadcast_callback=self.sync_broadcast, device="cpu")
+            
+            # Wire up voice commands directly to agent.process_input
+            def _handle_voice_command(cmd_text):
+                import asyncio
+                logger.info(f"🎤 Voice command received: '{cmd_text}'")
+                async def _run():
+                    try:
+                        await self.process_input(cmd_text, source="local")
+                    finally:
+                        if self._voice_session and self._voice_session.state in ["THINKING", "ACTING"]:
+                            self._voice_session.set_state("IDLE")
+                try:
+                    target_loop = getattr(self, "loop", None)
+                    if target_loop and target_loop.is_running():
+                        asyncio.run_coroutine_threadsafe(_run(), target_loop)
+                    else:
+                        try:
+                            l = asyncio.get_event_loop()
+                            if l.is_running():
+                                asyncio.run_coroutine_threadsafe(_run(), l)
+                            else:
+                                l.run_until_complete(_run())
+                        except RuntimeError:
+                            asyncio.run(_run())
+                except Exception as loop_err:
+                    logger.error(f"Failed to dispatch voice command: {loop_err}")
+                    if self._voice_session:
+                        self._voice_session.set_state("IDLE")
+
+            self._voice_session.on_command_callback = _handle_voice_command
             self._voice_manager = self._voice_session
-            logger.info("✓ Voice systems initialized (V2)")
+            self._voice_session.start()
+            logger.info("✓ Voice systems initialized and listening (V2)")
         except Exception as e:
             logger.warning(f"⚠ Voice initialization partial: {e}")
     
@@ -468,16 +511,259 @@ class NeuralAgent:
             
             from agent.telegram.bot import TelegramBot
             self._telegram_bot = TelegramBot(token, allowed_users)
-            
-            # Wire the orchestrator reference so handle_text_message can call process_input
+
+            # Full remote control + all-7-agent bridge for Telegram phone commands
             class _AgentBridge:
-                """Bridge that routes Telegram messages to NeuralAgent.process_input."""
+                """Bridge exposing NeuralAgent, all specialist agents, workflows, trading, and OS control to Telegram."""
+                AGENTS_CATALOG = {
+                    "general": {"name": "Indra", "title": "Home Assistant & Research"},
+                    "computer_control": {"name": "Vayu", "title": "PC Control & Automation"},
+                    "coding": {"name": "Shilpi", "title": "Coding & Workspace Engineer"},
+                    "trading": {"name": "Kubera", "title": "Trading & Market Intelligence"},
+                    "hacking": {"name": "Vajra", "title": "PHANTOM Cybersecurity"},
+                    "workflow": {"name": "Setu", "title": "Workflows & Automation"},
+                    "content_creator": {"name": "Vani", "title": "Content & Copy Studio"},
+                }
+                AGENT_ALIASES = {
+                    "indra": "general", "general": "general", "home": "general",
+                    "vayu": "computer_control", "computer_control": "computer_control", "pc": "computer_control",
+                    "shilpi": "coding", "coding": "coding", "code": "coding", "dev": "coding",
+                    "kubera": "trading", "trading": "trading", "trade": "trading",
+                    "vajra": "hacking", "hacking": "hacking", "phantom": "hacking", "cyber": "hacking", "security": "hacking",
+                    "setu": "workflow", "workflow": "workflow", "workflows": "workflow",
+                    "vani": "content_creator", "content_creator": "content_creator", "content": "content_creator",
+                }
+
                 def __init__(self, agent_ref):
                     self._agent = agent_ref
-                
-                async def process_input(self, text, image_data=None, source="telegram"):
+                    self.active_agent_by_chat: Dict[str, str] = {}
+                    self.task_manager = getattr(agent_ref, "task_manager", None)
+                    self.learning_manager = getattr(agent_ref, "learning_engine", None)
+                    self.config = getattr(agent_ref, "config", {})
+
+                def resolve_agent_id(self, name_or_id: str) -> Optional[str]:
+                    return self.AGENT_ALIASES.get((name_or_id or "").strip().lower())
+
+                def get_active_agent(self, chat_id: str = "") -> str:
+                    return self.active_agent_by_chat.get(str(chat_id), "general")
+
+                def set_active_agent(self, chat_id: str, agent_id: str) -> str:
+                    resolved = self.resolve_agent_id(agent_id) or "general"
+                    self.active_agent_by_chat[str(chat_id)] = resolved
+                    return resolved
+
+                def request_cancel(self) -> None:
+                    self._agent.request_cancel()
+
+                def take_screenshot(self) -> Optional[str]:
+                    try:
+                        from agent.vision.screen_capture import ScreenCapture
+                        cap = ScreenCapture()
+                        path = cap.capture()
+                        if path and os.path.exists(path):
+                            return path
+                    except Exception:
+                        pass
+                    try:
+                        import pyautogui
+                        out = str(PROJECT_ROOT / "temp" / f"tg_screen_{int(time.time())}.png")
+                        os.makedirs(os.path.dirname(out), exist_ok=True)
+                        pyautogui.screenshot().save(out)
+                        return out
+                    except Exception:
+                        return None
+
+                def get_system_status(self, chat_id: str = "") -> Dict[str, Any]:
+                    active_id = self.get_active_agent(chat_id)
+                    agent_info = self.AGENTS_CATALOG.get(active_id, self.AGENTS_CATALOG["general"])
+                    llm_cfg = (self._agent.config or {}).get("llm", {})
+                    wf_count = len(self.list_workflows())
+                    skills_count = len(self.list_skills())
+                    return {
+                        "initialized": bool(getattr(self._agent, "_initialized", False)),
+                        "active_agent_id": active_id,
+                        "active_agent_name": agent_info["name"],
+                        "active_agent_title": agent_info["title"],
+                        "model": llm_cfg.get("model_name", "unknown"),
+                        "coding_model": llm_cfg.get("coding_model", "unknown"),
+                        "skills_count": skills_count,
+                        "workflows_count": wf_count,
+                        "cancelled": self._agent.is_cancelled(),
+                    }
+
+                def list_skills(self):
+                    if getattr(self._agent, "_skill_router", None):
+                        return self._agent._skill_router.list_skills()
+                    return []
+
+                def _workspace_root(self) -> Path:
+                    env_root = os.environ.get("ACTIVE_WORKSPACE_ROOT")
+                    if env_root and os.path.exists(env_root):
+                        return Path(env_root).resolve()
+                    return PROJECT_ROOT.resolve()
+
+                def list_files(self, rel_dir: str = "", limit: int = 30):
+                    root = self._workspace_root()
+                    target = (root / (rel_dir or "")).resolve()
+                    if root != target and root not in target.parents:
+                        return []
+                    if not target.exists() or not target.is_dir():
+                        return []
+                    entries = []
+                    for item in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                        if item.name.startswith(".") or item.name in ("node_modules", "__pycache__"):
+                            continue
+                        entries.append(("dir" if item.is_dir() else "file", str(item.relative_to(root)).replace("\\", "/")))
+                        if len(entries) >= limit:
+                            break
+                    return entries
+
+                def resolve_safe_file(self, rel_path: str) -> Optional[Path]:
+                    root = self._workspace_root()
+                    candidate = Path(rel_path)
+                    target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+                    if (root == target or root in target.parents) and target.exists() and target.is_file():
+                        return target
+                    return None
+
+                def _get_workflow_store(self):
+                    try:
+                        import agent.api_server as api_mod
+                        if getattr(api_mod, "workflow_store", None):
+                            return api_mod.workflow_store, getattr(api_mod, "workflow_engine", None)
+                    except Exception:
+                        pass
+                    try:
+                        from agent.workflow.workflow_store import WorkflowStore
+                        from agent.workflow.workflow_engine import WorkflowEngine
+                        st = WorkflowStore()
+                        return st, WorkflowEngine(store=st)
+                    except Exception:
+                        return None, None
+
+                def list_workflows(self):
+                    store, _ = self._get_workflow_store()
+                    if not store:
+                        return []
+                    try:
+                        return store.list_workflows()
+                    except Exception:
+                        return []
+
+                async def run_workflow(self, id_or_name: str) -> str:
+                    store, engine = self._get_workflow_store()
+                    if not store or not engine:
+                        return "Workflow engine is not initialized."
+                    wfs = store.list_workflows()
+                    q = (id_or_name or "").strip().lower()
+                    matched = next(
+                        (w for w in wfs if str(w.get("id", "")).lower() == q or q in str(w.get("name", "")).lower()),
+                        None,
+                    )
+                    if not matched:
+                        return f"No saved workflow matched '{id_or_name}'."
+                    res = await engine.execute_workflow(matched["id"], trigger_type="telegram", trigger_data={"source": "telegram"})
+                    return f"Executed workflow '{matched.get('name')}': {str(res)[:1500]}"
+
+                async def transcribe_voice_file(self, audio_path: str) -> Optional[str]:
+                    vs = getattr(self._agent, "_voice_session", None)
+                    if vs and getattr(vs, "stt", None) and hasattr(vs.stt, "transcribe_file"):
+                        return await asyncio.to_thread(vs.stt.transcribe_file, audio_path)
+                    return None
+
+                async def process_input(self, text, image_data=None, source="telegram", agent_id: Optional[str] = None):
+                    chat_key = source.split(":", 1)[1] if ":" in str(source) else str(source)
+                    chosen = self.resolve_agent_id(agent_id) if agent_id else self.get_active_agent(chat_key)
+                    chosen = chosen or "general"
+
+                    if chosen == "general":
+                        return await self._agent.process_input(text, source=source, image_data=image_data)
+
+                    if chosen == "computer_control":
+                        fcr = getattr(self._agent, "fast_command_router", None)
+                        if fcr and fcr.can_handle(text):
+                            out = await fcr.execute(text)
+                            return out.get("response", "Done, sir.")
+                        return await self._agent.process_input(text, source=source, image_data=image_data)
+
+                    if chosen == "hacking":
+                        return await self._agent._execute_phantom_query(text, source=source, task_id=f"tg-vajra-{int(time.time())}")
+
+                    if chosen == "coding":
+                        coding_model = (self._agent.config or {}).get("llm", {}).get("coding_model") or "deepseek-coder:6.7b"
+                        if getattr(self._agent, "_langgraph_runtime", None):
+                            try:
+                                out = await self._agent._langgraph_runtime.process(
+                                    user_input=text,
+                                    image_data=image_data,
+                                    source=source,
+                                    thread_id=f"tg_code_{chat_key}",
+                                    proposal_mode=False,
+                                )
+                                if isinstance(out, dict):
+                                    return str(out.get("response") or out.get("plan_text") or out)
+                                return str(out)
+                            except Exception:
+                                pass
+                        if getattr(self._agent, "_llm_runtime", None):
+                            return await asyncio.to_thread(
+                                self._agent._llm_runtime.chat,
+                                "You are Shilpi, a senior software architect & coding engineer. Provide clean, exact code and explanations.",
+                                text,
+                                image_data and [image_data],
+                                coding_model,
+                            )
+                        return await self._agent.process_input(text, source=source, image_data=image_data)
+
+                    if chosen == "trading":
+                        sr = getattr(self._agent, "_skill_router", None)
+                        tg_skill = sr.skills.get("telegram") if sr else None
+                        tr_loop = getattr(tg_skill, "trading_loop", None) if tg_skill else None
+                        if tr_loop and getattr(tr_loop, "telegram", None) and tr_loop.telegram.is_trading_command(text):
+                            resp = tr_loop.telegram.handle_trading_command(text)
+                            if resp:
+                                return resp
+                        try:
+                            import agent.api_server as api_mod
+                            if hasattr(api_mod, "_get_trading_engine"):
+                                engine = api_mod._get_trading_engine()
+                                if hasattr(engine, "chat") and hasattr(engine.chat, "handle_query"):
+                                    res = await asyncio.to_thread(engine.chat.handle_query, text)
+                                    if isinstance(res, dict):
+                                        return res.get("response") or str(res)
+                                    return str(res)
+                        except Exception as tr_err:
+                            logger.debug(f"Trading engine query fallback: {tr_err}")
+                        if getattr(self._agent, "_llm_runtime", None):
+                            return await asyncio.to_thread(
+                                self._agent._llm_runtime.chat,
+                                "You are Kubera, an institutional quantitative trading and market risk advisor. Be analytical and concise.",
+                                text,
+                            )
+                        return await self._agent.process_input(text, source=source, image_data=image_data)
+
+                    if chosen == "workflow":
+                        low = (text or "").strip().lower()
+                        if low in ("list", "list workflows", "workflows"):
+                            wfs = self.list_workflows()
+                            if not wfs:
+                                return "No saved workflows found."
+                            return "Saved Workflows:\n" + "\n".join(f"- {w.get('name')} (id: {w.get('id')})" for w in wfs)
+                        if low.startswith("run "):
+                            return await self.run_workflow(text[4:].strip())
+                        return await self._agent.process_input(text, source=source, image_data=image_data)
+
+                    if chosen == "content_creator":
+                        if getattr(self._agent, "_llm_runtime", None):
+                            return await asyncio.to_thread(
+                                self._agent._llm_runtime.chat,
+                                "You are Vani, a creative digital content strategist. Produce polished copy tailored for the requested platform with hashtags and an image prompt.",
+                                text,
+                            )
+                        return await self._agent.process_input(text, source=source, image_data=image_data)
+
                     return await self._agent.process_input(text, source=source, image_data=image_data)
-            
+
             bridge = _AgentBridge(self)
             self._telegram_bot.set_orchestrator(bridge)
             
@@ -569,6 +855,7 @@ class NeuralAgent:
             self._voice_manager.set_busy(True)
         
         # Broadcast Processing State IMMEDIATELY
+        self.clear_cancel()
         task_id = str(uuid.uuid4()) if 'uuid' in sys.modules or 'uuid' in globals() else str(int(asyncio.get_event_loop().time()))
         
         # Only broadcast if local
@@ -580,6 +867,14 @@ class NeuralAgent:
             # FAST PATH: Regex Command Router (Bypass LLM)
             # ---------------------------------------------------------
             if self.fast_command_router and self.fast_command_router.can_handle(text):
+                if not self.fast_command_router.progress_callback and self.sync_broadcast:
+                    self.fast_command_router.progress_callback = self.sync_broadcast
+                self.fast_command_router.realtime_speaker = (
+                    self._speak_realtime if source == "local" else None
+                )
+                self.fast_command_router.async_speaker = (
+                    self._speak_step if source == "local" else None
+                )
                 logger.info(f"Fast routing command: {text}")
                 
                 # Notify UI processing if local
@@ -588,15 +883,24 @@ class NeuralAgent:
                 
                 # Execute
                 result = await self.fast_command_router.execute(text)
-                response_text = result.get("response", "Done.")
+                response_text = result.get("response", "Done, sir.")
+                spoken_summary = result.get("spoken_response") or response_text
                 
                 # Broadcast Assistant Response if local
                 if source == "local" and self.sync_broadcast:
                     self.sync_broadcast("assistant", "assistant", response_text, task_id)
                 
-                # Speak (local only)
-                if source == "local" and self._voice_manager:
-                     await self._voice_manager.speak(response_text, suppress_sync=True)
+                # Speak final summary once real-time step narration finishes (skip if stopped)
+                if source == "local" and self._voice_manager and not result.get("stopped") and not self.is_cancelled():
+                    if hasattr(self._voice_manager, "drain_speech"):
+                        await self._voice_manager.drain_speech()
+                    self._voice_manager.set_busy(False)
+                    if not self.is_cancelled():
+                        sum_emotion = "happy" if result.get("action_taken", True) else "concerned"
+                        try:
+                            await self._voice_manager.speak(spoken_summary, emotion=sum_emotion, suppress_sync=True)
+                        except TypeError:
+                            await self._voice_manager.speak(spoken_summary, suppress_sync=True)
                 
                 # Broadcast Task Completion
                 if source == "local" and self.sync_broadcast:
@@ -705,16 +1009,19 @@ class NeuralAgent:
                     self.sync_broadcast("status", "system", "Answering...", task_id)
 
                 # Quick web search for factual context (keeps answers current)
+                # Skip web search for greetings and casual pleasantries
                 search_context = ""
-                try:
-                    from agent.tools.web_search import WebSearchTool
-                    quick_search = WebSearchTool()
-                    raw = quick_search.search(text, max_results=2)
-                    if raw and "error" not in raw.lower() and "no results" not in raw.lower():
-                        search_context = f"\n\n[REFERENCE DATA - Use this to answer accurately]\n{raw}\n[END REFERENCE DATA]\n"
-                        logger.info(f"Quick search returned context ({len(raw)} chars)")
-                except Exception as e:
-                    logger.warning(f"Quick search failed (answering from memory): {e}")
+                is_greeting = bool(re.match(r'^(hi+|hello+|hey+|good\s*(morning|afternoon|evening|night)|howdy|greetings|what\'?s\s*up|how\s+are\s+you|who\s+are\s+you|namaste|thanks?|thank\s+you)\b', text.strip(), re.I))
+                if not is_greeting:
+                    try:
+                        from agent.tools.web_search import WebSearchTool
+                        quick_search = WebSearchTool()
+                        raw = quick_search.search(text, max_results=2)
+                        if raw and "error" not in raw.lower() and "no results" not in raw.lower():
+                            search_context = f"\n\n[REFERENCE DATA - Use this to answer accurately]\n{raw}\n[END REFERENCE DATA]\n"
+                            logger.info(f"Quick search returned context ({len(raw)} chars)")
+                    except Exception as e:
+                        logger.warning(f"Quick search failed (answering from memory): {e}")
 
                 # Build an enhanced prompt with search context
                 enhanced_input = text
@@ -759,20 +1066,74 @@ class NeuralAgent:
                 "virtual_desktop", "open_settings", "network_control", 
                 "screenshot", "screen_record", "file_navigate", "file_search", 
                 "disk_management", "accessibility", "wallpaper", "clipboard_history", 
-                "bluetooth", "search_online", "search_memory"
+                "bluetooth", "search_online", "search_memory", "play_youtube", "youtube_play",
+                "chat_tool",
             ]
             
             # Check if all intents in the parse are fast actions
             if intents and all(i.action in fast_actions for i in intents):
                 logger.info("Fast OS action bypass triggered.")
-                response = None
-                
-                if source == "local" and self._voice_manager:
-                    await self._voice_manager.acknowledge()
-                    
-                for intent in intents:
+                step_responses = []
+
+                def _intent_label(intent_obj) -> str:
+                    act = intent_obj.action
+                    p = intent_obj.parameters or {}
+                    if act == "launch_app":
+                        return f"Open {str(p.get('app_name', 'application')).title()}"
+                    if act == "open_settings":
+                        return "Open Windows Settings"
+                    if act == "browser_navigate":
+                        return f"Open {p.get('url', 'webpage')}"
+                    if act in ("capture_screen", "screenshot"):
+                        return "Take a screenshot"
+                    if act == "type_text":
+                        txt = str(p.get("text", ""))
+                        return f"Type '{txt[:28]}'"
+                    if act == "press_key":
+                        return f"Press {p.get('key', 'key')}"
+                    if act in ("play_youtube", "youtube_play"):
+                        return f"Play '{p.get('query', 'songs')}' on YouTube"
+                    if act == "search_online":
+                        return f"Search '{p.get('query', '')}'"
+                    return act.replace("_", " ").capitalize()
+
+                is_multitask_seq = len(intents) > 1
+                hud_tasks = [
+                    {"id": idx, "label": _intent_label(it), "status": "pending", "agent": "computer_control"}
+                    for idx, it in enumerate(intents)
+                ]
+                if is_multitask_seq and source == "local" and self.sync_broadcast:
+                    self.sync_broadcast(
+                        "multitask_start", "system", "Indra Multitasking", task_id,
+                        metadata={"task_id": task_id, "title": "Indra Multitasking", "command": text, "tasks": [dict(t) for t in hud_tasks]},
+                    )
+
+                was_stopped = False
+                opened_window_flag = False
+                for idx, intent in enumerate(intents):
+                    if self.is_cancelled():
+                        was_stopped = True
+                        for rem in hud_tasks[idx:]:
+                            if rem["status"] in ("pending", "in_progress"):
+                                rem["status"] = "skipped"
+                        break
+                    step_response = None
+                    if is_multitask_seq and source == "local" and self.sync_broadcast:
+                        hud_tasks[idx]["status"] = "in_progress"
+                        self.sync_broadcast(
+                            "multitask_update", "system", hud_tasks[idx]["label"], task_id,
+                            metadata={"task_id": task_id, "title": "Indra Multitasking", "command": text, "tasks": [dict(t) for t in hud_tasks]},
+                        )
+                        self._speak_realtime(f"{hud_tasks[idx]['label']}, sir.")
+
+                    if opened_window_flag and intent.action in ("type_text", "press_key", "capture_screen", "screenshot", "browser_navigate"):
+                        await asyncio.sleep(1.2)
+                        opened_window_flag = False
+
                     if str(source).startswith("telegram") and intent.action in ["launch_app", "move_mouse", "click_mouse", "type_text", "press_key", "telegram_gui_send"]:
-                        response = f"I cannot perform desktop actions like '{intent.action}' from Telegram. I can only perform server-side tasks."
+                        step_responses.append(f"My apologies, sir. I cannot perform desktop actions like '{intent.action}' from Telegram.")
+                        if is_multitask_seq:
+                            hud_tasks[idx]["status"] = "failed"
                         break
                         
                     if intent.action == "launch_app" and intent.parameters.get("app_name"):
@@ -780,22 +1141,34 @@ class NeuralAgent:
                         extra_args = intent.parameters.get("extra_args")
                         if source == "local" and self.sync_broadcast:
                             self.sync_broadcast("status", "system", f"Opening {app_name}", task_id)
-                        response = await self._execute_launch_app(app_name, extra_args)
+                        step_response = await self._execute_launch_app(app_name, extra_args)
+                        opened_window_flag = True
                         
                     elif intent.action == "browser_navigate" and intent.parameters.get("url"):
                         url = intent.parameters["url"]
                         if source == "local" and self.sync_broadcast:
                             self.sync_broadcast("status", "system", f"Navigating to {url}", task_id)
-                        response = await self._execute_browser(url)
+                        step_response = await self._execute_browser(url)
+                        opened_window_flag = True
                         
                     elif intent.action == "type_text" and intent.parameters.get("text"):
-                        response = await self._execute_type(intent.parameters["text"])
+                        step_response = await self._execute_type(intent.parameters["text"])
                         
                     elif intent.action == "press_key" and intent.parameters.get("key"):
-                        response = await self._execute_keypress(intent.parameters["key"])
+                        step_response = await self._execute_keypress(intent.parameters["key"])
                         
-                    elif intent.action == "capture_screen":
-                        response = await self._execute_screenshot()
+                    elif intent.action in ["capture_screen", "screenshot"]:
+                        step_response = await self._execute_screenshot()
+                        
+                    elif intent.action in ["play_youtube", "youtube_play"]:
+                        query = intent.parameters.get("query", "songs")
+                        if source == "local" and self.sync_broadcast:
+                            self.sync_broadcast("status", "system", f"Playing {query} on YouTube...", task_id)
+                        step_response = await self._execute_play_youtube(query)
+
+                    elif intent.action == "chat_tool":
+                        msg_param = intent.parameters.get("message", "")
+                        step_response = msg_param if msg_param and msg_param != text else await self._chat_with_llm(text)
                         
                     elif intent.action == "telegram_gui_send":
                         contact = intent.parameters.get("contact", "")
@@ -806,9 +1179,9 @@ class NeuralAgent:
                             result = await self._skill_router.execute_skill_action(
                                 "desktop", "telegram_gui_send", {"contact": contact, "message": message}
                             )
-                            response = result.result.message if result.success else f"Failed: {result.error}"
+                            step_response = result.result.message if result.success else f"Failed, sir: {result.error}"
                         else:
-                            response = "Desktop skill not available"
+                            step_response = "Desktop skill is not available, sir."
                             
                     else:
                         if self._command_router:
@@ -818,22 +1191,50 @@ class NeuralAgent:
                                     self.sync_broadcast("status", "system", f"Executing {intent.action}", task_id)
                                 result = await self._command_router.route(intent.action, intent.parameters)
                                 raw_response = str(result.result) if result.success else result.error
+                                if intent.action == "open_settings":
+                                    opened_window_flag = True
                                 
                                 if intent.action in ["search_online", "search_memory"] and result.success:
                                     truncated = raw_response[:2000] if len(raw_response) > 2000 else raw_response
-                                    prompt = f"User Question: {text}\n\nSearch Results:\n{truncated}\n\nBased ONLY on the search results above, provide a direct answer. Be concise."
-                                    response = await self._chat_with_llm(prompt)
+                                    prompt = f"User Question: {text}\n\nSearch Results:\n{truncated}\n\nBased ONLY on the search results above, provide a direct, formal British answer addressing the user as sir. Be concise."
+                                    step_response = await self._chat_with_llm(prompt)
                                 else:
-                                    response = raw_response
+                                    step_response = raw_response
 
-                if not response:
-                    response = "Action executed."
+                    if step_response:
+                        step_responses.append(step_response)
+                    if is_multitask_seq and source == "local" and self.sync_broadcast:
+                        if hud_tasks[idx]["status"] == "in_progress":
+                            hud_tasks[idx]["status"] = "done"
+                        self.sync_broadcast(
+                            "multitask_update", "system", hud_tasks[idx]["label"], task_id,
+                            metadata={"task_id": task_id, "title": "Indra Multitasking", "command": text, "tasks": [dict(t) for t in hud_tasks]},
+                        )
+                        await asyncio.sleep(0.15)
+
+                if is_multitask_seq and source == "local" and self.sync_broadcast:
+                    outcome = "stopped" if was_stopped else ("failed" if any(t["status"] == "failed" for t in hud_tasks) else "done")
+                    self.sync_broadcast(
+                        "multitask_end", "system", "Indra Multitasking", task_id,
+                        metadata={"task_id": task_id, "title": "Indra Multitasking", "command": text, "outcome": outcome, "tasks": [dict(t) for t in hud_tasks]},
+                    )
+
+                response = (
+                    "Task sequence stopped, sir."
+                    if was_stopped
+                    else (" ".join(step_responses) if step_responses else "Action executed, sir.")
+                )
 
                 if source == "local" and self.sync_broadcast:
                     self.sync_broadcast("assistant", "assistant", response, task_id)
+                if source == "local" and self._voice_manager and not was_stopped and not self.is_cancelled():
+                    if hasattr(self._voice_manager, "drain_speech"):
+                        await self._voice_manager.drain_speech()
+                    self._voice_manager.set_busy(False)
+                    if not self.is_cancelled():
+                        await self._voice_manager.speak(response, suppress_sync=True)
+                if source == "local" and self.sync_broadcast:
                     self.sync_broadcast("status", "system", "Done", task_id)
-                if source == "local" and self._voice_manager:
-                    await self._voice_manager.speak(response, suppress_sync=True)
                     
                 if self._short_term_memory:
                     self._short_term_memory.add_message("assistant", response)
@@ -865,25 +1266,36 @@ class NeuralAgent:
                         thread_id=self.active_conversation_id,
                         proposal_mode=proposal_mode
                     )
-                    return final_response
+                    if not proposal_mode and isinstance(final_response, dict):
+                        final_response = (
+                            final_response.get("response")
+                            or final_response.get("plan_text")
+                            or final_response.get("message")
+                            or str(final_response)
+                        )
+                    response = final_response
+                    if not proposal_mode and isinstance(response, str):
+                        if source == "local" and self.sync_broadcast:
+                            self.sync_broadcast("assistant", "assistant", response, task_id)
+                        if source == "local" and self._voice_manager and not self.is_cancelled():
+                            await self._voice_manager.speak(response, suppress_sync=True)
+                    if source == "local" and self.sync_broadcast:
+                        self.sync_broadcast("status", "system", "Done", task_id)
+
+                    if isinstance(response, str):
+                        if self._short_term_memory:
+                            self._short_term_memory.add_message("assistant", response)
+                        if self._history_manager:
+                            source_key = source or "local"
+                            conv_id = self.active_conversation_id if source_key == "local" else self._conversation_ids_by_source.get(source_key)
+                            if conv_id:
+                                self._history_manager.add_message(conv_id, "assistant", response)
+
+                    self._state_machine.to_idle("LangGraph execution complete")
+                    return response
                 except Exception as e:
                     # If LangGraph fails, log and fall back to legacy pipeline if available
                     logger.error(f"LangGraph execution failed: {e}")
-                # Broadcast + Speak
-                if source == "local" and self.sync_broadcast:
-                    self.sync_broadcast("status", "system", "Done", task_id)
-                
-                # Memory
-                if self._short_term_memory:
-                    self._short_term_memory.add_message("assistant", response)
-                if self._history_manager:
-                    source_key = source or "local"
-                    conv_id = self.active_conversation_id if source_key == "local" else self._conversation_ids_by_source.get(source_key)
-                    if conv_id:
-                        self._history_manager.add_message(conv_id, "assistant", response)
-                
-                self._state_machine.to_idle("LangGraph execution complete")
-                return response
             # ---------------------------------------------------------
 
             # ---------------------------------------------------------
@@ -914,12 +1326,14 @@ class NeuralAgent:
                     # VoiceManager.acknowledge now calls on_status(sync_broadcast)
                     await self._voice_manager.acknowledge()
             
+            step_responses = []
             for intent in intents:
                 logger.info(f"Intent: {intent.action} -> {intent.parameters}")
+                step_response = None
                 
                  # ISOLATION: Prevent Desktop actions if source is Telegram
                 if str(source).startswith("telegram") and intent.action in ["launch_app", "move_mouse", "click_mouse", "type_text", "press_key", "telegram_gui_send"]:
-                    response = f"I cannot perform desktop actions like '{intent.action}' from Telegram. I can only perform server-side tasks."
+                    step_responses.append(f"My apologies, sir. I cannot perform desktop actions like '{intent.action}' from Telegram.")
                     break
 
                 # Execute actions - PROGRESS (Sync via on_status in handlers or here)
@@ -928,22 +1342,28 @@ class NeuralAgent:
                     extra_args = intent.parameters.get("extra_args") # e.g. URL for browser
                     if source == "local" and self.sync_broadcast:
                         self.sync_broadcast("status", "system", f"Opening {app_name}", task_id)
-                    response = await self._execute_launch_app(app_name, extra_args)
+                    step_response = await self._execute_launch_app(app_name, extra_args)
                     
                 elif intent.action == "browser_navigate" and intent.parameters.get("url"):
                     url = intent.parameters["url"]
                     if source == "local" and self.sync_broadcast:
                         self.sync_broadcast("status", "system", f"Navigating to {url}", task_id)
-                    response = await self._execute_browser(url)
+                    step_response = await self._execute_browser(url)
                     
                 elif intent.action == "type_text" and intent.parameters.get("text"):
-                    response = await self._execute_type(intent.parameters["text"])
+                    step_response = await self._execute_type(intent.parameters["text"])
                     
                 elif intent.action == "press_key" and intent.parameters.get("key"):
-                    response = await self._execute_keypress(intent.parameters["key"])
+                    step_response = await self._execute_keypress(intent.parameters["key"])
                     
-                elif intent.action == "capture_screen":
-                    response = await self._execute_screenshot()
+                elif intent.action in ["capture_screen", "screenshot"]:
+                    step_response = await self._execute_screenshot()
+                
+                elif intent.action in ["play_youtube", "youtube_play"]:
+                    query = intent.parameters.get("query", "songs")
+                    if source == "local" and self.sync_broadcast:
+                        self.sync_broadcast("status", "system", f"Playing {query} on YouTube...", task_id)
+                    step_response = await self._execute_play_youtube(query)
                 
                 elif intent.action == "telegram_gui_send":
                     # Route to DesktopSkill for GUI-based Telegram messaging
@@ -957,13 +1377,13 @@ class NeuralAgent:
                             "desktop", "telegram_gui_send", 
                             {"contact": contact, "message": message}
                         )
-                        response = result.result.message if result.success else f"Failed: {result.error}"
+                        step_response = result.result.message if result.success else f"Failed, sir: {result.error}"
                     else:
-                        response = "Desktop skill not available"
+                        step_response = "Desktop skill is not available, sir."
                     
                 elif intent.action == "chat_tool":
                     # Use the response generated by IntentParser's LLM call
-                    response = intent.parameters.get("message")
+                    step_response = intent.parameters.get("message")
                     
                 elif intent.action in ["chat", "unknown"]:
                     # These will be handled by LLM response unification below
@@ -989,13 +1409,19 @@ class NeuralAgent:
 Search Results:
 {truncated}
 
-Based ONLY on the search results above, provide a direct answer to the user's question.
+Based ONLY on the search results above, provide a direct, formal British response addressing the user as 'sir'.
 Be concise (1-3 sentences). If a specific name or fact is mentioned, state it clearly.
 Do NOT say "according to the search results" - just answer directly."""
 
-                                response = await self._chat_with_llm(synthesis_prompt)
+                                step_response = await self._chat_with_llm(synthesis_prompt)
                             else:
-                                response = raw_response
+                                step_response = raw_response
+
+                if step_response:
+                    step_responses.append(step_response)
+
+            if step_responses:
+                response = " ".join(step_responses)
             
             # 2. CONVERSION / ASSISTANT RESPONSE
             if not response:
@@ -1044,6 +1470,37 @@ Do NOT say "according to the search results" - just answer directly."""
             # BUSY LOCK: Release
             if self._voice_manager:
                 self._voice_manager.set_busy(False)
+
+    def request_cancel(self) -> None:
+        """Signal any active command sequence and voice output to cancel immediately."""
+        self._cancel_requested = True
+        if getattr(self, "fast_command_router", None) is not None:
+            self.fast_command_router.request_cancel()
+
+    def clear_cancel(self) -> None:
+        """Reset cancellation flags before starting a new command."""
+        self._cancel_requested = False
+        if getattr(self, "fast_command_router", None) is not None:
+            self.fast_command_router.clear_cancel()
+        if getattr(self, "_voice_manager", None) is not None and hasattr(self._voice_manager, "reset_speech_cancel"):
+            self._voice_manager.reset_speech_cancel()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_requested
+
+    def _speak_realtime(self, phrase: str) -> None:
+        """Queue non-blocking spoken progress cue when executing multi-step tasks locally."""
+        if not phrase or self._cancel_requested:
+            return
+        if getattr(self, "_voice_manager", None) is not None and hasattr(self._voice_manager, "speak_realtime"):
+            self._voice_manager.speak_realtime(phrase)
+
+    async def _speak_step(self, phrase: str) -> None:
+        """Speak a step narration phrase directly so execution waits in sync with voice."""
+        if not phrase or self._cancel_requested:
+            return
+        if getattr(self, "_voice_manager", None) is not None and hasattr(self._voice_manager, "speak"):
+            await self._voice_manager.speak(phrase, suppress_sync=True)
 
     def _parse_call_command(self, user_input: str) -> Optional[Dict[str, str]]:
         """Detect voice call commands and extract phone number + purpose.
@@ -1378,25 +1835,26 @@ Do NOT say "according to the search results" - just answer directly."""
         words = lower.split()
         word_count = len(words)
 
-        # Very short messages (1-2 words) → simple
-        if word_count <= 2:
-            return True
-
-        # ── COMPLEX TASK indicators (check first) ──
+        # Complex task indicators checked BEFORE word_count<=2 so short commands like "play songs" aren't treated as chat
         task_verbs = [
             "make me", "create", "build", "generate", "design", "develop",
             "write me", "code", "implement", "set up", "setup", "install",
             "deploy", "configure", "fix", "debug", "update", "modify",
             "change", "edit", "remove", "delete", "add", "send",
-            "download", "upload", "search for", "find me",
+            "download", "upload", "search", "find me", "play ",
             "go to", "navigate", "open", "browse", "visit",
             "research", "analyze", "compare", "summarize this",
-            "run", "execute", "start", "launch", "stop",
+            "run", "execute", "start", "launch", "stop", "screenshot",
             "schedule", "automate", "monitor", "scan", "scrape",
+            "volume", "brightness", "mute", "unmute", "lock",
         ]
         for verb in task_verbs:
             if verb in lower:
                 return False
+
+        # Very short messages (1-2 words) → simple
+        if word_count <= 2:
+            return True
 
         # Multi-step patterns → complex
         if re.search(r'\b(and\s+send|then\s+send|and\s+then|after\s+that)\b', lower):
@@ -1479,10 +1937,10 @@ Do NOT say "according to the search results" - just answer directly."""
             os_tools = OSTools()
             result = await os_tools.launch_app(app_name, extra_args)
             logger.info(f"Launch app result: {result}")
-            return f"Done! I've opened {app_name} for you."
+            return f"Right away, sir. I have opened {app_name}."
         except Exception as e:
             logger.error(f"Launch app error: {e}")
-            return f"Sorry, I couldn't open {app_name}: {e}"
+            return f"My apologies, sir. I could not open {app_name}: {e}"
     
     async def _execute_browser(self, url: str) -> str:
         """Execute browser navigation using system default browser."""
@@ -1495,10 +1953,10 @@ Do NOT say "according to the search results" - just answer directly."""
             
             # Use webbrowser module for reliable cross-platform URL opening
             webbrowser.open(url)
-            return f"Opened {url} in the browser."
+            return f"Certainly, sir. I have opened {url} in your browser."
         except Exception as e:
             logger.error(f"Browser error: {e}")
-            return f"Sorry, I couldn't open {url}: {e}"
+            return f"My apologies, sir. I was unable to open {url}: {e}"
     
     async def _execute_type(self, text: str) -> str:
         """Execute typing."""
@@ -1526,9 +1984,36 @@ Do NOT say "according to the search results" - just answer directly."""
             from agent.vision.screen_capture import ScreenCapture
             capture = ScreenCapture()
             path = capture.capture()
-            return f"Screenshot saved to: {path}"
+            return f"Screenshot captured and saved to {path}, sir."
         except Exception as e:
-            return f"Screenshot failed: {e}"
+            return f"My apologies, sir. The screenshot failed: {e}"
+
+    async def _execute_play_youtube(self, query: str) -> str:
+        """Execute visible step-by-step YouTube search and play first video."""
+        try:
+            import webbrowser
+            from agent.core.command_router import resolve_youtube_video_url
+
+            clean_q = (query or "").strip() or "songs"
+
+            # Prefer visible Playwright step-by-step execution when BrowserSkill is active
+            if self._skill_router:
+                skill_res = await self._skill_router.execute_skill_action(
+                    "browser", "youtube_search_and_play", {"query": clean_q}
+                )
+                if skill_res.success and skill_res.result and skill_res.result.success:
+                    data = skill_res.result.data or {}
+                    title = data.get("title") or clean_q
+                    return skill_res.result.message or f"Certainly, sir. I have opened YouTube, searched for '{clean_q}', and started playing '{title}'."
+
+            video_url, _ = resolve_youtube_video_url(clean_q)
+            webbrowser.open(video_url)
+            if "watch?v=" in video_url:
+                return f"Right away, sir. Playing '{clean_q}' on YouTube: {video_url}"
+            return f"Right away, sir. I have opened YouTube search results for '{clean_q}': {video_url}"
+        except Exception as e:
+            logger.error(f"Failed to play YouTube: {e}")
+            return f"My apologies, sir. I failed to play on YouTube: {e}"
 
     async def _execute_search(self, query: str) -> str:
         """Execute web search."""
@@ -1538,12 +2023,15 @@ Do NOT say "according to the search results" - just answer directly."""
             return search_tool.search(query)
         except Exception as e:
             logger.error(f"Search error: {e}")
-            return f"Search failed: {e}"
+            return f"My apologies, sir. Search failed: {e}"
     
     async def _chat_with_llm(self, user_input: str, images: Optional[list] = None) -> str:
         """Generate LLM response for chat."""
         if self._llm_runtime and self._llm_runtime.is_available():
-            system_prompt = self.config.get('system_prompt', "You are a helpful AI assistant.")
+            system_prompt = self.config.get(
+                'system_prompt',
+                "You are Indra, a poised, formal British AI assistant serving Ashish. Always address the user formally as 'sir'.",
+            )
             
             # Inject personal memory context
             if hasattr(self, 'personal_memory') and self.personal_memory:
@@ -1564,7 +2052,7 @@ Do NOT say "according to the search results" - just answer directly."""
                 system_prompt += f"\n\n[SYSTEM STATUS] Current Generation Speed: {self._llm_runtime.last_tps:.2f} tokens/second."
                 
             return self._llm_runtime.chat(system_prompt, user_input, images=images)
-        return "LLM not available. Please ensure Ollama is running."
+        return "My apologies, sir. The language model is unavailable. Please ensure Ollama is running."
     
     async def run_cli(self):
         """Run agent in CLI mode."""

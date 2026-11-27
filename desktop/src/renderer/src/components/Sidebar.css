@@ -1,0 +1,740 @@
+/* ==========================================================================
+   Neural Sidebar Redesign - Design Tokens, Micro-Animations & Layout
+   ========================================================================== */
+
+/* 1. Core Panel Structure */
+.neural-sidebar-panel {
+  width: 268px;
+  height: 100%;
+  background: #ffffff;
+  border: 1px solid #E6E3F3;
+  border-radius: 28px;
+  padding: 14px 12px;
+  box-shadow: 0 1px 2px rgba(40, 30, 90, 0.04), 0 12px 32px rgba(40, 30, 90, 0.08);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  color: #2A2640;
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.neural-sidebar-panel-collapsed {
+  width: 56px;
+  height: 100%;
+  background: #ffffff;
+  border: 1px solid #E6E3F3;
+  border-radius: 28px;
+  padding: 12px 6px;
+  box-shadow: 0 1px 2px rgba(40, 30, 90, 0.04), 0 12px 32px rgba(40, 30, 90, 0.08);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  box-sizing: border-box;
+  user-select: none;
+}
+
+/* 2. Top Bar: New Chat Button & Collapse Action */
+.new-chat-btn {
+  height: 44px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, #6B4BFF 0%, #5233EA 100%);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: none;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(91, 61, 245, 0.3);
+  position: relative;
+  overflow: hidden;
+  flex: 1;
+  transition: transform 0.2s cubic-bezier(0.3, 1.5, 0.5, 1), box-shadow 0.25s cubic-bezier(0.3, 1.5, 0.5, 1);
+  text-decoration: none;
+}
+
+.new-chat-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 22px rgba(91, 61, 245, 0.42);
+}
+
+.new-chat-btn:active {
+  transform: translateY(0) scale(0.98);
+}
+
+.new-chat-plus-icon {
+  transition: transform 0.35s cubic-bezier(0.3, 1.5, 0.5, 1);
+}
+
+.new-chat-btn:hover .new-chat-plus-icon {
+  transform: rotate(90deg);
+}
+
+.new-chat-shimmer {
+  position: absolute;
+  top: 0;
+  left: -60%;
+  width: 40%;
+  height: 100%;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.35), transparent);
+  animation: sh 3.8s infinite;
+  pointer-events: none;
+}
+
+.sidebar-collapse-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 16px;
+  border: 1px solid #E3E1EE;
+  background: #ffffff;
+  color: #6B6780;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.2s, color 0.2s, border-color 0.2s, transform 0.2s;
+  flex-shrink: 0;
+}
+
+.sidebar-collapse-btn:hover {
+  background: #F1EEFF;
+  color: #5B3DF5;
+  border-color: rgba(91, 61, 245, 0.25);
+  transform: scale(1.03);
+}
+
+.sidebar-collapse-btn:active {
+  transform: scale(0.97);
+}
+
+/* 3. Search Box */
+.sidebar-search-box {
+  height: 40px;
+  border-radius: 14px;
+  background: #F5F4FA;
+  display: flex;
+  align-items: center;
+  padding: 0 10px 0 12px;
+  gap: 8px;
+  margin-top: 12px;
+  border: 1px solid transparent;
+  transition: background 0.25s, box-shadow 0.25s, border-color 0.25s;
+  position: relative;
+}
+
+.sidebar-search-box:focus-within {
+  background: #ffffff;
+  box-shadow: 0 0 0 2px #5B3DF5, 0 4px 14px rgba(91, 61, 245, 0.15);
+  border-color: transparent;
+}
+
+.sidebar-search-icon {
+  color: #6B6780;
+  flex-shrink: 0;
+  transition: color 0.25s;
+}
+
+.sidebar-search-box:focus-within .sidebar-search-icon {
+  color: #5B3DF5;
+}
+
+.sidebar-search-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  font-size: 13px;
+  color: #2A2640;
+  outline: none;
+  min-width: 0;
+}
+
+.sidebar-search-input::placeholder {
+  color: #6B6780;
+  opacity: 0.85;
+}
+
+.sidebar-search-kbd {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #6B6780;
+  background: #ffffff;
+  border: 1px solid #E3E1EE;
+  border-radius: 7px;
+  padding: 2px 6px;
+  font-family: 'Geist Mono', ui-monospace, monospace;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+/* 4. Section Headers */
+.sidebar-section-header {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #6B6780;
+  text-transform: uppercase;
+  padding: 0 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* 5. Nav Items (.it) */
+.it {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 40px;
+  padding: 0 10px 0 5px;
+  border-radius: 15px;
+  color: #2A2640;
+  font-size: 13.5px;
+  font-weight: 500;
+  text-decoration: none;
+  background: transparent;
+  border: none;
+  width: 100%;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.2s ease, transform 0.25s cubic-bezier(0.3, 1.5, 0.5, 1), color 0.2s ease;
+  animation: in 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation-delay: calc(var(--i, 0) * 40ms);
+}
+
+.it:hover {
+  background: color-mix(in srgb, var(--c) 9%, #ffffff);
+  transform: translateX(3px);
+}
+
+.it:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px #5B3DF5;
+}
+
+/* Icon Tile (.ic) */
+.ic {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  color: var(--c);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--c) 24%, #ffffff), color-mix(in srgb, var(--c) 9%, #ffffff));
+  border: 1px solid color-mix(in srgb, var(--c) 22%, #ffffff);
+  transition: transform 0.3s cubic-bezier(0.3, 1.6, 0.5, 1), box-shadow 0.3s;
+  flex-shrink: 0;
+}
+
+.it:hover .ic {
+  transform: translateY(-1px) scale(1.1) rotate(-4deg);
+  box-shadow: 0 6px 14px color-mix(in srgb, var(--c) 30%, transparent);
+}
+
+/* Active Nav Item (.it.on) */
+.it.on {
+  background: color-mix(in srgb, #5B3DF5 11%, #ffffff);
+  color: #3B22C9;
+  font-weight: 600;
+}
+
+.on .ic {
+  background: linear-gradient(145deg, #7C5CFF, #4F31E0);
+  border-color: transparent;
+  color: #ffffff;
+  animation: glow 2.6s ease-in-out infinite;
+}
+
+.on::before {
+  content: "";
+  position: absolute;
+  left: -12px;
+  top: 11px;
+  bottom: 11px;
+  width: 4px;
+  border-radius: 0 4px 4px 0;
+  background: #5B3DF5;
+  animation: bar 0.5s 0.35s cubic-bezier(0.3, 1.5, 0.5, 1) both;
+}
+
+/* Badge HOME (General Agent) */
+.home-badge {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: #5B5775;
+  background: #F4F3FA;
+  border: 1px solid #E3E1EE;
+  border-radius: 9999px;
+  padding: 4px 7px;
+  flex-shrink: 0;
+}
+
+/* Status Dots (.dot) */
+.dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px #ffffff;
+  pointer-events: none;
+}
+
+.dot.green {
+  background: #22C55E;
+}
+
+.dot.red {
+  background: #EF4444;
+}
+
+.dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: inherit;
+  animation: ping 1.9s ease-out infinite;
+}
+
+/* Duotone Fill Helper */
+.f {
+  fill: currentColor;
+  fill-opacity: 0.22;
+}
+
+/* 6. Dividers */
+.sidebar-gradient-divider {
+  height: 1px;
+  background: linear-gradient(90deg, transparent, #E3E1EE, transparent);
+  margin: 8px 6px;
+  border: none;
+  flex-shrink: 0;
+}
+
+/* 7. Chat Groups & Rows */
+.sidebar-chats-container {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: #E3E1EE transparent;
+}
+
+.sidebar-chats-container::-webkit-scrollbar {
+  width: 4px;
+}
+
+.sidebar-chats-container::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sidebar-chats-container::-webkit-scrollbar-thumb {
+  background-color: #E3E1EE;
+  border-radius: 4px;
+}
+
+.sidebar-chats-container::-webkit-scrollbar-thumb:hover {
+  background-color: #C4C1D6;
+}
+
+.chat-group-summary {
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px;
+  cursor: pointer;
+  border-radius: 8px;
+  transition: background 0.2s;
+  list-style: none;
+  background: transparent;
+  border: none;
+  width: 100%;
+}
+
+.chat-group-summary:hover {
+  background: #F5F4FA;
+}
+
+.chat-group-summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-chevron {
+  transition: transform 0.3s cubic-bezier(0.3, 1.5, 0.5, 1);
+  color: #6B6780;
+}
+
+.chat-group[open] .chat-chevron {
+  transform: rotate(0deg);
+}
+
+.chat-group:not([open]) .chat-chevron {
+  transform: rotate(-90deg);
+}
+
+.chat-count-pill {
+  min-width: 22px;
+  height: 20px;
+  border-radius: 10px;
+  background: #ECEAF6;
+  font-size: 11px;
+  font-weight: 600;
+  color: #4A4660;
+  display: grid;
+  place-items: center;
+  padding: 0 6px;
+  font-family: 'Inter', sans-serif;
+}
+
+.chat-row {
+  height: 30px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 14px;
+  font-size: 13px;
+  font-weight: 400;
+  color: #2A2640;
+  cursor: pointer;
+  text-decoration: none;
+  position: relative;
+  transition: background 0.2s, color 0.2s, padding-left 0.2s cubic-bezier(0.3, 1.5, 0.5, 1);
+  animation: in 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation-delay: calc(var(--i, 0) * 40ms);
+}
+
+.chat-row:hover {
+  background: #F1EEFF;
+  color: #3B22C9;
+  padding-left: 18px;
+}
+
+.chat-row.is-active {
+  background: #F1EEFF;
+  color: #3B22C9;
+  font-weight: 500;
+}
+
+.chat-row-icon {
+  color: #8A86A0;
+  flex-shrink: 0;
+  transition: transform 0.2s cubic-bezier(0.3, 1.5, 0.5, 1), color 0.2s;
+}
+
+.chat-row:hover .chat-row-icon,
+.chat-row.is-active .chat-row-icon {
+  color: #5B3DF5;
+  transform: scale(1.2);
+}
+
+.chat-row-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-delete-btn {
+  opacity: 0;
+  padding: 4px;
+  border-radius: 6px;
+  color: #6B6780;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+}
+
+.chat-row:hover .chat-delete-btn {
+  opacity: 1;
+}
+
+.chat-delete-btn:hover {
+  color: #EF4444;
+  background: rgba(239, 68, 68, 0.1);
+}
+
+/* 8. Micro-Animation Keyframes & Hover Triggers */
+.sidebar-icon-svg {
+  display: block;
+  overflow: visible;
+}
+
+.sidebar-icon-svg * {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* 8.1 Trading Line Redraw */
+.trading-line {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+}
+.it:hover .trading-line {
+  animation: draw 0.9s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+}
+
+/* 8.2 Hacking Shield Pop */
+.it:hover .hacking-icon {
+  animation: pop 0.55s cubic-bezier(0.3, 1.5, 0.5, 1);
+}
+
+/* 8.3 Coding Brackets Spread */
+.it:hover .code-left,
+.it.on .code-left {
+  animation: cl 0.6s ease-in-out;
+}
+.it:hover .code-right,
+.it.on .code-right {
+  animation: cr 0.6s ease-in-out;
+}
+.it.on .code-left {
+  animation: cl 2.4s ease-in-out infinite;
+}
+.it.on .code-right {
+  animation: cr 2.4s ease-in-out infinite;
+}
+
+/* 8.4 General Bubble Pop */
+.it:hover .general-icon {
+  animation: pop 0.55s cubic-bezier(0.3, 1.5, 0.5, 1);
+}
+
+/* 8.5 CPU Core Pulse */
+.it:hover .cpu-core {
+  animation: pop2 0.6s ease-in-out;
+}
+
+/* 8.6 Sparkle Spin */
+.it:hover .spark-main {
+  animation: spin 0.8s cubic-bezier(0.3, 1.5, 0.5, 1);
+}
+
+/* 8.7 Pen Wiggle */
+.it:hover .pen-body {
+  animation: wig 0.6s ease-in-out;
+}
+
+/* 8.8 Eye Pupil Blink */
+.it:hover .eye-pupil {
+  animation: blink 0.6s ease-in-out;
+}
+
+/* 8.9 CCTV Camera Pop */
+.it:hover .cctv-icon {
+  animation: pop 0.55s cubic-bezier(0.3, 1.5, 0.5, 1);
+}
+
+/* 8.10 Pulse Line Always Traveling */
+.pulse-dash {
+  animation: hb 2s linear infinite;
+}
+
+/* 8.11 Dashboard 4-Square Sequence Pulse */
+.it:hover .grid-sq-1 {
+  animation: pop2 0.5s ease-in-out 0s;
+}
+.it:hover .grid-sq-2 {
+  animation: pop2 0.5s ease-in-out 0.08s;
+}
+.it:hover .grid-sq-3 {
+  animation: pop2 0.5s ease-in-out 0.16s;
+}
+.it:hover .grid-sq-4 {
+  animation: pop2 0.5s ease-in-out 0.24s;
+}
+
+/* ==========================================================================
+   Keyframes Spec
+   ========================================================================== */
+@keyframes in {
+  from {
+    opacity: 0;
+    translate: -12px 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@keyframes draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes pop {
+  0% {
+    transform: scale(1) rotate(0deg);
+  }
+  40% {
+    transform: scale(1.25) rotate(-6deg);
+  }
+  70% {
+    transform: scale(0.95);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes pop2 {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(0.6);
+  }
+}
+
+@keyframes spin {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  100% {
+    transform: rotate(180deg) scale(1.2);
+  }
+}
+
+@keyframes wig {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(-14deg);
+  }
+  75% {
+    transform: rotate(10deg);
+  }
+}
+
+@keyframes blink {
+  0%, 100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(0.1);
+  }
+}
+
+@keyframes cl {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  50% {
+    transform: translateX(-2.5px);
+  }
+}
+
+@keyframes cr {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  50% {
+    transform: translateX(2.5px);
+  }
+}
+
+@keyframes hb {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: -1;
+  }
+}
+
+@keyframes ping {
+  from {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  to {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+@keyframes glow {
+  0%, 100% {
+    box-shadow: 0 4px 10px rgba(91, 61, 245, 0.3);
+  }
+  50% {
+    box-shadow: 0 4px 20px rgba(91, 61, 245, 0.6);
+  }
+}
+
+@keyframes bar {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes sh {
+  0%, 20% {
+    left: -60%;
+  }
+  50%, 100% {
+    left: 130%;
+  }
+}
+
+/* ==========================================================================
+   Prefers Reduced Motion Overrides
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .new-chat-shimmer {
+    display: none !important;
+  }
+
+  .pulse-dash {
+    animation: none !important;
+    stroke-dashoffset: 0 !important;
+  }
+
+  .it:hover {
+    transform: none !important;
+  }
+
+  .it:hover .ic {
+    transform: none !important;
+  }
+
+  .on .ic {
+    animation: none !important;
+    box-shadow: 0 4px 12px rgba(91, 61, 245, 0.4) !important;
+  }
+
+  .dot::after {
+    display: none !important;
+  }
+}

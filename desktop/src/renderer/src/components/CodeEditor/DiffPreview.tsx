@@ -1,5 +1,6 @@
 
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { X, Check } from 'lucide-react';
 
 interface DiffPreviewProps {
@@ -23,10 +24,9 @@ export const DiffPreview: React.FC<DiffPreviewProps> = ({ open, patches, onClose
         return safePatches.map(p => p.proposalId).filter((x): x is string => !!x && x.trim().length > 0);
     }, [safePatches]);
 
-    const hasNonProposed = safePatches.some(p => !p.proposalId);
-    const canApplyCurrent = !!active && (!!active.proposalId || !!active.isNewFile);
+    const canApplyCurrent = !!active;
 
-    return (
+    const modal = (
         <div className="fixed inset-0 z-[100000] flex items-center justify-center bg-black/50 backdrop-blur-sm">
             <div className="bg-[#1e1e1e] border border-[#333] rounded-lg shadow-2xl w-4/5 max-h-[85vh] flex flex-col">
                 {/* Header */}
@@ -53,11 +53,10 @@ export const DiffPreview: React.FC<DiffPreviewProps> = ({ open, patches, onClose
                                 <button
                                     key={p.filePath}
                                     onClick={() => setActiveIndex(idx)}
-                                    className={`px-3 py-1.5 rounded text-[11px] font-mono border transition-colors whitespace-nowrap ${
-                                        isActive
-                                            ? 'bg-white/10 border-white/20 text-white'
-                                            : 'bg-transparent border-transparent text-white/50 hover:text-white hover:bg-white/5'
-                                    }`}
+                                    className={`px-3 py-1.5 rounded text-[11px] font-mono border transition-colors whitespace-nowrap ${isActive
+                                        ? 'bg-white/10 border-white/20 text-white'
+                                        : 'bg-transparent border-transparent text-white/50 hover:text-white hover:bg-white/5'
+                                        }`}
                                     title={p.filePath}
                                 >
                                     {name}
@@ -69,11 +68,6 @@ export const DiffPreview: React.FC<DiffPreviewProps> = ({ open, patches, onClose
 
                 {/* Content */}
                 <div className="flex-1 overflow-auto p-4 bg-[#111]">
-                    {hasNonProposed ? (
-                        <div className="mb-3 text-[11px] text-yellow-300/80 border border-yellow-500/20 bg-yellow-500/10 rounded px-3 py-2">
-                            Some items are buffer-only (no backend proposal ID). They won’t be written to disk by “Accept & Apply”.
-                        </div>
-                    ) : null}
                     <pre className="font-mono text-sm text-gray-300 whitespace-pre-wrap">
                         {active?.diff || '(no diff)'}
                     </pre>
@@ -91,20 +85,23 @@ export const DiffPreview: React.FC<DiffPreviewProps> = ({ open, patches, onClose
                         onClick={() => active?.filePath && onApplyOne(active.filePath)}
                         disabled={!canApplyCurrent}
                         className="px-4 py-2 rounded text-sm font-medium bg-white/10 hover:bg-white/15 text-white flex items-center gap-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={canApplyCurrent ? 'Apply only the currently selected file' : 'Current file has no apply action'}
+                        title={canApplyCurrent ? 'Accept only the currently selected file' : 'Current file has no apply action'}
                     >
-                        Apply Current
+                        Accept File
                     </button>
                     <button
                         onClick={() => onApply(proposalIds)}
-                        disabled={proposalIds.length === 0}
-                        className="px-4 py-2 rounded text-sm font-medium bg-green-600 hover:bg-green-500 text-white flex items-center gap-2 transition-colors"
+                        disabled={safePatches.length === 0}
+                        className="px-4 py-2 rounded text-sm font-medium bg-green-600 hover:bg-green-500 text-white flex items-center gap-2 transition-colors disabled:opacity-40"
                     >
                         <Check size={16} />
-                        Accept & Apply
+                        Accept All
                     </button>
                 </div>
             </div>
         </div>
     );
+
+    if (typeof document === 'undefined') return modal;
+    return createPortal(modal, document.body);
 };

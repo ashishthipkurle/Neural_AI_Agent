@@ -4,6 +4,7 @@ Wake Word Engine
 VAD-gated faster-whisper-tiny with fuzzy match on 'hey neural'/'hello neural'.
 """
 import logging
+import re
 import time
 import io
 import wave
@@ -22,8 +23,23 @@ except ImportError:
 logger = logging.getLogger("WakeWord")
 
 class WakeWordEngine:
+    # Strict word-bounded wake phrase patterns covering:
+    # hey/hi/hii/hello indra (and common phonetic mishears), indra, hey/hi/hii/hello bro
+    _WAKE_PATTERN = re.compile(
+        r'\b(?:'
+        r'(?:hey|hi+|hello+|ok(?:ay)?|yo)\s+(?:indra|hindra|intra|endra|andra|indro|indri|india|in\s+dra|bro+|bruh|neural|nero)|'
+        r'indra|hindra|indro|indri|heyindra|hiindra|hiiindra|'
+        r'wake\s+up|start\s+listening'
+        r')\b',
+        re.IGNORECASE,
+    )
+
     def __init__(self, wake_words=None, device="cuda"):
-        self.wake_words = wake_words or ["hey neural", "hello neural"]
+        self.wake_words = wake_words or [
+            "hey indra", "hii indra", "hi indra", "hello indra", "indra",
+            "hey bro", "hii bro", "hi bro", "hello bro",
+            "hey neural", "hello neural", "bhava"
+        ]
         self.device = device
         
         if webrtcvad:
@@ -37,31 +53,49 @@ class WakeWordEngine:
             self.model = None
             return
 
-        logger.info(f"Loading faster-whisper (tiny.en) on {device} for wake word...")
-        self.model = WhisperModel("tiny.en", device=device, compute_type="float16" if device=="cuda" else "int8")
-        logger.info("faster-whisper wake word model loaded.")
+        try:
+            logger.info(f"Loading faster-whisper (tiny.en) on {device} for wake word...")
+            self.model = WhisperModel("tiny.en", device=device, compute_type="float16" if device=="cuda" else "int8")
+        except Exception as e:
+            logger.warning(f"Failed to load Whisper on {device} ({e}). Falling back to CPU...")
+            self.device = "cpu"
+            self.model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+            
+        logger.info(f"faster-whisper wake word model loaded on {self.device}.")
 
     def fuzzy_match(self, text):
-        t = text.lower().replace(".", "").replace(",", "").replace("!", "").replace("?", "").strip()
+        t = re.sub(r'[.,!?\'"]', ' ', (text or '').lower()).strip()
+        t = re.sub(r'\s+', ' ', t)
         if not t:
             return False
-            
+
         for ww in self.wake_words:
-            if ww in t:
+            if re.search(rf'\b{re.escape(ww.lower())}\b', t):
                 return True
-        # Basic fuzzy logic for Whisper mishears
-        if "hey" in t and "neural" in t: return True
-        if "hello" in t and "neural" in t: return True
-        if "hey" in t and "nero" in t: return True
-        if "new roll" in t: return True
-        if "hey ne" in t: return True
-        return False
+
+        return bool(self._WAKE_PATTERN.search(t))
+
+    def extract_command_after_wake(self, text: str) -> str:
+        """If the user spoke a command immediately after the wake word in one breath, return it."""
+        cleaned = re.sub(r'[.,!?]', ' ', (text or '').strip())
+        m = self._WAKE_PATTERN.search(cleaned)
+        if m:
+            trailing = cleaned[m.end():].strip()
+            # Ignore single filler words like "please" / "uh"
+            if len(trailing.split()) >= 2:
+                return trailing
+        return ""
 
     def listen_for_wake_word(self, audio_stream, should_pause_callback=None):
         if not self.model or not self.vad:
             return None
 
-        audio_stream.start()
+        if should_pause_callback and should_pause_callback():
+            return None
+
+        if not audio_stream.start():
+            time.sleep(0.25)
+            return None
         audio_stream.clear_buffer()
 
         frame_duration_ms = 30
@@ -82,12 +116,7 @@ class WakeWordEngine:
 
         while True:
             if should_pause_callback and should_pause_callback():
-                audio_stream.clear_buffer()
-                time.sleep(0.1)
-                buffer = b''
-                speech_frames = []
-                is_speaking = False
-                continue
+                return None
                 
             block = audio_stream.get_audio_block(timeout=0.1)
             if block is None:
@@ -137,19 +166,20 @@ class WakeWordEngine:
                             pre_roll.pop(0)
                                     
     def _transcribe(self, audio_bytes):
-        wav_io = io.BytesIO()
-        with wave.open(wav_io, 'wb') as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(16000)
-            wav_file.writeframes(audio_bytes)
-            
-        wav_io.seek(0)
-        
         try:
-            segments, info = self.model.transcribe(wav_io, beam_size=1)
-            text = " ".join([segment.text for segment in segments])
+            audio_np = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            # Skip near-silent chunks that make Whisper hallucinate background text
+            if float(np.sqrt(np.mean(np.square(audio_np)))) < 0.006:
+                return ""
+            segments, info = self.model.transcribe(
+                audio_np,
+                beam_size=1,
+                language="en",
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+            )
+            text = " ".join([segment.text for segment in segments if getattr(segment, "no_speech_prob", 0.0) < 0.65])
             return text.strip()
         except Exception as e:
-            logger.error(f"Transcription error: {e}")
+            logger.debug(f"Wake word transcription fallback: {e}")
             return ""

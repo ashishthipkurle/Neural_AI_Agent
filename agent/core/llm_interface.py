@@ -1,11 +1,12 @@
 import logging
 import json
 import os
+import requests
 from openai import OpenAI
 
 class LLMInterface:
     """
-    Interface for interacting with Large Language Models (Gemini or OpenAI).
+    Interface for interacting with Large Language Models (Gemini, OpenAI, or Ollama).
     """
     def __init__(self, api_key: str, model_name: str, provider: str = "openai"):
         self.logger = logging.getLogger("LLMInterface")
@@ -13,9 +14,10 @@ class LLMInterface:
         self.model_name = model_name
         self.client = None
         self.model = None
+        self.ollama_base_url = "http://localhost:11434"
         
         if not api_key or "YOUR_" in api_key:
-            if provider != "ollama": # Ollama doesn't strictly need a key, but we pass one
+            if provider != "ollama": # Ollama doesn't strictly need a key
                 self.logger.warning("No valid API Key provided. LLM will not function.")
                 return
 
@@ -24,11 +26,8 @@ class LLMInterface:
                 self.client = OpenAI(api_key=api_key)
                 self.logger.info(f"Initialized OpenAI: {model_name}")
             elif provider == "ollama":
-                self.client = OpenAI(
-                    base_url="http://localhost:11434/v1",
-                    api_key="ollama" 
-                )
-                self.logger.info(f"Initialized Ollama: {model_name}")
+                # For Ollama, native HTTP API is used to enforce bounded memory contexts (num_ctx: 4096)
+                self.logger.info(f"Initialized Ollama (native): {model_name}")
             else:
                 self.logger.error(f"Unknown provider: {provider}")
         except Exception as e:
@@ -38,7 +37,7 @@ class LLMInterface:
         """
         Uses the LLM to parse user input into a JSON intent.
         """
-        if not self.client and not self.model:
+        if self.provider != "ollama" and not self.client and not self.model:
              return {"error": "LLM not initialized"}
 
         prompt = f"""
@@ -65,7 +64,31 @@ class LLMInterface:
 
         try:
             text = ""
-            if (self.provider == "openai" or self.provider == "ollama") and self.client:
+            if self.provider == "ollama":
+                resp = requests.post(
+                    f"{self.ollama_base_url}/api/chat",
+                    json={
+                        "model": self.model_name,
+                        "messages": [
+                            {"role": "system", "content": system_context},
+                            {"role": "user", "content": prompt}
+                        ],
+                        "format": "json",
+                        "stream": False,
+                        "options": {
+                            "num_ctx": 4096,
+                            "temperature": 0.2,
+                            "num_predict": 1024
+                        }
+                    },
+                    timeout=120
+                )
+                if resp.status_code == 200:
+                    text = resp.json().get("message", {}).get("content", "").strip()
+                else:
+                    return {"error": f"Ollama error {resp.status_code}: {resp.text}"}
+
+            elif self.provider == "openai" and self.client:
                 response = self.client.chat.completions.create(
                     model=self.model_name,
                     messages=[
@@ -98,11 +121,35 @@ class LLMInterface:
         """
         Simple chat completion returning a string.
         """
-        if not self.client and not self.model:
+        if self.provider != "ollama" and not self.client and not self.model:
              return "Error: LLM not initialized"
 
         try:
-            if (self.provider == "openai" or self.provider == "ollama") and self.client:
+            if self.provider == "ollama":
+                payload = {
+                    "model": self.model_name,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_input}
+                    ],
+                    "stream": False,
+                    "options": {
+                        "num_ctx": 2048,
+                        "temperature": 0.7,
+                        "num_predict": 1024
+                    }
+                }
+                resp = requests.post(f"{self.ollama_base_url}/api/chat", json=payload, timeout=120)
+                if resp.status_code != 200 and "requires more system memory" in resp.text.lower() and self.model_name != "qwen2.5:1.5b":
+                    self.logger.warning(f"Ollama RAM limit hit for {self.model_name}. Retrying with qwen2.5:1.5b...")
+                    payload["model"] = "qwen2.5:1.5b"
+                    resp = requests.post(f"{self.ollama_base_url}/api/chat", json=payload, timeout=120)
+
+                if resp.status_code == 200:
+                    return resp.json().get("message", {}).get("content", "").strip()
+                return f"Error from Ollama ({resp.status_code}): {resp.text}"
+
+            elif self.provider == "openai" and self.client:
                 response = self.client.chat.completions.create(
                     model=self.model_name,
                     messages=[

@@ -10,6 +10,373 @@ from typing import Dict, Any, Optional, List
 
 from ..base_skill import BaseSkill, SkillResult, SkillManifest, SkillHealth
 
+def _markdown_to_html_fallback(md_text: str) -> str:
+    """Lightweight Markdown-to-HTML converter used if python-markdown is unavailable."""
+    import html as _html
+    lines = (md_text or "").splitlines()
+    out: List[str] = []
+    in_list = False
+    in_table = False
+    table_header_done = False
+
+    def _inline(txt: str) -> str:
+        escaped = _html.escape(txt)
+        escaped = re.sub(
+            r'\[([^\]]+)\]\((https?://[^)\s]+)\)',
+            lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>',
+            escaped,
+        )
+        escaped = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', escaped)
+        escaped = re.sub(r'\*(.+?)\*', r'<em>\1</em>', escaped)
+        escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
+        return escaped
+
+    def _close_blocks() -> None:
+        nonlocal in_list, in_table, table_header_done
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+            table_header_done = False
+
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            _close_blocks()
+            continue
+        if s.startswith("|") and s.endswith("|"):
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if all(re.match(r"^:?-{2,}:?$", c) for c in cells):
+                continue
+            if not in_table:
+                out.append("<table><thead><tr>")
+                for c in cells:
+                    out.append(f"<th>{_inline(c)}</th>")
+                out.append("</tr></thead><tbody>")
+                in_table = True
+                table_header_done = True
+            elif table_header_done:
+                out.append("<tr>")
+                for c in cells:
+                    out.append(f"<td>{_inline(c)}</td>")
+                out.append("</tr>")
+            continue
+
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+            table_header_done = False
+
+        if s == "---":
+            _close_blocks()
+            out.append("<hr/>")
+        elif s.startswith("### "):
+            _close_blocks()
+            out.append(f"<h3>{_inline(s[4:])}</h3>")
+        elif s.startswith("## "):
+            _close_blocks()
+            out.append(f"<h2>{_inline(s[3:])}</h2>")
+        elif s.startswith("# "):
+            _close_blocks()
+            out.append(f"<h1>{_inline(s[2:])}</h1>")
+        elif s.startswith("> "):
+            _close_blocks()
+            out.append(f"<blockquote><p>{_inline(s[2:])}</p></blockquote>")
+        elif s.startswith("- ") or s.startswith("* "):
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append(f"<li>{_inline(s[2:])}</li>")
+        else:
+            _close_blocks()
+            out.append(f"<p>{_inline(s)}</p>")
+    _close_blocks()
+    return "\n".join(out)
+
+
+def _write_minimal_pdf_bytes(text: str, out_path: str) -> str:
+    """Pure-Python valid multi-page %PDF-1.4 writer used if headless browser rendering fails."""
+    import textwrap
+
+    wrapped_lines: List[str] = []
+    for raw_line in (text or "").splitlines():
+        clean_line = raw_line.encode("latin-1", errors="replace").decode("latin-1")
+        if not clean_line.strip():
+            wrapped_lines.append("")
+            continue
+        wrapped_lines.extend(textwrap.wrap(clean_line, width=88) or [""])
+    if not wrapped_lines:
+        wrapped_lines = ["Report"]
+
+    lines_per_page = 48
+    pages_lines = [
+        wrapped_lines[i:i + lines_per_page]
+        for i in range(0, len(wrapped_lines), lines_per_page)
+    ]
+
+    def _pdf_escape(val: str) -> str:
+        return val.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    # Build PDF objects cleanly: 1 Catalog, 2 Pages, 3 Font, then per page (Page obj + Content obj)
+    objects: List[bytes] = []
+    objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    page_ids: List[int] = []
+    next_id = 4
+    page_objs: List[bytes] = []
+    for page_chunk in pages_lines:
+        page_id = next_id
+        content_id = next_id + 1
+        next_id += 2
+        page_ids.append(page_id)
+
+        stream_cmds = ["BT", "/F1 10 Tf", "50 760 Td", "14 TL"]
+        for idx_line, ln in enumerate(page_chunk):
+            escaped = _pdf_escape(ln)
+            if idx_line == 0:
+                stream_cmds.append(f"({escaped}) Tj")
+            else:
+                stream_cmds.append(f"T* ({escaped}) Tj")
+        stream_cmds.append("ET")
+        stream_bytes = "\n".join(stream_cmds).encode("latin-1", errors="replace")
+
+        page_objs.append(
+            f"{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>\nendobj\n".encode("ascii")
+        )
+        page_objs.append(
+            f"{content_id} 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream\nendobj\n"
+        )
+
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids_str}] /Count {len(page_ids)} >>\nendobj\n".encode("ascii"))
+    objects.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    objects.extend(page_objs)
+
+    pdf_chunks = [b"%PDF-1.4\n"]
+    offsets = [0]
+    for obj in objects:
+        offsets.append(sum(len(c) for c in pdf_chunks))
+        pdf_chunks.append(obj)
+
+    xref_pos = sum(len(c) for c in pdf_chunks)
+    total_objs = len(objects) + 1
+    xref_lines = [f"xref\n0 {total_objs}\n", "0000000000 65535 f \n"]
+    for off in offsets[1:]:
+        xref_lines.append(f"{off:010d} 00000 n \n")
+    pdf_chunks.append("".join(xref_lines).encode("ascii"))
+    pdf_chunks.append(
+        f"trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    with open(out_path, "wb") as f:
+        f.write(b"".join(pdf_chunks))
+    return out_path
+
+
+async def render_markdown_to_pdf(md_path: str, pdf_path: Optional[str] = None, title: str = "Report") -> Optional[str]:
+    """Render a Markdown file to PDF using Playwright Chromium, with pure-Python PDF fallback."""
+    import os
+    logger = logging.getLogger("PDFRenderer")
+    if not md_path or not os.path.exists(md_path):
+        logger.warning(f"MD file not found for PDF render: {md_path}")
+        return None
+
+    with open(md_path, "r", encoding="utf-8", errors="replace") as f:
+        md_text = f.read()
+
+    out_pdf = pdf_path or (md_path.rsplit(".", 1)[0] + ".pdf")
+    parent = os.path.dirname(out_pdf)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    try:
+        try:
+            import markdown
+            html_body = markdown.markdown(
+                md_text,
+                extensions=["tables", "fenced_code", "codehilite", "toc"],
+            )
+        except Exception:
+            html_body = _markdown_to_html_fallback(md_text)
+
+        import html as _html_mod
+        safe_title = _html_mod.escape(title or "Research Report")
+        full_html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>{safe_title}</title>
+<style>
+@page {{ size: A4; margin: 22mm 16mm 20mm 16mm; }}
+* {{ box-sizing: border-box; }}
+body {{
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+    margin: 0;
+    color: #1e293b;
+    font-size: 10.5pt;
+    line-height: 1.62;
+    background: #ffffff;
+}}
+h1 {{
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+    color: #ffffff;
+    font-size: 19pt;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    padding: 20px 24px;
+    margin: 0 0 18px 0;
+    border-radius: 10px;
+    border: none;
+    line-height: 1.25;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+}}
+h2 {{
+    color: #0f172a;
+    font-size: 13pt;
+    font-weight: 700;
+    margin: 24px 0 10px 0;
+    padding-bottom: 5px;
+    border-bottom: 2px solid #2563eb;
+    break-after: avoid;
+    page-break-after: avoid;
+}}
+h3 {{
+    color: #1e40af;
+    font-size: 11pt;
+    font-weight: 600;
+    margin: 14px 0 6px 0;
+    break-after: avoid;
+    page-break-after: avoid;
+}}
+p {{
+    margin: 0 0 10px 0;
+    text-align: left;
+    overflow-wrap: anywhere;
+}}
+ul, ol {{
+    margin: 6px 0 12px 0;
+    padding-left: 20px;
+}}
+li {{
+    margin-bottom: 5px;
+}}
+a {{
+    color: #1d4ed8;
+    text-decoration: none;
+    font-weight: 500;
+    overflow-wrap: anywhere;
+}}
+hr {{
+    border: none;
+    border-top: 1px solid #cbd5e1;
+    margin: 18px 0;
+}}
+table {{
+    border-collapse: collapse;
+    width: 100%;
+    table-layout: auto;
+    margin: 12px 0 18px 0;
+    font-size: 9.5pt;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    overflow: hidden;
+}}
+thead {{ display: table-header-group; }}
+tr {{ break-inside: avoid; page-break-inside: avoid; }}
+th {{
+    background: #1e293b;
+    color: #f8fafc;
+    font-weight: 600;
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 2px solid #2563eb;
+    white-space: nowrap;
+}}
+td {{
+    padding: 7px 10px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: top;
+    overflow-wrap: break-word;
+    word-break: normal;
+}}
+td:first-child {{
+    min-width: 112px;
+    white-space: nowrap;
+}}
+tbody tr:nth-child(even) {{ background: #f8fafc; }}
+blockquote {{
+    border-left: 4px solid #2563eb;
+    background: #eff6ff;
+    color: #1e293b;
+    margin: 14px 0;
+    padding: 12px 16px;
+    border-radius: 0 8px 8px 0;
+    break-inside: avoid;
+    page-break-inside: avoid;
+}}
+blockquote p:last-child {{ margin-bottom: 0; }}
+pre {{
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    padding: 10px 12px;
+    border-radius: 6px;
+    overflow-x: auto;
+    font-size: 9pt;
+    break-inside: avoid;
+}}
+code {{
+    background: #f1f5f9;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9.2pt;
+    color: #0f172a;
+}}
+</style></head><body>{html_body}</body></html>"""
+
+        header_tpl = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:8px;color:#64748b;"
+            "width:100%;padding:0 16mm;display:flex;justify-content:space-between;\">"
+            f"<span>INDRA INTELLIGENCE BRIEF</span><span>{safe_title[:65]}</span></div>"
+        )
+        footer_tpl = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:8px;color:#64748b;"
+            "width:100%;padding:0 16mm;display:flex;justify-content:space-between;\">"
+            "<span>Generated by Indra Deep Research Engine</span>"
+            "<span>Page <span class='pageNumber'></span> of <span class='totalPages'></span></span></div>"
+        )
+
+        from playwright.async_api import async_playwright
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(full_html, wait_until="load")
+            await page.pdf(
+                path=out_pdf,
+                format="A4",
+                margin={"top": "22mm", "bottom": "20mm", "left": "16mm", "right": "16mm"},
+                print_background=True,
+                display_header_footer=True,
+                header_template=header_tpl,
+                footer_template=footer_tpl,
+            )
+            await browser.close()
+
+        logger.info(f"Report rendered to PDF: {out_pdf}")
+        return out_pdf
+    except Exception as exc:
+        logger.warning(f"Playwright PDF render unavailable ({exc}); using pure-Python PDF fallback.")
+        try:
+            _write_minimal_pdf_bytes(md_text, out_pdf)
+            return out_pdf
+        except Exception as fallback_exc:
+            logger.error(f"PDF fallback render failed: {fallback_exc}")
+            return None
+
+
 class MissionControlSkill(BaseSkill):
     """
     Manages long-running "Missions".
@@ -364,61 +731,8 @@ class MissionControlSkill(BaseSkill):
              return SkillResult(success=False, error=f"Call failed: {e}")
 
     async def _render_md_to_pdf(self, md_path: str) -> Optional[str]:
-        """Convert a Markdown report file to PDF using Playwright async API.
-        
-        Returns the PDF path on success, or None on failure (caller should fall back to .md).
-        """
-        import os
-        if not os.path.exists(md_path):
-            self.logger.warning(f"MD file not found for PDF render: {md_path}")
-            return None
-
-        try:
-            import markdown
-        except ImportError:
-            self.logger.warning("python-markdown not installed; sending .md as-is.")
-            return None
-
-        try:
-            with open(md_path, "r", encoding="utf-8") as f:
-                md_text = f.read()
-
-            html_body = markdown.markdown(
-                md_text,
-                extensions=["tables", "fenced_code", "codehilite", "toc"],
-            )
-            full_html = f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8">
-<style>
-body {{ font-family: 'Segoe UI', Arial, sans-serif; margin: 40px; color: #222; line-height: 1.6; }}
-h1 {{ color: #1a237e; border-bottom: 2px solid #1a237e; padding-bottom: 8px; }}
-h2 {{ color: #283593; margin-top: 28px; }}
-h3 {{ color: #3949ab; }}
-table {{ border-collapse: collapse; width: 100%; margin: 16px 0; }}
-th, td {{ border: 1px solid #bbb; padding: 8px 12px; text-align: left; }}
-th {{ background: #e8eaf6; }}
-tr:nth-child(even) {{ background: #f5f5f5; }}
-pre {{ background: #f5f5f5; padding: 12px; border-radius: 4px; overflow-x: auto; }}
-code {{ background: #f0f0f0; padding: 2px 4px; border-radius: 3px; }}
-blockquote {{ border-left: 4px solid #7986cb; margin: 12px 0; padding: 8px 16px; background: #f9f9ff; }}
-</style></head><body>{html_body}</body></html>"""
-
-            pdf_path = md_path.rsplit(".", 1)[0] + ".pdf"
-
-            from playwright.async_api import async_playwright
-            async with async_playwright() as pw:
-                browser = await pw.chromium.launch(headless=True)
-                page = await browser.new_page()
-                await page.set_content(full_html, wait_until="networkidle")
-                await page.pdf(path=pdf_path, format="A4", margin={"top": "20mm", "bottom": "20mm", "left": "15mm", "right": "15mm"}, print_background=True)
-                await browser.close()
-
-            self.logger.info(f"Mission report rendered to PDF: {pdf_path}")
-            return pdf_path
-
-        except Exception as exc:
-            self.logger.error(f"PDF render failed, falling back to .md: {exc}")
-            return None
+        """Convert a Markdown report file to PDF via shared renderer, or None on failure."""
+        return await render_markdown_to_pdf(md_path, title="Mission Report")
 
     async def _report(self, message: str, silent: bool = False) -> None:
         """Send update to live UI + Telegram (Telegram can be silenced)."""

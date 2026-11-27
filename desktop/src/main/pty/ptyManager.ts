@@ -48,6 +48,7 @@ interface TerminalSession {
     id: string
     pty: pty.IPty
     shell: string
+    pendingChunks: string[]
 }
 
 export class PtyManager {
@@ -57,7 +58,17 @@ export class PtyManager {
 
     create(shell: string = 'powershell', id?: string, cwd?: string): string {
         const sessionId = id || randomUUID()
-        const workingDir = (cwd && fs.existsSync(cwd)) ? cwd : os.homedir()
+        // If rebuilding/reusing same ID, dispose cleanly first
+        if (this.sessions.has(sessionId)) {
+            this.dispose(sessionId)
+        }
+        const projectsFallback = 'D:\\All Projects'
+        const workingDir =
+            (cwd && fs.existsSync(cwd))
+                ? cwd
+                : fs.existsSync(projectsFallback)
+                ? projectsFallback
+                : os.homedir()
         const isWin = os.platform() === 'win32'
 
         let shellPath = 'powershell.exe'
@@ -106,11 +117,16 @@ export class PtyManager {
             useConpty: false
         })
 
-        this.sessions.set(sessionId, { id: sessionId, pty: ptyProcess, shell })
+        const session: TerminalSession = { id: sessionId, pty: ptyProcess, shell, pendingChunks: [] }
+        this.sessions.set(sessionId, session)
 
         ptyProcess.onData((data) => {
             const listener = this.dataListeners.get(sessionId)
-            if (listener) listener(data)
+            if (listener) {
+                listener(data)
+            } else if (session.pendingChunks.length < 200) {
+                session.pendingChunks.push(data)
+            }
         })
 
         ptyProcess.onExit(({ exitCode }) => {
@@ -150,8 +166,19 @@ export class PtyManager {
         }
     }
 
+    listIds(): string[] {
+        return Array.from(this.sessions.keys())
+    }
+
     onData(id: string, callback: (data: string) => void): void {
         this.dataListeners.set(id, callback)
+        const session = this.sessions.get(id)
+        if (session && session.pendingChunks.length > 0) {
+            const buffered = session.pendingChunks.splice(0, session.pendingChunks.length)
+            for (const chunk of buffered) {
+                callback(chunk)
+            }
+        }
     }
 
     onExit(id: string, callback: (code: number) => void): void {

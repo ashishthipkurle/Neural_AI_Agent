@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState, useCallback } from "react";
+import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { Terminal as XTerm } from "xterm";
 import { FitAddon } from "xterm-addon-fit";
 import {
@@ -21,15 +21,23 @@ import {
     Info,
     Copy,
     Bot,
-    FileText,
-    ArrowRight
+    ArrowRight,
+    Maximize2,
+    Minimize2,
+    Globe,
+    ExternalLink,
+    Eraser
 } from "lucide-react";
 import "xterm/css/xterm.css";
 import { api } from "../../lib/api";
 import type { AvailableShell } from "../../types/electron";
+import type { ThemeMode } from "../../theme/tokens";
+import { safeCopyToClipboard } from "../../lib/clipboard";
+import { safeSet, safeRemove } from "../../lib/safeStorage";
 
-export interface TerminalTab {
+interface TerminalTab {
     id: string;
+    projectId: string;
     name: string;
     shell: string;
     cwd: string;
@@ -40,7 +48,7 @@ export interface ProblemItem {
     id: string;
     filePath: string;
     message: string;
-    severity: 'error' | 'warning' | 'info';
+    severity: "error" | "warning" | "info";
     startLineNumber: number;
     startColumn: number;
     endLineNumber?: number;
@@ -50,15 +58,34 @@ export interface ProblemItem {
 
 export interface OutputLogItem {
     id: string;
-    channel: 'tasks' | 'build' | 'main' | 'system';
+    channel: "tasks" | "build" | "main" | "system" | "Neural Workspace" | string;
     text: string;
     timestamp: number;
+}
+
+interface DetectedPort {
+    port: number;
+    url: string;
+    label: string;
+    lastSeen: number;
+}
+
+interface SearchMatch {
+    row: number;
+    col: number;
+    length: number;
 }
 
 interface TerminalPanelProps {
     isOpen: boolean;
     onToggle: () => void;
+    projectId?: string;
     cwd?: string;
+    fallbackCwd?: string;
+    workspaceReady?: boolean;
+    isMaximized?: boolean;
+    onToggleMaximize?: () => void;
+    themeMode?: ThemeMode;
     hideHeader?: boolean;
     onOpenFile?: (filePath: string, line?: number, col?: number) => void;
     problems?: ProblemItem[];
@@ -66,139 +93,367 @@ interface TerminalPanelProps {
     agentLogs?: Array<{ id: string; role: string; content: string; timestamp: number }>;
 }
 
-const DEFAULT_CWD = "D:\\All Projects\\My AI Agent\\generated";
+const DEFAULT_CWD = "";
+
+function getShellBadgeName(shell: string): string {
+    if (shell === "powershell") return "pwsh";
+    if (shell === "git-bash" || shell === "bash") return "bash";
+    if (shell === "wsl") return "wsl";
+    return shell || "cmd";
+}
 
 interface TermInstanceRecord {
     term: XTerm;
     fit: FitAddon;
+    containerEl: HTMLDivElement;
     cleanup: () => void;
+    resizeNow: () => void;
 }
+
+const LIGHT_XTERM_THEME = {
+    background: "#ffffff",
+    foreground: "#1e1b2e",
+    cursor: "#5b46e8",
+    cursorAccent: "#ffffff",
+    selectionBackground: "rgba(91, 70, 232, 0.18)",
+    black: "#1e1b2e",
+    red: "#dc2626",
+    green: "#15803d",
+    yellow: "#b45309",
+    blue: "#2563eb",
+    magenta: "#7c3aed",
+    cyan: "#0e7490",
+    white: "#475569",
+    brightBlack: "#64748b",
+    brightRed: "#ef4444",
+    brightGreen: "#16a34a",
+    brightYellow: "#d97706",
+    brightBlue: "#3b82f6",
+    brightMagenta: "#8b5cf6",
+    brightCyan: "#0891b2",
+    brightWhite: "#1e293b",
+};
+
+const DARK_XTERM_THEME = {
+    background: "#121319",
+    foreground: "#e4e4e7",
+    cursor: "#a78bfa",
+    cursorAccent: "#121319",
+    selectionBackground: "rgba(124, 92, 255, 0.32)",
+    black: "#18181b",
+    red: "#f87171",
+    green: "#4ade80",
+    yellow: "#facc15",
+    blue: "#60a5fa",
+    magenta: "#c084fc",
+    cyan: "#22d3ee",
+    white: "#e4e4e7",
+    brightBlack: "#71717a",
+    brightRed: "#fca5a5",
+    brightGreen: "#86efac",
+    brightYellow: "#fde047",
+    brightBlue: "#93c5fd",
+    brightMagenta: "#d8b4fe",
+    brightCyan: "#67e8f9",
+    brightWhite: "#ffffff",
+};
 
 export default function TerminalPanel({
     isOpen,
     onToggle,
+    projectId = "default",
     cwd,
+    fallbackCwd = "",
+    workspaceReady = true,
+    isMaximized = false,
+    onToggleMaximize,
+    themeMode = "light",
     hideHeader = false,
     onOpenFile,
     problems = [],
     outputLogs = [],
-    agentLogs = []
+    agentLogs = [],
 }: TerminalPanelProps) {
-    const [activeView, setActiveView] = useState<'terminal' | 'output' | 'agent' | 'problems'>('terminal');
-    const [selectedOutputChannel, setSelectedOutputChannel] = useState<'tasks' | 'build' | 'main' | 'system'>('tasks');
+    const isDark = themeMode === "dark";
+    const projectKey = (projectId || "default").trim() || "default";
 
-    const [tabs, setTabs] = useState<TerminalTab[]>([]);
-    const [activeTabId, setActiveTabId] = useState<string | null>(null);
-    const [splitTabId, setSplitTabId] = useState<string | null>(null);
+    const [activeView, setActiveView] = useState<"problems" | "output" | "agent" | "terminal" | "ports">("terminal");
+    const [selectedOutputChannel, setSelectedOutputChannel] = useState<
+        "tasks" | "build" | "main" | "system" | "Neural Workspace"
+    >("tasks");
+
+    // Per-project isolated tabs, active tab, split tab & ports
+    const [allTabs, setAllTabs] = useState<TerminalTab[]>([]);
+    const [activeTabByProject, setActiveTabByProject] = useState<Record<string, string>>({});
+    const [splitTabByProject, setSplitTabByProject] = useState<Record<string, string | null>>({});
+    const [portsByProject, setPortsByProject] = useState<Record<string, DetectedPort[]>>({});
+
     const [availableShells, setAvailableShells] = useState<AvailableShell[]>([
         { id: "powershell", name: "PowerShell", path: "powershell.exe" },
-        { id: "cmd", name: "Command Prompt", path: "cmd.exe" }
+        { id: "cmd", name: "Command Prompt", path: "cmd.exe" },
     ]);
     const [showShellDropdown, setShowShellDropdown] = useState(false);
-    const [restoreAttempted, setRestoreAttempted] = useState(false);
 
     // Tab inline renaming
     const [editingTabId, setEditingTabId] = useState<string | null>(null);
-    const [editingTabName, setEditingTabName] = useState('');
+    const [editingTabName, setEditingTabName] = useState("");
 
     // Terminal search
     const [showSearch, setShowSearch] = useState(false);
-    const [searchQuery, setSearchQuery] = useState('');
+    const [searchQuery, setSearchQuery] = useState("");
+    const [caseSensitive, setCaseSensitive] = useState(false);
+    const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
+    const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
 
-    // References to container elements
-    const primaryContainerRef = useRef<HTMLDivElement>(null);
-    const secondaryContainerRef = useRef<HTMLDivElement>(null);
+    // References
+    const shellDropdownRef = useRef<HTMLDivElement>(null);
+    const searchInputRef = useRef<HTMLInputElement>(null);
     const termInstances = useRef<Map<string, TermInstanceRecord>>(new Map());
+    const earlyDataBuffersRef = useRef<Map<string, string[]>>(new Map());
+    const ptyCleanupsRef = useRef<Map<string, () => void>>(new Map());
+    const pendingAgentTermWritesByProjRef = useRef<Map<string, string[]>>(new Map());
+    const allTabsRef = useRef<TerminalTab[]>(allTabs);
+    allTabsRef.current = allTabs;
+    const onOpenFileRef = useRef(onOpenFile);
+    onOpenFileRef.current = onOpenFile;
+    const themeRef = useRef(isDark);
+    themeRef.current = isDark;
+    const activeProjectKeyRef = useRef(projectKey);
+    activeProjectKeyRef.current = projectKey;
+
+    const initializedProjectsRef = useRef<Set<string>>(new Set());
+    const userEmptiedProjectsRef = useRef<Set<string>>(new Set());
+
+    const effectiveProjectCwd = useMemo(() => {
+        const direct = (cwd || "").trim();
+        if (direct) return direct;
+        return (fallbackCwd || "").trim() || DEFAULT_CWD;
+    }, [cwd, fallbackCwd]);
+
+    const projectTabs = useMemo(
+        () => allTabs.filter((t) => t.projectId === projectKey),
+        [allTabs, projectKey]
+    );
+
+    const activeTabId = useMemo(() => {
+        const cur = activeTabByProject[projectKey];
+        if (cur && projectTabs.some((t) => t.id === cur)) return cur;
+        return projectTabs[0]?.id ?? null;
+    }, [activeTabByProject, projectKey, projectTabs]);
+
+    const splitTabId = useMemo(() => {
+        const sp = splitTabByProject[projectKey];
+        if (sp && sp !== activeTabId && projectTabs.some((t) => t.id === sp)) return sp;
+        return null;
+    }, [splitTabByProject, projectKey, projectTabs, activeTabId]);
+
+    const detectedPorts = useMemo(
+        () => portsByProject[projectKey] || [],
+        [portsByProject, projectKey]
+    );
+
+    /* ========================= UPDATE XTERM THEME LIVE ========================= */
+    useEffect(() => {
+        const palette = isDark ? DARK_XTERM_THEME : LIGHT_XTERM_THEME;
+        termInstances.current.forEach((rec) => {
+            rec.term.options.theme = palette;
+        });
+    }, [isDark]);
+
+    /* ========================= OUTSIDE CLICK FOR DROPDOWN ========================= */
+    useEffect(() => {
+        if (!showShellDropdown) return;
+        const onDocDown = (e: MouseEvent) => {
+            if (shellDropdownRef.current && !shellDropdownRef.current.contains(e.target as Node)) {
+                setShowShellDropdown(false);
+            }
+        };
+        document.addEventListener("mousedown", onDocDown);
+        return () => document.removeEventListener("mousedown", onDocDown);
+    }, [showShellDropdown]);
 
     /* ========================= FETCH AVAILABLE SHELLS ========================= */
     useEffect(() => {
         if (api?.terminal?.getAvailableShells) {
-            api.terminal.getAvailableShells().then((shells) => {
-                if (shells && shells.length > 0) {
-                    setAvailableShells(shells);
-                }
-            }).catch((err) => {
-                console.warn("Could not fetch available shells:", err);
-            });
+            api.terminal
+                .getAvailableShells()
+                .then((shells) => {
+                    if (shells && shells.length > 0) {
+                        setAvailableShells(shells);
+                    }
+                })
+                .catch(() => {});
         }
     }, []);
 
-    /* =========================== CREATE TAB ============================ */
-    const createTab = useCallback((shellType = "powershell", customName?: string) => {
-        const id = crypto.randomUUID();
-        const effectiveCwd = cwd || DEFAULT_CWD;
-        const shellObj = availableShells.find((s) => s.id === shellType);
-        const name = customName || (shellObj ? shellObj.name : shellType);
-
-        const newTab: TerminalTab = {
-            id,
-            name,
-            shell: shellType,
-            cwd: effectiveCwd,
-            aiWritable: true,
-        };
-
-        setTabs((prev) => [...prev, newTab]);
-        setActiveTabId(id);
-        setShowShellDropdown(false);
-
-        api.terminal.create({
-            id,
-            cwd: effectiveCwd,
-            shell: shellType,
-        });
-
-        return id;
-    }, [cwd, availableShells]);
-
-    /* ========================= RESTORE TABS ========================= */
-    useEffect(() => {
-        const saved = localStorage.getItem("terminal-tabs");
-        if (saved) {
-            try {
-                const parsed: TerminalTab[] = JSON.parse(saved);
-                if (parsed.length > 0) {
-                    const effectiveCwd = cwd || DEFAULT_CWD;
-                    const updatedTabs = parsed.map((tab) => ({ ...tab, cwd: effectiveCwd }));
-                    setTabs(updatedTabs);
-                    setActiveTabId(updatedTabs[0].id);
-                    updatedTabs.forEach((tab) => {
-                        api.terminal.create({
-                            id: tab.id,
-                            cwd: tab.cwd,
-                            shell: tab.shell,
-                        });
-                    });
+    /* ========================= PORT DETECTION FROM OUTPUT ========================= */
+    const scanTextForPorts = useCallback((targetProjId: string, text: string) => {
+        if (!text) return;
+        const hits = new Set<number>();
+        const rxList = [
+            /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})/gi,
+            /\b(?:listening|running|started|serving)\s+(?:on\s+)?(?:port\s+|https?:\/\/[^\s:]+:)(\d{2,5})/gi,
+        ];
+        for (const rx of rxList) {
+            let m: RegExpExecArray | null;
+            while ((m = rx.exec(text)) !== null) {
+                const port = Number(m[1]);
+                if (Number.isInteger(port) && port >= 80 && port <= 65535) {
+                    hits.add(port);
                 }
-            } catch (e) {
-                console.error("Failed to restore terminal sessions:", e);
             }
         }
-        setRestoreAttempted(true);
+        if (hits.size === 0) return;
+        const now = Date.now();
+        setPortsByProject((prev) => {
+            const next = [...(prev[targetProjId] || [])];
+            hits.forEach((port) => {
+                const idx = next.findIndex((p) => p.port === port);
+                const entry: DetectedPort = {
+                    port,
+                    url: `http://localhost:${port}`,
+                    label: port === 5173 ? "Vite UI" : port === 8000 ? "Python API" : "Local Server",
+                    lastSeen: now,
+                };
+                if (idx >= 0) next[idx] = entry;
+                else next.push(entry);
+            });
+            return { ...prev, [targetProjId]: next.sort((a, b) => a.port - b.port) };
+        });
     }, []);
 
-    // Auto-create initial tab if empty
-    useEffect(() => {
-        if (!isOpen || !restoreAttempted || tabs.length > 0) return;
-        if (!api?.terminal) return;
-        createTab("powershell");
-    }, [isOpen, restoreAttempted, tabs.length, createTab]);
+    /* ==================== RACE-FREE EARLY PTY DATA CAPTURE ==================== */
+    const ensurePtySubscription = useCallback(
+        (tabId: string, tabProjectId: string) => {
+            if (ptyCleanupsRef.current.has(tabId) || !api?.terminal) return;
+            const cleanupData = api.terminal.onData(tabId, (data: string) => {
+                scanTextForPorts(tabProjectId, data);
+                const rec = termInstances.current.get(tabId);
+                if (rec) {
+                    rec.term.write(data);
+                } else {
+                    const arr = earlyDataBuffersRef.current.get(tabId) || [];
+                    if (arr.length < 300) arr.push(data);
+                    earlyDataBuffersRef.current.set(tabId, arr);
+                }
+            });
+            const cleanupExit = api.terminal.onExit(tabId, (code: number) => {
+                const msg = `\r\n\x1b[31m[Process exited with code ${code}]\x1b[0m\r\n`;
+                const rec = termInstances.current.get(tabId);
+                if (rec) {
+                    rec.term.write(msg);
+                } else {
+                    const arr = earlyDataBuffersRef.current.get(tabId) || [];
+                    arr.push(msg);
+                    earlyDataBuffersRef.current.set(tabId, arr);
+                }
+            });
+            ptyCleanupsRef.current.set(tabId, () => {
+                cleanupData();
+                cleanupExit();
+            });
+        },
+        [scanTextForPorts]
+    );
 
-    // Save tabs to localStorage
+    /* ========================= CREATE PERSONAL PROJECT TAB ========================= */
+    const createTab = useCallback(
+        (shellType = "powershell", customName?: string, targetProj = projectKey, explicitCwd = effectiveProjectCwd) => {
+            const id = crypto.randomUUID();
+            const name = customName || getShellBadgeName(shellType);
+
+            userEmptiedProjectsRef.current.delete(targetProj);
+            const newTab: TerminalTab = {
+                id,
+                projectId: targetProj,
+                name,
+                shell: shellType,
+                cwd: explicitCwd,
+                aiWritable: true,
+            };
+
+            ensurePtySubscription(id, targetProj);
+            setAllTabs((prev) => [...prev, newTab]);
+            setActiveTabByProject((prev) => ({ ...prev, [targetProj]: id }));
+            setShowShellDropdown(false);
+            setActiveView("terminal");
+
+            api.terminal.create({
+                id,
+                cwd: explicitCwd,
+                shell: shellType,
+            });
+
+            return id;
+        },
+        [projectKey, effectiveProjectCwd, ensurePtySubscription]
+    );
+
+    /* ==================== INIT / RESTORE TERMINALS PER PROJECT ==================== */
     useEffect(() => {
-        try {
-            const tabData = tabs.map(({ id, name, shell, cwd, aiWritable }) => ({
-                id, name, shell, cwd, aiWritable
-            }));
-            localStorage.setItem("terminal-tabs", JSON.stringify(tabData));
-        } catch (e) {
-            console.warn('[terminal] Failed to save terminal tabs to localStorage:', e);
+        if (!workspaceReady || !api?.terminal) return;
+
+        if (!initializedProjectsRef.current.has(projectKey)) {
+            initializedProjectsRef.current.add(projectKey);
+            try {
+                const saved = localStorage.getItem(`terminal-tabs-${projectKey}`);
+                if (saved) {
+                    const parsed: TerminalTab[] = JSON.parse(saved);
+                    if (Array.isArray(parsed) && parsed.length > 0) {
+                        const restored: TerminalTab[] = parsed.map((t) => ({
+                            ...t,
+                            id: t.id || crypto.randomUUID(),
+                            projectId: projectKey,
+                            name: t.name === "PowerShell" ? "pwsh" : t.name,
+                            cwd: t.cwd || effectiveProjectCwd,
+                        }));
+                        restored.forEach((tab) => ensurePtySubscription(tab.id, projectKey));
+                        setAllTabs((prev) => [...prev, ...restored]);
+                        setActiveTabByProject((prev) => ({ ...prev, [projectKey]: restored[0].id }));
+                        restored.forEach((tab) => {
+                            api.terminal.create({
+                                id: tab.id,
+                                cwd: tab.cwd,
+                                shell: tab.shell,
+                            });
+                        });
+                        return;
+                    }
+                }
+            } catch {}
         }
-    }, [tabs]);
 
-    /* ========================= CLOSE TAB ========================= */
-    const closeTab = useCallback((tabId: string) => {
-        api.terminal.kill(tabId);
+        if (isOpen && projectTabs.length === 0 && !userEmptiedProjectsRef.current.has(projectKey)) {
+            createTab("powershell", undefined, projectKey, effectiveProjectCwd);
+        }
+    }, [workspaceReady, projectKey, effectiveProjectCwd, isOpen, projectTabs.length, ensurePtySubscription, createTab]);
+
+    // Persist tabs cleanly per project
+    useEffect(() => {
+        if (!initializedProjectsRef.current.has(projectKey)) return;
+        try {
+            const scoped = projectTabs.map(({ id, projectId: pid, name, shell, cwd: tCwd, aiWritable }) => ({
+                id,
+                projectId: pid,
+                name,
+                shell,
+                cwd: tCwd,
+                aiWritable,
+            }));
+            safeSet(`terminal-tabs-${projectKey}`, JSON.stringify(scoped));
+        } catch {}
+    }, [projectKey, projectTabs]);
+
+    /* ========================= CLOSE / KILL TAB OR PROJECT ========================= */
+    const disposeTabInternals = useCallback((tabId: string) => {
+        api.terminal.kill(tabId).catch(() => {});
+
+        const ptyCleanup = ptyCleanupsRef.current.get(tabId);
+        if (ptyCleanup) {
+            ptyCleanup();
+            ptyCleanupsRef.current.delete(tabId);
+        }
+        earlyDataBuffersRef.current.delete(tabId);
 
         const instance = termInstances.current.get(tabId);
         if (instance) {
@@ -206,77 +461,108 @@ export default function TerminalPanel({
             instance.term.dispose();
             termInstances.current.delete(tabId);
         }
+    }, []);
 
-        if (splitTabId === tabId) {
-            setSplitTabId(null);
-        }
+    const closeTab = useCallback(
+        (tabId: string) => {
+            const closing = allTabsRef.current.find((t) => t.id === tabId);
+            const proj = closing?.projectId || projectKey;
+            disposeTabInternals(tabId);
 
-        setTabs((prev) => {
-            const remaining = prev.filter((t) => t.id !== tabId);
-            if (activeTabId === tabId && remaining.length > 0) {
-                setActiveTabId(remaining[remaining.length - 1].id);
-            } else if (remaining.length === 0) {
-                setActiveTabId(null);
+            if (splitTabByProject[proj] === tabId) {
+                setSplitTabByProject((prev) => ({ ...prev, [proj]: null }));
             }
-            return remaining;
-        });
-    }, [activeTabId, splitTabId]);
 
-    /* ======================= CLEAR TERMINAL ====================== */
-    const handleClearTerminal = (tabId: string | null) => {
+            setAllTabs((prev) => {
+                const next = prev.filter((t) => t.id !== tabId);
+                const remainingInProj = next.filter((t) => t.projectId === proj);
+                if (remainingInProj.length === 0) {
+                    userEmptiedProjectsRef.current.add(proj);
+                }
+                if (activeTabByProject[proj] === tabId) {
+                    setActiveTabByProject((a) => ({
+                        ...a,
+                        [proj]: remainingInProj.length > 0 ? remainingInProj[remainingInProj.length - 1].id : "",
+                    }));
+                }
+                return next;
+            });
+        },
+        [projectKey, activeTabByProject, splitTabByProject, disposeTabInternals]
+    );
+
+    // Clean up all terminals belonging to a closed project page
+    useEffect(() => {
+        const onProjectClosed = (ev: Event) => {
+            const closedProjId = (ev as CustomEvent)?.detail?.projectId;
+            if (!closedProjId) return;
+            const doomed = allTabsRef.current.filter((t) => t.projectId === closedProjId);
+            doomed.forEach((t) => disposeTabInternals(t.id));
+            setAllTabs((prev) => prev.filter((t) => t.projectId !== closedProjId));
+            safeRemove(`terminal-tabs-${closedProjId}`);
+            initializedProjectsRef.current.delete(closedProjId);
+            userEmptiedProjectsRef.current.delete(closedProjId);
+            pendingAgentTermWritesByProjRef.current.delete(closedProjId);
+        };
+        window.addEventListener("shilpi:terminal-close-project", onProjectClosed);
+        return () => window.removeEventListener("shilpi:terminal-close-project", onProjectClosed);
+    }, [disposeTabInternals]);
+
+    /* ======================= CLEAR & RESTART ====================== */
+    const handleClearTerminal = useCallback((tabId: string | null) => {
         if (!tabId) return;
         const instance = termInstances.current.get(tabId);
         if (instance) {
             instance.term.clear();
+            instance.term.focus();
         }
-    };
-
-    /* ===================== RESTART TERMINAL ===================== */
-    const handleRestartTerminal = (tabId: string | null) => {
-        if (!tabId) return;
-        const tab = tabs.find((t) => t.id === tabId);
-        if (!tab) return;
-
-        const instance = termInstances.current.get(tabId);
-        if (instance) {
-            instance.term.write("\r\n\x1b[33m--- Restarting Terminal Session ---\x1b[0m\r\n");
-        }
-
-        api.terminal.kill(tabId);
-        setTimeout(() => {
-            api.terminal.create({
-                id: tabId,
-                cwd: tab.cwd,
-                shell: tab.shell
-            });
-        }, 100);
-    };
-
-    /* ====================== TOGGLE SPLIT PANE ===================== */
-    const handleToggleSplit = () => {
-        if (splitTabId) {
-            setSplitTabId(null);
-        } else {
-            const other = tabs.find((t) => t.id !== activeTabId);
-            if (other) {
-                setSplitTabId(other.id);
-            } else {
-                const newId = createTab("cmd");
-                setSplitTabId(newId);
-            }
-        }
-    };
-
-    /* ================= TOGGLE AI PERMISSION ================= */
-    const toggleAiPermission = useCallback((tabId: string) => {
-        setTabs((prev) =>
-            prev.map((t) =>
-                t.id === tabId ? { ...t, aiWritable: !t.aiWritable } : t
-            )
-        );
     }, []);
 
-    /* ================= TAB RENAMING ================= */
+    const handleRestartTerminal = useCallback(
+        (tabId: string | null) => {
+            if (!tabId) return;
+            const tab = allTabsRef.current.find((t) => t.id === tabId);
+            if (!tab) return;
+
+            const instance = termInstances.current.get(tabId);
+            if (instance) {
+                instance.term.write("\r\n\x1b[33m--- Restarting Terminal Session ---\x1b[0m\r\n");
+            }
+
+            const restartCwd = tab.cwd || effectiveProjectCwd;
+            api.terminal.kill(tabId).catch(() => {});
+            setTimeout(() => {
+                ensurePtySubscription(tabId, tab.projectId);
+                api.terminal.create({
+                    id: tabId,
+                    cwd: restartCwd,
+                    shell: tab.shell,
+                });
+                instance?.term.focus();
+            }, 120);
+        },
+        [effectiveProjectCwd, ensurePtySubscription]
+    );
+
+    /* ====================== TOGGLE SPLIT PANE ===================== */
+    const handleToggleSplit = useCallback(() => {
+        if (splitTabId) {
+            setSplitTabByProject((prev) => ({ ...prev, [projectKey]: null }));
+            return;
+        }
+        const other = projectTabs.find((t) => t.id !== activeTabId);
+        if (other) {
+            setSplitTabByProject((prev) => ({ ...prev, [projectKey]: other.id }));
+        } else {
+            const newId = createTab("powershell");
+            setSplitTabByProject((prev) => ({ ...prev, [projectKey]: newId }));
+        }
+    }, [splitTabId, projectKey, projectTabs, activeTabId, createTab]);
+
+    const toggleAiPermission = useCallback((tabId: string) => {
+        setAllTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, aiWritable: !t.aiWritable } : t)));
+    }, []);
+
     const handleStartRename = (tabId: string, currentName: string, e: React.MouseEvent) => {
         e.stopPropagation();
         setEditingTabId(tabId);
@@ -285,521 +571,795 @@ export default function TerminalPanel({
 
     const handleCommitRename = (tabId: string) => {
         if (editingTabName.trim()) {
-            setTabs((prev) =>
-                prev.map((t) => (t.id === tabId ? { ...t, name: editingTabName.trim() } : t))
-            );
+            setAllTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, name: editingTabName.trim() } : t)));
         }
         setEditingTabId(null);
     };
 
-    /* ================= SETUP XTERM INSTANCE HELPER ================= */
-    const setupXTerm = useCallback((tabId: string, containerEl: HTMLDivElement) => {
-        const tab = tabs.find((t) => t.id === tabId);
-        if (!tab) return;
+    /* ================= WORKING TERMINAL BUFFER SEARCH ================= */
+    const runTerminalSearch = useCallback(
+        (query: string, jumpToIdx?: number) => {
+            const targetId = activeTabId;
+            const rec = targetId ? termInstances.current.get(targetId) : undefined;
+            if (!rec || !query) {
+                setSearchMatches([]);
+                setActiveMatchIdx(0);
+                rec?.term.clearSelection();
+                return;
+            }
+            const buf = rec.term.buffer.active;
+            const needle = caseSensitive ? query : query.toLowerCase();
+            const matches: SearchMatch[] = [];
+            for (let row = 0; row < buf.length; row++) {
+                const lineObj = buf.getLine(row);
+                if (!lineObj) continue;
+                const rawLine = lineObj.translateToString(true);
+                const haystack = caseSensitive ? rawLine : rawLine.toLowerCase();
+                let fromIdx = 0;
+                while (fromIdx < haystack.length) {
+                    const hit = haystack.indexOf(needle, fromIdx);
+                    if (hit === -1) break;
+                    matches.push({ row, col: hit, length: query.length });
+                    fromIdx = hit + Math.max(1, query.length);
+                }
+            }
+            setSearchMatches(matches);
+            if (matches.length === 0) {
+                setActiveMatchIdx(0);
+                rec.term.clearSelection();
+                return;
+            }
+            const idx =
+                typeof jumpToIdx === "number"
+                    ? ((jumpToIdx % matches.length) + matches.length) % matches.length
+                    : matches.length - 1;
+            setActiveMatchIdx(idx);
+            const target = matches[idx];
+            rec.term.select(target.col, target.row, target.length);
+            rec.term.scrollToLine(Math.max(0, target.row - 2));
+        },
+        [activeTabId, caseSensitive]
+    );
 
-        let existing = termInstances.current.get(tabId);
-        if (existing) {
+    useEffect(() => {
+        if (showSearch) {
+            runTerminalSearch(searchQuery);
+        }
+    }, [searchQuery, caseSensitive, showSearch, runTerminalSearch]);
+
+    /* ================= MOUNT XTERM ONCE PER TAB CONTAINER ================= */
+    const ensureXTermMounted = useCallback(
+        (tab: TerminalTab, containerEl: HTMLDivElement) => {
+            ensurePtySubscription(tab.id, tab.projectId);
+
+            if (termInstances.current.has(tab.id)) {
+                return;
+            }
+
             containerEl.innerHTML = "";
-            existing.term.open(containerEl);
-            existing.fit.fit();
-            return;
-        }
 
-        containerEl.innerHTML = "";
+            const term = new XTerm({
+                fontFamily: "Geist Mono, Cascadia Code, JetBrains Mono, Consolas, monospace",
+                fontSize: 12.5,
+                lineHeight: 1.35,
+                scrollback: 6000,
+                cursorBlink: true,
+                cursorStyle: "bar",
+                rightClickSelectsWord: false,
+                theme: themeRef.current ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
+            });
 
-        const term = new XTerm({
-            fontFamily: "Geist Mono, JetBrains Mono, Consolas, monospace",
-            fontSize: 12.5,
-            scrollback: 5000,
-            cursorBlink: true,
-            cursorStyle: "block",
-            theme: {
-                background: "#ffffff",
-                foreground: "#16151f",
-                cursor: "#7c5cff",
-                cursorAccent: "#ffffff",
-                selectionBackground: "rgba(124, 92, 255, 0.22)",
-                black: "#16151f",
-                red: "#e5484d",
-                green: "#0f9d74",
-                yellow: "#d97706",
-                blue: "#0ea5e9",
-                magenta: "#7c5cff",
-                cyan: "#0284c7",
-                white: "#6d6b80",
-            },
-        });
+            const fit = new FitAddon();
+            term.loadAddon(fit);
 
-        const fit = new FitAddon();
-        term.loadAddon(fit);
-
-        // Clickable Links Provider
-        term.registerLinkProvider({
-            provideLinks(bufferLineNumber, callback) {
-                const line = term.buffer.active.getLine(bufferLineNumber - 1);
-                if (!line) return callback(undefined);
-                const lineText = line.translateToString(true);
-                const links: any[] = [];
-
-                // 1. URLs
-                const urlRegex = /https?:\/\/[^\s"'<>\(\)]+/g;
-                let match: RegExpExecArray | null;
-                while ((match = urlRegex.exec(lineText)) !== null) {
-                    const url = match[0];
-                    const startIndex = match.index + 1;
-                    links.push({
-                        range: {
-                            start: { x: startIndex, y: bufferLineNumber },
-                            end: { x: startIndex + url.length - 1, y: bufferLineNumber }
-                        },
-                        text: url,
-                        activate: () => {
-                            if (window.electronAPI?.system?.openUrl) {
-                                window.electronAPI.system.openUrl(url);
-                            } else {
-                                window.open(url, "_blank");
-                            }
-                        }
-                    });
+            term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+                if (ev.type !== "keydown") return true;
+                const isMod = ev.ctrlKey || ev.metaKey;
+                if (isMod && ev.key.toLowerCase() === "c" && term.hasSelection()) {
+                    void safeCopyToClipboard(term.getSelection());
+                    term.clearSelection();
+                    return false;
                 }
-
-                // 2. File:Line links
-                const fileRegex = /(?:^|[\s"'\(])(([a-zA-Z]:[\\/][^\s:"'\)]+|\.{1,2}[\\/][^\s:"'\)]+|[a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9_]+)(?::(\d+))?(?::(\d+))?)/g;
-                while ((match = fileRegex.exec(lineText)) !== null) {
-                    const fullMatch = match[1];
-                    const rawPath = match[2];
-                    const lineNum = match[3] ? parseInt(match[3], 10) : 1;
-                    const colNum = match[4] ? parseInt(match[4], 10) : 1;
-
-                    if (rawPath.startsWith("http:") || rawPath.startsWith("https:")) continue;
-
-                    const matchStartInLine = match.index + (match[0].length - fullMatch.length) + 1;
-
-                    links.push({
-                        range: {
-                            start: { x: matchStartInLine, y: bufferLineNumber },
-                            end: { x: matchStartInLine + fullMatch.length - 1, y: bufferLineNumber }
-                        },
-                        text: fullMatch,
-                        activate: () => {
-                            if (onOpenFile) {
-                                onOpenFile(rawPath, lineNum, colNum);
-                            }
-                        }
-                    });
+                if (isMod && ev.key.toLowerCase() === "v") {
+                    navigator.clipboard
+                        ?.readText()
+                        .then((txt) => {
+                            if (txt) term.paste(txt);
+                        })
+                        .catch(() => {});
+                    return false;
                 }
+                if (isMod && ev.key.toLowerCase() === "f") {
+                    setShowSearch(true);
+                    setTimeout(() => searchInputRef.current?.focus(), 40);
+                    return false;
+                }
+                return true;
+            });
 
-                callback(links);
+            term.registerLinkProvider({
+                provideLinks(bufferLineNumber, callback) {
+                    const line = term.buffer.active.getLine(bufferLineNumber - 1);
+                    if (!line) return callback(undefined);
+                    const lineText = line.translateToString(true);
+                    const links: any[] = [];
+
+                    const urlRegex = /https?:\/\/[^\s"'<>\(\)]+/g;
+                    let match: RegExpExecArray | null;
+                    while ((match = urlRegex.exec(lineText)) !== null) {
+                        const url = match[0];
+                        const startIndex = match.index + 1;
+                        links.push({
+                            range: {
+                                start: { x: startIndex, y: bufferLineNumber },
+                                end: { x: startIndex + url.length - 1, y: bufferLineNumber },
+                            },
+                            text: url,
+                            activate: () => {
+                                if (window.electronAPI?.system?.openUrl) {
+                                    window.electronAPI.system.openUrl(url);
+                                } else {
+                                    window.open(url, "_blank");
+                                }
+                            },
+                        });
+                    }
+
+                    const fileRegex =
+                        /(?:^|[\s"'\(])(([a-zA-Z]:[\\/][^\s:"'\)]+|\.{1,2}[\\/][^\s:"'\)]+|[a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9_]+)(?::(\d+))?(?::(\d+))?)/g;
+                    while ((match = fileRegex.exec(lineText)) !== null) {
+                        const fullMatch = match[1];
+                        const rawPath = match[2];
+                        const lineNum = match[3] ? parseInt(match[3], 10) : 1;
+                        const colNum = match[4] ? parseInt(match[4], 10) : 1;
+
+                        if (rawPath.startsWith("http:") || rawPath.startsWith("https:")) continue;
+
+                        const matchStartInLine = match.index + (match[0].length - fullMatch.length) + 1;
+                        links.push({
+                            range: {
+                                start: { x: matchStartInLine, y: bufferLineNumber },
+                                end: { x: matchStartInLine + fullMatch.length - 1, y: bufferLineNumber },
+                            },
+                            text: fullMatch,
+                            activate: () => {
+                                onOpenFileRef.current?.(rawPath, lineNum, colNum);
+                            },
+                        });
+                    }
+
+                    callback(links);
+                },
+            });
+
+            term.open(containerEl);
+
+            const dataDisp = term.onData((data) => {
+                api.terminal.input({ id: tab.id, data });
+            });
+
+            const resizeNow = () => {
+                try {
+                    if (!containerEl.offsetWidth || !containerEl.offsetHeight) return;
+                    fit.fit();
+                    if (api.terminal && term.cols > 1 && term.rows > 0) {
+                        api.terminal.resize({
+                            id: tab.id,
+                            cols: term.cols,
+                            rows: term.rows,
+                        });
+                    }
+                } catch {}
+            };
+
+            window.addEventListener("resize", resizeNow);
+            requestAnimationFrame(resizeNow);
+            const tFit = window.setTimeout(resizeNow, 240);
+
+            const observer = new ResizeObserver(() => {
+                resizeNow();
+            });
+            observer.observe(containerEl);
+
+            const cleanup = () => {
+                window.clearTimeout(tFit);
+                window.removeEventListener("resize", resizeNow);
+                observer.disconnect();
+                dataDisp.dispose();
+            };
+
+            termInstances.current.set(tab.id, { term, fit, containerEl, cleanup, resizeNow });
+
+            const earlyBuffered = earlyDataBuffersRef.current.get(tab.id);
+            if (earlyBuffered && earlyBuffered.length > 0) {
+                earlyDataBuffersRef.current.delete(tab.id);
+                earlyBuffered.forEach((chunk) => term.write(chunk));
             }
-        });
 
-        term.open(containerEl);
-        fit.fit();
-        term.focus();
+            const pendingAgent = pendingAgentTermWritesByProjRef.current.get(tab.projectId);
+            if (pendingAgent && pendingAgent.length > 0) {
+                pendingAgentTermWritesByProjRef.current.delete(tab.projectId);
+                pendingAgent.forEach((chunk) => term.write(chunk));
+            }
 
-        const cleanupData = api.terminal.onData(tabId, (data: string) => {
-            term.write(data);
-        });
+            term.focus();
+        },
+        [ensurePtySubscription]
+    );
 
-        const cleanupExit = api.terminal.onExit(tabId, (code: number) => {
-            term.write(`\r\n\x1b[31m[Process exited with code ${code}]\x1b[0m\r\n`);
-        });
+    /* ================ REFIT & FOCUS WHENEVER VISIBLE TERMINAL CHANGES ================ */
+    useEffect(() => {
+        if (!isOpen || activeView !== "terminal") return;
+        const syncFit = (id: string | null) => {
+            if (!id) return;
+            const rec = termInstances.current.get(id);
+            if (!rec) return;
+            rec.resizeNow();
+            setTimeout(() => rec.resizeNow(), 180);
+        };
+        syncFit(activeTabId);
+        syncFit(splitTabId);
+        if (activeTabId) {
+            termInstances.current.get(activeTabId)?.term.focus();
+        }
+    }, [isOpen, activeView, projectKey, activeTabId, splitTabId, isMaximized]);
 
-        term.onData((data) => {
-            const currentTab = tabs.find((t) => t.id === tabId);
-            if (!currentTab?.aiWritable) return;
-            api.terminal.input({ id: tabId, data });
-        });
+    /* ================ SHILPI AGENT COMMAND OUTPUT BRIDGE ================ */
+    useEffect(() => {
+        const onAgentRun = (ev: Event) => {
+            const detail = (ev as CustomEvent)?.detail;
+            if (!detail || !detail.command) return;
+            const proj = activeProjectKeyRef.current;
+            setActiveView("terminal");
+            const cmdColor = themeRef.current ? "\x1b[36m" : "\x1b[35m";
+            const cmdLine = `\r\n${cmdColor}[Shilpi]$ ${String(detail.command)}\x1b[0m\r\n`;
+            const outStr = detail.output ? String(detail.output) : "";
+            const body = outStr ? `${outStr.replace(/\r?\n/g, "\r\n")}\r\n` : "";
+            scanTextForPorts(proj, `${detail.command}\n${outStr}`);
+            const exitCode = typeof detail.exit_code === "number" ? detail.exit_code : 0;
+            const exitLine =
+                exitCode === 0
+                    ? `\x1b[32m[Exited with code 0]\x1b[0m\r\n`
+                    : `\x1b[31m[Exited with code ${exitCode}]\x1b[0m\r\n`;
+            const formatted = `${cmdLine}${body}${exitLine}`;
 
-        const handleResize = () => {
-            fit.fit();
-            if (api.terminal) {
-                api.terminal.resize({
-                    id: tabId,
-                    cols: term.cols,
-                    rows: term.rows,
-                });
+            const curProjTabs = allTabsRef.current.filter((t) => t.projectId === proj);
+            const targetId = activeTabId && curProjTabs.some((t) => t.id === activeTabId)
+                ? activeTabId
+                : curProjTabs[0]?.id;
+            const targetTab = curProjTabs.find((t) => t.id === targetId);
+            if (targetTab && !targetTab.aiWritable) return;
+
+            const rec = targetId ? termInstances.current.get(targetId) : undefined;
+            if (rec) {
+                rec.term.write(formatted);
+            } else {
+                const arr = pendingAgentTermWritesByProjRef.current.get(proj) || [];
+                arr.push(formatted);
+                pendingAgentTermWritesByProjRef.current.set(proj, arr);
             }
         };
 
-        window.addEventListener("resize", handleResize);
-        handleResize();
+        window.addEventListener("shilpi:terminal-run", onAgentRun);
+        return () => window.removeEventListener("shilpi:terminal-run", onAgentRun);
+    }, [activeTabId, scanTextForPorts]);
 
-        const observer = new ResizeObserver(() => {
-            handleResize();
-        });
-        observer.observe(containerEl);
-
-        const cleanup = () => {
-            window.removeEventListener("resize", handleResize);
-            observer.disconnect();
-            cleanupData();
-            cleanupExit();
+    // Clean disposal on component unmount
+    useEffect(() => {
+        return () => {
+            ptyCleanupsRef.current.forEach((fn) => fn());
+            ptyCleanupsRef.current.clear();
+            termInstances.current.forEach((rec) => {
+                rec.cleanup();
+                rec.term.dispose();
+            });
+            termInstances.current.clear();
         };
+    }, []);
 
-        termInstances.current.set(tabId, { term, fit, cleanup });
-    }, [tabs, onOpenFile]);
+    const handlePasteContextMenu = async (e: React.MouseEvent, tabId: string | null) => {
+        e.preventDefault();
+        if (!tabId) return;
+        const rec = termInstances.current.get(tabId);
+        if (!rec) return;
+        try {
+            if (rec.term.hasSelection()) {
+                await safeCopyToClipboard(rec.term.getSelection());
+                rec.term.clearSelection();
+            } else if (navigator.clipboard?.readText) {
+                const txt = await navigator.clipboard.readText();
+                if (txt) rec.term.paste(txt);
+            }
+            rec.term.focus();
+        } catch {}
+    };
 
-    /* ================= INITIALIZE PRIMARY & SECONDARY PANES ================= */
-    useEffect(() => {
-        if (!isOpen || activeView !== 'terminal') return;
-        if (primaryContainerRef.current && activeTabId) {
-            setupXTerm(activeTabId, primaryContainerRef.current);
-        }
-    }, [isOpen, activeView, activeTabId, setupXTerm]);
-
-    useEffect(() => {
-        if (!isOpen || activeView !== 'terminal') return;
-        if (secondaryContainerRef.current && splitTabId) {
-            setupXTerm(splitTabId, secondaryContainerRef.current);
-        }
-    }, [isOpen, activeView, splitTabId, setupXTerm]);
+    const errorCount = problems.filter((p) => p.severity === "error").length;
+    const warningCount = problems.filter((p) => p.severity === "warning").length;
 
     /* ================= COLLAPSED BAR ================= */
     if (!isOpen) {
-        const errorCount = problems.filter(p => p.severity === 'error').length;
-        const warningCount = problems.filter(p => p.severity === 'warning').length;
-
         return (
             <div
                 onClick={onToggle}
-                className="h-[38px] bg-[#f5f6fb]/95 border-t border-[rgba(22,21,40,0.08)] flex items-center px-3 cursor-pointer hover:bg-black/[0.03] transition-colors select-none text-xs text-[#16151f]"
+                className="h-[38px] bg-[#f8f8fb] dark:bg-[#18181f] border-t border-[rgba(22,21,40,0.08)] dark:border-white/[0.08] flex items-center px-3 cursor-pointer hover:bg-black/[0.03] dark:hover:bg-[#1f2029] transition-colors select-none text-xs text-[#16151f] dark:text-slate-200"
             >
-                <div className="flex items-center gap-2">
-                    <TerminalIcon size={13} className="text-[#5838d6]" />
-                    <span className="font-semibold text-xs">Terminal</span>
-                    <span className="text-[11px] text-[#8a879c] font-mono">({tabs.length} open)</span>
+                <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-1.5">
+                        <TerminalIcon size={13} className="text-[#5b46e8] dark:text-[#a78bfa]" />
+                        <span className="font-semibold text-xs">Terminal</span>
+                        <span className="text-[11px] text-[#6b6780] dark:text-slate-400 font-mono">
+                            ({projectTabs.length} open)
+                        </span>
+                    </div>
 
-                    {/* Problems badge preview */}
+                    {effectiveProjectCwd && (
+                        <span className="text-[10.5px] font-mono text-[#6b6780] dark:text-slate-400 truncate max-w-[240px] hidden sm:inline">
+                            {effectiveProjectCwd}
+                        </span>
+                    )}
+
                     {(errorCount > 0 || warningCount > 0) && (
-                        <div className="flex items-center gap-1.5 ml-2 text-[10px] font-mono">
+                        <div className="flex items-center gap-1.5 text-[10px] font-mono">
                             {errorCount > 0 && (
-                                <span className="flex items-center gap-0.5 text-[#e5484d]">
+                                <span className="flex items-center gap-0.5 text-rose-600 dark:text-rose-400">
                                     <AlertCircle size={10} /> {errorCount}
                                 </span>
                             )}
                             {warningCount > 0 && (
-                                <span className="flex items-center gap-0.5 text-[#d97706]">
+                                <span className="flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
                                     <AlertTriangle size={10} /> {warningCount}
                                 </span>
                             )}
                         </div>
                     )}
                 </div>
-                <div className="ml-auto flex items-center gap-2 text-[#6d6b80]">
-                    <span className="text-[10px] font-mono text-[#8a879c]">Click to expand</span>
+                <div className="ml-auto flex items-center gap-2 text-[#6b6780] dark:text-slate-400">
+                    <span className="text-[10px] font-mono">Click to expand</span>
                     <ChevronUp size={14} />
                 </div>
             </div>
         );
     }
 
-    const filteredOutput = outputLogs.filter(log => log.channel === selectedOutputChannel);
+    const filteredOutput = outputLogs.filter((log) => log.channel === selectedOutputChannel);
 
     return (
-        <div className={`flex flex-col h-full ${hideHeader ? 'bg-transparent' : 'bg-white border-t border-[rgba(22,21,40,0.08)]'}`}>
-            {/* Header: View Switchers + Controls */}
+        <div
+            className={`flex flex-col h-full relative ${
+                hideHeader
+                    ? "bg-white dark:bg-[#121319]"
+                    : "bg-white dark:bg-[#121319] border-t border-[rgba(22,21,40,0.08)] dark:border-white/[0.08]"
+            } text-[#16151f] dark:text-slate-200`}
+        >
+            {/* Light/Dark Adaptive Antigravity Header Bar */}
             {!hideHeader && (
-                <div className="h-[38px] bg-[#f5f6fb]/90 flex items-center px-2 border-b border-[rgba(22,21,40,0.08)] overflow-x-auto shrink-0 select-none relative font-mono">
-                    {/* View Switchers */}
-                    <div className="flex items-center gap-1 shrink-0">
-                        <button
-                            onClick={() => setActiveView('terminal')}
-                            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                                activeView === 'terminal'
-                                    ? 'bg-[#7c5cff]/15 text-[#5838d6] font-semibold'
-                                    : 'text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]'
-                            }`}
-                        >
-                            Terminal
-                        </button>
-                        <button
-                            onClick={() => setActiveView('output')}
-                            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                                activeView === 'output'
-                                    ? 'bg-[#7c5cff]/15 text-[#5838d6] font-semibold'
-                                    : 'text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]'
-                            }`}
-                        >
-                            Output
-                        </button>
-                        <button
-                            onClick={() => setActiveView('agent')}
-                            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                                activeView === 'agent'
-                                    ? 'bg-[#7c5cff]/15 text-[#5838d6] font-semibold'
-                                    : 'text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]'
-                            }`}
-                        >
-                            Agent Log
-                        </button>
-                        <button
-                            onClick={() => setActiveView('problems')}
-                            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1 ${
-                                activeView === 'problems'
-                                    ? 'bg-[#7c5cff]/15 text-[#5838d6] font-semibold'
-                                    : 'text-[#6d6b80] hover:bg-black/[0.04] hover:text-[#16151f]'
-                            }`}
-                        >
-                            <span>Problems</span>
-                            {problems.length > 0 && (
-                                <span className={`text-[9px] px-1 rounded-full ${
-                                    problems.some(p => p.severity === 'error')
-                                        ? 'bg-[#e5484d] text-white'
-                                        : 'bg-[#d97706] text-white'
-                                }`}>
-                                    {problems.length}
-                                </span>
-                            )}
-                        </button>
+                <div className="h-[36px] bg-[#f8f8fb] dark:bg-[#18181f] flex items-center justify-between px-2.5 border-b border-[rgba(22,21,40,0.08)] dark:border-white/[0.08] shrink-0 select-none relative z-30">
+                    {/* Left: Problems / Output / Agent Log / Terminal / Ports Tabs */}
+                    <div className="flex items-center gap-0.5 h-full shrink-0">
+                        {(
+                            [
+                                { id: "problems", label: "Problems", count: problems.length },
+                                { id: "output", label: "Output", count: 0 },
+                                { id: "agent", label: "Agent Log", count: 0 },
+                                { id: "terminal", label: "Terminal", count: 0 },
+                                { id: "ports", label: "Ports", count: detectedPorts.length },
+                            ] as const
+                        ).map((tab) => {
+                            const active = activeView === tab.id;
+                            return (
+                                <button
+                                    key={tab.id}
+                                    type="button"
+                                    onClick={() => setActiveView(tab.id)}
+                                    className={`relative h-full px-2.5 flex items-center gap-1.5 text-[11.5px] font-medium transition-colors ${
+                                        active
+                                            ? "text-[#16151f] dark:text-white font-semibold"
+                                            : "text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-slate-200"
+                                    }`}
+                                >
+                                    <span>{tab.label}</span>
+                                    {tab.count > 0 && (
+                                        <span
+                                            className={`px-1.5 py-[1px] rounded-full text-[9.5px] font-mono leading-tight ${
+                                                tab.id === "problems" && errorCount > 0
+                                                    ? "bg-[#5b46e8] text-white"
+                                                    : "bg-black/[0.07] dark:bg-white/10 text-[#16151f] dark:text-slate-200"
+                                            }`}
+                                        >
+                                            {tab.count}
+                                        </span>
+                                    )}
+                                    {active && (
+                                        <span className="absolute bottom-0 left-2 right-2 h-[2px] rounded-full bg-[#5b46e8] dark:bg-[#7c5cff]" />
+                                    )}
+                                </button>
+                            );
+                        })}
                     </div>
 
-                    <div className="w-px h-3.5 bg-[rgba(22,21,40,0.12)] mx-2 shrink-0" />
+                    {/* Right Controls: Only THIS Project's Shell Tabs + Actions */}
+                    <div className="flex items-center gap-1 min-w-0 ml-2">
+                        {activeView === "terminal" ? (
+                            <>
+                                {/* Open Shell Pills for THIS project */}
+                                <div className="flex items-center gap-1 overflow-x-auto max-w-[260px]">
+                                    {projectTabs.map((tab) => {
+                                        const isCur = activeTabId === tab.id;
+                                        return (
+                                            <div
+                                                key={tab.id}
+                                                onClick={() =>
+                                                    setActiveTabByProject((prev) => ({ ...prev, [projectKey]: tab.id }))
+                                                }
+                                                onDoubleClick={(e) => handleStartRename(tab.id, tab.name, e)}
+                                                className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-mono cursor-pointer group transition-colors shrink-0 ${
+                                                    isCur
+                                                        ? "bg-white dark:bg-white/[0.10] border border-black/[0.09] dark:border-transparent text-[#16151f] dark:text-white shadow-2xs"
+                                                        : "text-[#6b6780] dark:text-slate-400 hover:bg-black/[0.04] dark:hover:bg-white/[0.05] hover:text-[#16151f] dark:hover:text-slate-200"
+                                                }`}
+                                                title={tab.cwd || "Workspace Terminal"}
+                                            >
+                                                <TerminalIcon
+                                                    size={11}
+                                                    className={isCur ? "text-[#5b46e8] dark:text-[#a78bfa]" : "text-[#6b6780] dark:text-slate-400"}
+                                                />
+                                                {editingTabId === tab.id ? (
+                                                    <input
+                                                        type="text"
+                                                        value={editingTabName}
+                                                        onChange={(e) => setEditingTabName(e.target.value)}
+                                                        onKeyDown={(e) => {
+                                                            if (e.key === "Enter") handleCommitRename(tab.id);
+                                                            if (e.key === "Escape") setEditingTabId(null);
+                                                        }}
+                                                        onBlur={() => handleCommitRename(tab.id)}
+                                                        autoFocus
+                                                        className="w-16 px-1 py-0 border border-[#5b46e8] rounded text-[11px] bg-white dark:bg-[#121319] text-[#16151f] dark:text-white outline-none"
+                                                    />
+                                                ) : (
+                                                    <span>{tab.name}</span>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        closeTab(tab.id);
+                                                    }}
+                                                    className="opacity-0 group-hover:opacity-80 hover:!opacity-100 text-[#6b6780] dark:text-slate-400 hover:text-rose-500"
+                                                    title="Kill terminal"
+                                                >
+                                                    <X size={10} />
+                                                </button>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
 
-                    {/* View Specific Controls */}
-                    {activeView === 'terminal' ? (
-                        <>
-                            {/* Shell Tabs */}
-                            <div className="flex items-center gap-1 overflow-x-auto">
-                                {tabs.map((tab) => (
-                                    <div
-                                        key={tab.id}
-                                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono cursor-pointer group transition-colors ${
-                                            activeTabId === tab.id
-                                                ? "bg-white border border-[rgba(22,21,40,0.10)] text-[#16151f] shadow-xs"
-                                                : "text-[#6d6b80] hover:bg-black/[0.03] hover:text-[#16151f]"
-                                        }`}
-                                        onClick={() => setActiveTabId(tab.id)}
-                                        onDoubleClick={(e) => handleStartRename(tab.id, tab.name, e)}
-                                    >
-                                        <TerminalIcon size={11} className="text-[#7c5cff]" />
-                                        {editingTabId === tab.id ? (
-                                            <input
-                                                type="text"
-                                                value={editingTabName}
-                                                onChange={(e) => setEditingTabName(e.target.value)}
-                                                onKeyDown={(e) => {
-                                                    if (e.key === 'Enter') handleCommitRename(tab.id);
-                                                    if (e.key === 'Escape') setEditingTabId(null);
-                                                }}
-                                                onBlur={() => handleCommitRename(tab.id)}
-                                                autoFocus
-                                                className="w-20 px-1 py-0 border border-[#7c5cff] rounded text-[11px] bg-white outline-none"
-                                            />
-                                        ) : (
-                                            <span title="Double click to rename">{tab.name}</span>
-                                        )}
-                                        {/* AI Permission */}
-                                        <button
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                toggleAiPermission(tab.id);
-                                            }}
-                                            className="ml-1 opacity-60 hover:opacity-100"
-                                            title={tab.aiWritable ? "AI can type (click to lock)" : "AI locked (click to unlock)"}
-                                        >
-                                            {tab.aiWritable ? (
-                                                <Unlock size={10} className="text-[#0f9d74]" />
-                                            ) : (
-                                                <Lock size={10} className="text-[#e5484d]" />
-                                            )}
-                                        </button>
-                                        {/* Close */}
-                                        <button
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                closeTab(tab.id);
-                                            }}
-                                            className="ml-1 opacity-0 group-hover:opacity-60 hover:opacity-100"
-                                        >
-                                            <X size={11} />
-                                        </button>
-                                    </div>
-                                ))}
-                            </div>
+                                <div className="w-px h-3.5 bg-black/[0.10] dark:bg-white/10 mx-0.5 shrink-0" />
 
-                            {/* Terminal Actions */}
-                            <div className="ml-auto flex items-center gap-1 text-[#6d6b80] shrink-0 pl-2">
-                                {/* Search Toggle */}
-                                <button
-                                    onClick={() => setShowSearch((p) => !p)}
-                                    className={`p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors ${
-                                        showSearch ? 'bg-[#7c5cff]/15 text-[#5838d6]' : ''
-                                    }`}
-                                    title="Search terminal"
-                                >
-                                    <Search size={12} />
-                                </button>
-
-                                {/* Shell Dropdown */}
-                                <div className="relative">
+                                {/* New Terminal + Shell Profile Picker */}
+                                <div className="relative flex items-center shrink-0" ref={shellDropdownRef}>
                                     <button
-                                        onClick={() => setShowShellDropdown((prev) => !prev)}
-                                        className="h-6 px-2 flex items-center gap-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] text-xs transition-colors"
-                                        title="New terminal shell"
+                                        type="button"
+                                        onClick={() => createTab("powershell")}
+                                        className="p-1 rounded-l-md text-[#475569] dark:text-slate-300 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors"
+                                        title={`New Terminal (${effectiveProjectCwd || "workspace"})`}
                                     >
-                                        <Plus size={12} />
+                                        <Plus size={13} />
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowShellDropdown((prev) => !prev)}
+                                        className="p-1 rounded-r-md text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors"
+                                        title="Select Shell Profile"
+                                    >
                                         <ChevronDown size={11} />
                                     </button>
 
                                     {showShellDropdown && (
-                                        <div className="absolute right-0 top-full mt-1 w-44 bg-white rounded-xl shadow-xl border border-[rgba(22,21,40,0.12)] p-1 z-50 text-xs font-mono">
-                                            <div className="px-2 py-1 text-[10px] text-[#8a879c] uppercase font-semibold">
-                                                Select Shell
+                                        <div className="absolute right-0 top-full mt-1.5 w-48 bg-white dark:bg-[#1e202b] rounded-xl shadow-2xl border border-black/[0.10] dark:border-white/15 p-1 z-[100] text-xs font-mono">
+                                            <div className="px-2.5 py-1 text-[10px] text-[#6b6780] dark:text-slate-400 uppercase tracking-wider font-semibold">
+                                                New Shell Profile
                                             </div>
                                             {availableShells.map((sh) => (
                                                 <button
                                                     key={sh.id}
+                                                    type="button"
                                                     onClick={() => createTab(sh.id)}
-                                                    className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[#7c5cff]/10 hover:text-[#5838d6] flex items-center justify-between text-[#16151f] transition-colors"
+                                                    className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[#5b46e8]/10 dark:hover:bg-[#7c5cff]/25 text-[#16151f] dark:text-slate-200 hover:text-[#5b46e8] dark:hover:text-white flex items-center justify-between transition-colors"
                                                 >
                                                     <span>{sh.name}</span>
+                                                    <span className="text-[10px] text-[#6b6780] dark:text-slate-400">{getShellBadgeName(sh.id)}</span>
                                                 </button>
                                             ))}
+                                            <div className="my-1 border-t border-black/[0.06] dark:border-white/10" />
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setShowShellDropdown(false);
+                                                    handleToggleSplit();
+                                                }}
+                                                className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.08] text-[#16151f] dark:text-slate-300 flex items-center gap-2 transition-colors"
+                                            >
+                                                <Columns size={11} />
+                                                <span>{splitTabId ? "Close Split" : "Split Terminal"}</span>
+                                            </button>
                                         </div>
                                     )}
                                 </div>
 
-                                {/* Split */}
                                 <button
+                                    type="button"
                                     onClick={handleToggleSplit}
-                                    className={`p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors ${
-                                        splitTabId ? "text-[#5838d6] bg-[#7c5cff]/15" : ""
+                                    className={`p-1 rounded-md transition-colors shrink-0 ${
+                                        splitTabId
+                                            ? "bg-[#5b46e8]/12 dark:bg-[#7c5cff]/20 text-[#5b46e8] dark:text-[#a78bfa]"
+                                            : "text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
                                     }`}
-                                    title={splitTabId ? "Close Split Pane" : "Split Terminal (Side-by-side)"}
+                                    title={splitTabId ? "Unsplit Terminal" : "Split Terminal"}
                                 >
                                     <Columns size={13} />
                                 </button>
 
-                                {/* Clear */}
                                 <button
-                                    onClick={() => handleClearTerminal(activeTabId)}
-                                    className="p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors"
-                                    title="Clear Terminal"
+                                    type="button"
+                                    onClick={() => activeTabId && closeTab(activeTabId)}
+                                    className="p-1 rounded-md text-[#6b6780] dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors shrink-0"
+                                    title="Kill Terminal"
                                 >
                                     <Trash2 size={13} />
                                 </button>
 
-                                {/* Restart */}
                                 <button
+                                    type="button"
+                                    onClick={() => handleClearTerminal(activeTabId)}
+                                    className="p-1 rounded-md text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors shrink-0"
+                                    title="Clear Buffer"
+                                >
+                                    <Eraser size={13} />
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setShowSearch((p) => {
+                                            const next = !p;
+                                            if (next) setTimeout(() => searchInputRef.current?.focus(), 40);
+                                            return next;
+                                        });
+                                    }}
+                                    className={`p-1 rounded-md transition-colors shrink-0 ${
+                                        showSearch
+                                            ? "bg-[#5b46e8]/12 dark:bg-[#7c5cff]/20 text-[#5b46e8] dark:text-[#a78bfa]"
+                                            : "text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                                    }`}
+                                    title="Find in Terminal (Ctrl+F)"
+                                >
+                                    <Search size={12} />
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={() => activeTabId && toggleAiPermission(activeTabId)}
+                                    className="p-1 rounded-md text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors shrink-0"
+                                    title={
+                                        projectTabs.find((t) => t.id === activeTabId)?.aiWritable ?? true
+                                            ? "AI can stream output here (click to lock)"
+                                            : "AI output locked (click to unlock)"
+                                    }
+                                >
+                                    {(projectTabs.find((t) => t.id === activeTabId)?.aiWritable ?? true) ? (
+                                        <Unlock size={12} className="text-emerald-600 dark:text-emerald-400" />
+                                    ) : (
+                                        <Lock size={12} className="text-rose-600 dark:text-rose-400" />
+                                    )}
+                                </button>
+
+                                <button
+                                    type="button"
                                     onClick={() => handleRestartTerminal(activeTabId)}
-                                    className="p-1 rounded-md hover:bg-black/[0.05] hover:text-[#16151f] transition-colors"
+                                    className="p-1 rounded-md text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors shrink-0"
                                     title="Restart Terminal"
                                 >
-                                    <RotateCcw size={13} />
+                                    <RotateCcw size={12} />
                                 </button>
-                            </div>
-                        </>
-                    ) : activeView === 'output' ? (
-                        /* Output View Channel Controls */
-                        <div className="flex items-center gap-2 text-xs">
-                            <span className="text-[10px] text-[#8a879c] uppercase">Channel:</span>
+                            </>
+                        ) : activeView === "output" ? (
                             <select
                                 value={selectedOutputChannel}
                                 onChange={(e) => setSelectedOutputChannel(e.target.value as any)}
-                                className="px-2 py-0.5 rounded-md border border-[rgba(22,21,40,0.12)] text-xs bg-white text-[#16151f] outline-none"
+                                className="px-2 py-0.5 rounded-md border border-black/[0.12] dark:border-white/15 text-[11px] bg-white dark:bg-[#121319] text-[#16151f] dark:text-slate-200 outline-none"
                             >
                                 <option value="tasks">Tasks Output</option>
                                 <option value="build">Build Logs</option>
                                 <option value="main">Main Process</option>
                                 <option value="system">System Events</option>
+                                <option value="Neural Workspace">Neural Workspace</option>
                             </select>
-                        </div>
-                    ) : (
-                        <div className="text-xs text-[#8a879c]">
-                            {activeView === 'problems' ? `${problems.length} problems detected` : 'Agent activity log'}
-                        </div>
-                    )}
+                        ) : null}
 
-                    {/* Collapse Button */}
-                    <div className="ml-auto flex items-center">
+                        <div className="w-px h-3.5 bg-black/[0.10] dark:bg-white/10 mx-0.5 shrink-0" />
+
+                        {onToggleMaximize && (
+                            <button
+                                type="button"
+                                onClick={onToggleMaximize}
+                                className="p-1 rounded-md text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors shrink-0"
+                                title={isMaximized ? "Restore Panel Size" : "Maximize Panel Size"}
+                            >
+                                {isMaximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                            </button>
+                        )}
+
                         <button
+                            type="button"
                             onClick={onToggle}
-                            className="p-1 rounded-md hover:bg-black/[0.05] text-[#8a879c] hover:text-[#16151f] transition-colors"
-                            title="Collapse"
+                            className="p-1 rounded-md text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors shrink-0"
+                            title="Close Panel"
                         >
-                            <ChevronDown size={14} />
+                            <X size={13} />
                         </button>
                     </div>
                 </div>
             )}
 
-            {/* Terminal Search Bar Overlay */}
-            {activeView === 'terminal' && showSearch && (
-                <div className="bg-[#f5f6fb] border-b border-[rgba(22,21,40,0.08)] px-3 py-1.5 flex items-center gap-2 text-xs font-mono">
-                    <Search size={13} className="text-[#8a879c]" />
+            {/* Working Floating Search Overlay */}
+            {activeView === "terminal" && showSearch && (
+                <div className="absolute top-[42px] right-4 z-40 bg-white dark:bg-[#1e202b] border border-black/[0.12] dark:border-white/15 rounded-xl shadow-xl px-2.5 py-1.5 flex items-center gap-1.5 text-xs font-mono">
+                    <Search size={12} className="text-[#6b6780] dark:text-slate-400 shrink-0" />
                     <input
+                        ref={searchInputRef}
                         type="text"
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Find in terminal..."
+                        onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                                runTerminalSearch(searchQuery, e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1);
+                            } else if (e.key === "Escape") {
+                                setShowSearch(false);
+                                activeTabId && termInstances.current.get(activeTabId)?.term.clearSelection();
+                            }
+                        }}
+                        placeholder="Find..."
                         autoFocus
-                        className="px-2 py-0.5 rounded border border-[rgba(22,21,40,0.12)] bg-white text-xs text-[#16151f] outline-none w-48"
+                        className="w-40 px-1.5 py-0.5 rounded bg-[#f8f8fb] dark:bg-[#121319] border border-black/[0.10] dark:border-white/10 text-[11.5px] text-[#16151f] dark:text-white outline-none focus:border-[#5b46e8]"
                     />
+                    <span className="text-[10px] text-[#6b6780] dark:text-slate-400 min-w-[40px] text-center">
+                        {searchMatches.length > 0 ? `${activeMatchIdx + 1}/${searchMatches.length}` : searchQuery ? "0/0" : ""}
+                    </span>
                     <button
-                        onClick={() => setShowSearch(false)}
-                        className="p-1 text-[#8a879c] hover:text-[#16151f]"
+                        type="button"
+                        onClick={() => setCaseSensitive((c) => !c)}
+                        className={`px-1.5 py-0.5 rounded text-[10px] ${
+                            caseSensitive ? "bg-[#5b46e8] text-white" : "text-[#6b6780] dark:text-slate-400 hover:bg-black/[0.05] dark:hover:bg-white/10"
+                        }`}
+                        title="Match Case"
+                    >
+                        Aa
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => runTerminalSearch(searchQuery, activeMatchIdx - 1)}
+                        disabled={searchMatches.length === 0}
+                        className="p-0.5 text-[#475569] dark:text-slate-300 hover:text-[#16151f] dark:hover:text-white disabled:opacity-30"
+                        title="Previous Match"
+                    >
+                        <ChevronUp size={13} />
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => runTerminalSearch(searchQuery, activeMatchIdx + 1)}
+                        disabled={searchMatches.length === 0}
+                        className="p-0.5 text-[#475569] dark:text-slate-300 hover:text-[#16151f] dark:hover:text-white disabled:opacity-30"
+                        title="Next Match"
+                    >
+                        <ChevronDown size={13} />
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setShowSearch(false);
+                            activeTabId && termInstances.current.get(activeTabId)?.term.clearSelection();
+                        }}
+                        className="p-0.5 text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white"
+                        title="Close Search"
                     >
                         <X size={12} />
                     </button>
                 </div>
             )}
 
-            {/* Content Body Based on Active View */}
-            {activeView === 'terminal' ? (
-                /* Terminal Body */
-                tabs.length === 0 ? (
-                    <div className="flex-1 min-h-0 flex items-center justify-center text-[#8a879c]">
+            {/* Terminal Viewports: Each Project's XTerm DOM Node Stays Mounted & Preserved */}
+            <div
+                className={
+                    activeView === "terminal"
+                        ? "flex-1 min-h-0 w-full flex bg-white dark:bg-[#121319]"
+                        : "hidden"
+                }
+            >
+                {projectTabs.length === 0 && (
+                    <div className="flex-1 min-h-0 flex items-center justify-center text-[#6b6780] dark:text-slate-400 bg-white dark:bg-[#121319]">
                         <div className="text-center">
-                            <TerminalIcon size={28} className="mx-auto mb-2 opacity-40 text-[#5838d6]" />
-                            <p className="text-xs">No terminals active</p>
+                            <TerminalIcon size={26} className="mx-auto mb-2 opacity-50 text-[#5b46e8] dark:text-[#a78bfa]" />
+                            <p className="text-xs text-[#16151f] dark:text-slate-300">No terminals active</p>
                             <button
+                                type="button"
                                 onClick={() => createTab("powershell")}
-                                className="mt-2 px-3 py-1 bg-[#5838d6] text-white rounded-lg text-xs hover:bg-[#492bc4] transition-colors"
+                                className="mt-2.5 px-3.5 py-1.5 bg-[#5b46e8] text-white rounded-lg text-xs font-medium hover:brightness-110 transition-colors"
                             >
                                 New Terminal
                             </button>
                         </div>
                     </div>
-                ) : splitTabId ? (
-                    /* Split Panes */
-                    <div className="flex-1 min-h-0 flex divide-x divide-[rgba(22,21,40,0.08)] bg-white">
-                        <div className="flex-1 min-h-0 flex flex-col p-1">
-                            <div className="text-[10px] font-mono text-[#8a879c] px-2 py-0.5 border-b border-[rgba(22,21,40,0.06)] flex justify-between items-center">
-                                <span>Pane 1: {tabs.find((t) => t.id === activeTabId)?.name || "Active"}</span>
-                                <span className="text-[9px] text-[#0f9d74]">online</span>
-                            </div>
-                            <div ref={primaryContainerRef} className="flex-1 min-h-0 w-full" />
-                        </div>
+                )}
 
-                        <div className="flex-1 min-h-0 flex flex-col p-1">
-                            <div className="text-[10px] font-mono text-[#8a879c] px-2 py-0.5 border-b border-[rgba(22,21,40,0.06)] flex justify-between items-center">
-                                <span>Pane 2: {tabs.find((t) => t.id === splitTabId)?.name || "Secondary"}</span>
-                                <button
-                                    onClick={() => setSplitTabId(null)}
-                                    className="hover:text-red-500"
-                                    title="Close split"
-                                >
-                                    <X size={10} />
-                                </button>
-                            </div>
-                            <div ref={secondaryContainerRef} className="flex-1 min-h-0 w-full" />
+                {allTabs.map((tab) => {
+                    const isInActiveProj = tab.projectId === projectKey;
+                    const isPrimary = isInActiveProj && tab.id === activeTabId;
+                    const isSecondary = isInActiveProj && tab.id === splitTabId && splitTabId !== activeTabId;
+                    const visible = activeView === "terminal" && (isPrimary || isSecondary);
+                    return (
+                        <div
+                            key={tab.id}
+                            onClick={() => termInstances.current.get(tab.id)?.term.focus()}
+                            onContextMenu={(e) => void handlePasteContextMenu(e, tab.id)}
+                            style={{ order: isSecondary ? 2 : 1 }}
+                            className={
+                                visible
+                                    ? `flex-1 min-w-0 min-h-0 flex flex-col px-2.5 py-1.5 ${
+                                          isSecondary
+                                              ? "border-l border-black/[0.08] dark:border-white/[0.08]"
+                                              : ""
+                                      }`
+                                    : "hidden"
+                            }
+                        >
+                            {splitTabId && isInActiveProj && (isPrimary || isSecondary) && (
+                                <div className="text-[10px] font-mono text-[#6b6780] dark:text-slate-400 px-1 py-0.5 mb-1 border-b border-black/[0.06] dark:border-white/[0.06] flex justify-between items-center shrink-0">
+                                    <span>{tab.name}</span>
+                                    {isSecondary ? (
+                                        <button
+                                            type="button"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                setSplitTabByProject((prev) => ({ ...prev, [projectKey]: null }));
+                                            }}
+                                            className="hover:text-rose-500"
+                                            title="Close split"
+                                        >
+                                            <X size={10} />
+                                        </button>
+                                    ) : (
+                                        <span className="text-[9.5px] opacity-75 truncate max-w-[200px]">
+                                            {tab.cwd || ""}
+                                        </span>
+                                    )}
+                                </div>
+                            )}
+                            <div
+                                ref={(el) => {
+                                    if (el && !termInstances.current.has(tab.id)) {
+                                        ensureXTermMounted(tab, el);
+                                    }
+                                }}
+                                className="flex-1 min-h-0 w-full h-full"
+                            />
                         </div>
-                    </div>
-                ) : (
-                    <div ref={primaryContainerRef} className="flex-1 min-h-0 w-full p-1 bg-white" />
-                )
-            ) : activeView === 'output' ? (
-                /* Output Logs Body */
-                <div className="flex-1 p-3 overflow-y-auto bg-white font-mono text-xs space-y-1">
+                    );
+                })}
+            </div>
+
+            {activeView === "output" && (
+                <div className="flex-1 p-3 overflow-y-auto bg-white dark:bg-[#121319] font-mono text-xs space-y-1 text-[#16151f] dark:text-slate-200">
                     {filteredOutput.length === 0 ? (
-                        <div className="text-center py-8 text-[#8a879c]">
+                        <div className="text-center py-8 text-[#6b6780] dark:text-slate-500">
                             No output logs in channel "{selectedOutputChannel}"
                         </div>
                     ) : (
                         filteredOutput.map((log) => (
-                            <div key={log.id} className="text-[#16151f] leading-relaxed">
-                                <span className="text-[10px] text-[#8a879c] mr-2">
+                            <div key={log.id} className="leading-relaxed">
+                                <span className="text-[10px] text-[#6b6780] dark:text-slate-500 mr-2">
                                     {new Date(log.timestamp).toLocaleTimeString()}
                                 </span>
                                 <span>{log.text}</span>
@@ -807,32 +1367,89 @@ export default function TerminalPanel({
                         ))
                     )}
                 </div>
-            ) : activeView === 'agent' ? (
-                /* Agent Log Body */
-                <div className="flex-1 p-3 overflow-y-auto bg-white font-mono text-xs space-y-2">
+            )}
+
+            {activeView === "agent" && (
+                <div className="flex-1 p-3 overflow-y-auto bg-white dark:bg-[#121319] font-mono text-xs space-y-2 text-[#16151f] dark:text-slate-200">
                     {agentLogs.length === 0 ? (
-                        <div className="text-center py-8 text-[#8a879c]">
-                            <Bot size={24} className="mx-auto mb-2 opacity-40 text-[#5838d6]" />
+                        <div className="text-center py-8 text-[#6b6780] dark:text-slate-500">
+                            <Bot size={22} className="mx-auto mb-2 opacity-50 text-[#5b46e8] dark:text-[#a78bfa]" />
                             <span>No agent activities logged yet</span>
                         </div>
                     ) : (
                         agentLogs.map((log) => (
-                            <div key={log.id} className="p-2.5 rounded-xl border border-[rgba(22,21,40,0.08)] bg-[#f5f6fb]/50">
-                                <div className="flex items-center justify-between text-[10px] text-[#8a879c] mb-1">
-                                    <span className="font-semibold uppercase text-[#5838d6]">{log.role}</span>
+                            <div key={log.id} className="p-2.5 rounded-xl border border-black/[0.08] dark:border-white/[0.08] bg-[#f8f8fb] dark:bg-white/[0.03]">
+                                <div className="flex items-center justify-between text-[10px] text-[#6b6780] dark:text-slate-400 mb-1">
+                                    <span className="font-semibold uppercase text-[#5b46e8] dark:text-[#a78bfa]">{log.role}</span>
                                     <span>{new Date(log.timestamp).toLocaleTimeString()}</span>
                                 </div>
-                                <div className="text-[#16151f] whitespace-pre-wrap">{log.content}</div>
+                                <div className="whitespace-pre-wrap">{log.content}</div>
                             </div>
                         ))
                     )}
                 </div>
-            ) : (
-                /* Problems View Body */
-                <div className="flex-1 p-2 overflow-y-auto bg-white font-mono text-xs">
+            )}
+
+            {activeView === "ports" && (
+                <div className="flex-1 p-3 overflow-y-auto bg-white dark:bg-[#121319] text-xs text-[#16151f] dark:text-slate-200">
+                    {detectedPorts.length === 0 ? (
+                        <div className="py-8 text-center text-[#6b6780] dark:text-slate-500 space-y-1.5">
+                            <Globe size={20} className="mx-auto opacity-50 text-[#5b46e8] dark:text-[#a78bfa]" />
+                            <div>No active forwarded ports detected yet</div>
+                            <div className="text-[10.5px] opacity-80">
+                                Local servers printed to Terminal (e.g. http://localhost:3000) appear here automatically.
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="space-y-1 font-mono">
+                            {detectedPorts.map((p) => (
+                                <div
+                                    key={p.port}
+                                    className="px-3 py-2 rounded-xl border border-black/[0.08] dark:border-white/[0.08] bg-[#f8f8fb] dark:bg-white/[0.03] flex items-center justify-between"
+                                >
+                                    <div className="flex items-center gap-3">
+                                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px]">
+                                            :{p.port}
+                                        </span>
+                                        <span>{p.url}</span>
+                                        <span className="text-[10.5px] text-[#6b6780] dark:text-slate-400">{p.label}</span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            onClick={() => void safeCopyToClipboard(p.url)}
+                                            className="p-1.5 rounded-lg hover:bg-black/[0.05] dark:hover:bg-white/10 text-[#6b6780] dark:text-slate-300"
+                                            title="Copy URL"
+                                        >
+                                            <Copy size={12} />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (window.electronAPI?.system?.openUrl) {
+                                                    window.electronAPI.system.openUrl(p.url);
+                                                } else {
+                                                    window.open(p.url, "_blank");
+                                                }
+                                            }}
+                                            className="px-2.5 py-1 rounded-lg bg-[#5b46e8]/12 dark:bg-[#7c5cff]/25 hover:bg-[#5b46e8]/20 text-[#5b46e8] dark:text-[#d8b4fe] flex items-center gap-1 text-[11px]"
+                                        >
+                                            <ExternalLink size={11} />
+                                            <span>Open</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            )}
+
+            {activeView === "problems" && (
+                <div className="flex-1 p-2 overflow-y-auto bg-white dark:bg-[#121319] font-mono text-xs">
                     {problems.length === 0 ? (
-                        <div className="py-8 text-center text-[#8a879c] space-y-1">
-                            <Check size={20} className="mx-auto text-[#0f9d74]" />
+                        <div className="py-8 text-center text-[#6b6780] dark:text-slate-500 space-y-1">
+                            <Check size={20} className="mx-auto text-emerald-600 dark:text-emerald-400" />
                             <div>No problems detected in workspace</div>
                         </div>
                     ) : (
@@ -843,26 +1460,25 @@ export default function TerminalPanel({
                                     <div
                                         key={p.id}
                                         onClick={() => onOpenFile?.(p.filePath, p.startLineNumber, p.startColumn)}
-                                        className="group px-2.5 py-1.5 rounded-xl hover:bg-black/[0.04] cursor-pointer flex items-center justify-between transition-colors"
+                                        className="group px-2.5 py-1.5 rounded-xl hover:bg-black/[0.04] dark:hover:bg-white/[0.06] cursor-pointer flex items-center justify-between transition-colors"
                                         title={`Jump to ${p.filePath}:${p.startLineNumber}:${p.startColumn}`}
                                     >
                                         <div className="flex items-center gap-2 min-w-0 pr-2">
-                                            {p.severity === 'error' ? (
-                                                <AlertCircle size={13} className="text-[#e5484d] shrink-0" />
-                                            ) : p.severity === 'warning' ? (
-                                                <AlertTriangle size={13} className="text-[#d97706] shrink-0" />
+                                            {p.severity === "error" ? (
+                                                <AlertCircle size={13} className="text-rose-600 dark:text-rose-400 shrink-0" />
+                                            ) : p.severity === "warning" ? (
+                                                <AlertTriangle size={13} className="text-amber-600 dark:text-amber-400 shrink-0" />
                                             ) : (
-                                                <Info size={13} className="text-[#0ea5e9] shrink-0" />
+                                                <Info size={13} className="text-sky-600 dark:text-sky-400 shrink-0" />
                                             )}
-                                            <span className="text-[#16151f] truncate font-sans text-xs">
-                                                {p.message}
-                                            </span>
+                                            <span className="text-[#16151f] dark:text-slate-200 truncate font-sans text-xs">{p.message}</span>
                                         </div>
-
-                                        <div className="flex items-center gap-2 text-[10px] text-[#8a879c] shrink-0 font-mono">
+                                        <div className="flex items-center gap-2 text-[10px] text-[#6b6780] dark:text-slate-400 shrink-0 font-mono">
                                             <span>{basename}</span>
-                                            <span>[{p.startLineNumber}, {p.startColumn}]</span>
-                                            <ArrowRight size={10} className="opacity-0 group-hover:opacity-100 text-[#5838d6]" />
+                                            <span>
+                                                [{p.startLineNumber}, {p.startColumn}]
+                                            </span>
+                                            <ArrowRight size={10} className="opacity-0 group-hover:opacity-100 text-[#5b46e8] dark:text-[#a78bfa]" />
                                         </div>
                                     </div>
                                 );

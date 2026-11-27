@@ -1,0 +1,405 @@
+/* =========================================================================
+   AURORA GLASS DESIGN SYSTEM - CONTENT CREATOR
+   Tokens, glassmorphism, slow-drift ambient lighting, and accessibility
+   ========================================================================= */
+
+/* Space Grotesk & Inter font declaration fallbacks */
+@font-face {
+  font-family: 'Space Grotesk';
+  src: local('Space Grotesk'), local('SpaceGrotesk-Medium'), local('SpaceGrotesk-SemiBold');
+  font-weight: 500 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Inter';
+  src: local('Inter'), local('Inter-Regular'), local('Inter-Medium'), local('Inter-SemiBold');
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+/* Base Theme Tokens (Dark by default in .cc-theme-dark) */
+.cc-theme-dark {
+  --cc-bg: #060811;
+  --cc-text: #f4f1fa;
+  --cc-muted: #a29eb6;
+  --cc-line: rgba(255, 255, 255, 0.09);
+
+  --cc-primary: #3b6cf0;
+  --cc-violet: #6d4ff0;
+  --cc-cyan: #22d3ee;
+
+  --cc-glass-fill: rgba(14, 18, 34, 0.55);
+  --cc-glass-border: rgba(255, 255, 255, 0.09);
+  --cc-glass-shadow: 0 24px 60px -30px rgba(0, 0, 0, 0.8);
+  --cc-glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+  --cc-chip-selected-text: #e1e9ff;
+  --cc-chip-selected-border: rgba(79, 124, 255, 0.55);
+  --cc-chip-selected-bg: linear-gradient(120deg, rgba(79, 124, 255, 0.28), rgba(124, 92, 255, 0.22));
+  --cc-chip-selected-glow: 0 0 22px -6px rgba(79, 124, 255, 0.7);
+
+  --cc-primary-btn-bg: linear-gradient(120deg, #3b6cf0, #6d4ff0);
+  --cc-primary-btn-text: #ffffff;
+  --cc-primary-btn-shadow: 0 10px 28px -10px rgba(79, 124, 255, 0.7);
+
+  --cc-card-selected-inner: #111830;
+  --cc-card-bg: rgba(255, 255, 255, 0.03);
+  --cc-card-hover-bg: rgba(255, 255, 255, 0.06);
+
+  --cc-ready-green: #34e0a1;
+  --cc-ready-text: #7cf2c0;
+  --cc-ready-bg: rgba(52, 224, 161, 0.15);
+
+  --cc-title-gradient: linear-gradient(90deg, #ffffff 0%, #b8ccff 35%, #c9b8ff 70%, #ffffff 100%);
+
+  --cc-blob-1: #3b6cf0;
+  --cc-blob-2: #6d4ff0;
+  --cc-blob-3: #22d3ee;
+  --cc-blob-1-opacity: 0.5;
+  --cc-blob-2-opacity: 0.5;
+  --cc-blob-3-opacity: 0.25;
+
+  --cc-focus-ring: rgba(122, 162, 255, 0.8);
+  --cc-input-bg: rgba(255, 255, 255, 0.04);
+  --cc-input-border: rgba(255, 255, 255, 0.10);
+
+  color-scheme: dark;
+}
+
+/* Light Theme Tokens */
+.cc-theme-light {
+  --cc-bg: #f4f7fd;
+  --cc-text: #14192e;
+  --cc-muted: #6b6682;
+  --cc-line: rgba(40, 30, 90, 0.10);
+
+  --cc-primary: #2f5fe0;
+  --cc-violet: #6a49f0;
+  --cc-cyan: #22c1dd;
+
+  --cc-glass-fill: rgba(255, 255, 255, 0.68);
+  --cc-glass-border: rgba(40, 30, 90, 0.10);
+  --cc-glass-shadow: 0 24px 60px -34px rgba(60, 40, 120, 0.35);
+  --cc-glass-inset: inset 0 1px 0 #ffffff;
+
+  --cc-chip-selected-text: #1d4bc2;
+  --cc-chip-selected-border: rgba(47, 95, 224, 0.5);
+  --cc-chip-selected-bg: linear-gradient(120deg, rgba(47, 95, 224, 0.14), rgba(106, 73, 240, 0.12));
+  --cc-chip-selected-glow: 0 0 22px -6px rgba(47, 95, 224, 0.4);
+
+  --cc-primary-btn-bg: linear-gradient(120deg, #2f5fe0, #6a49f0);
+  --cc-primary-btn-text: #ffffff;
+  --cc-primary-btn-shadow: 0 10px 28px -10px rgba(47, 95, 224, 0.5);
+
+  --cc-card-selected-inner: #ffffff;
+  --cc-card-bg: rgba(255, 255, 255, 0.5);
+  --cc-card-hover-bg: rgba(255, 255, 255, 0.85);
+
+  --cc-ready-green: #34e0a1;
+  --cc-ready-text: #0b7a52;
+  --cc-ready-bg: rgba(52, 224, 161, 0.20);
+
+  --cc-title-gradient: linear-gradient(90deg, #14192e 0%, #2f5fe0 35%, #6a49f0 70%, #14192e 100%);
+
+  --cc-blob-1: #7aa2ff;
+  --cc-blob-2: #9b87ff;
+  --cc-blob-3: #8fe3f5;
+  --cc-blob-1-opacity: 0.5;
+  --cc-blob-2-opacity: 0.5;
+  --cc-blob-3-opacity: 0.4;
+
+  --cc-focus-ring: rgba(106, 73, 240, 0.8);
+  --cc-input-bg: rgba(255, 255, 255, 0.85);
+  --cc-input-border: rgba(40, 30, 90, 0.12);
+
+  color-scheme: light;
+}
+
+/* Shared Geometric & Structural Tokens */
+.cc-container {
+  --cc-font-heading: 'Space Grotesk', 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --cc-font-ui: 'Inter', 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+
+  --cc-radius-panel: 22px;
+  --cc-radius-btn: 12px;
+  --cc-radius-card: 14px;
+  --cc-radius-chip: 9999px;
+  --cc-radius-composer: 22px;
+  --cc-radius-send: 15px;
+
+  --cc-transition-fast: 0.18s ease;
+  --cc-transition-base: 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  --cc-transition-slow: 0.35s ease;
+
+  font-family: var(--cc-font-ui);
+  color: var(--cc-text);
+  background-color: var(--cc-bg);
+}
+
+/* Glass Panels */
+.cc-glass-panel {
+  background: var(--cc-glass-fill);
+  border: 1px solid var(--cc-glass-border);
+  box-shadow: var(--cc-glass-shadow), var(--cc-glass-inset);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border-radius: var(--cc-radius-panel);
+}
+
+/* Aurora Ambient Blobs */
+.cc-aurora-blob {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(90px);
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform;
+}
+
+.cc-blob-primary {
+  width: 520px;
+  height: 520px;
+  left: -120px;
+  top: -160px;
+  background-color: var(--cc-blob-1);
+  opacity: var(--cc-blob-1-opacity);
+  animation: cc-drift-1 20s ease-in-out infinite alternate;
+}
+
+.cc-blob-violet {
+  width: 560px;
+  height: 560px;
+  right: -160px;
+  top: 120px;
+  background-color: var(--cc-blob-2);
+  opacity: var(--cc-blob-2-opacity);
+  animation: cc-drift-2 26s ease-in-out infinite alternate;
+}
+
+.cc-blob-cyan {
+  width: 420px;
+  height: 420px;
+  left: 38%;
+  bottom: -240px;
+  background-color: var(--cc-blob-3);
+  opacity: var(--cc-blob-3-opacity);
+  animation: cc-drift-3 23s ease-in-out infinite alternate;
+}
+
+/* Aurora Drift Animations (using transform only) */
+@keyframes cc-drift-1 {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(70px, 40px) scale(1.18); }
+}
+
+@keyframes cc-drift-2 {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(-60px, 50px) scale(1.15); }
+}
+
+@keyframes cc-drift-3 {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(65px, -35px) scale(1.18); }
+}
+
+/* Shimmering Title Text */
+.cc-shimmer-title {
+  font-family: var(--cc-font-heading);
+  font-weight: 600;
+  font-size: 22px;
+  background: var(--cc-title-gradient);
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: cc-title-shimmer 6s linear infinite;
+}
+
+@keyframes cc-title-shimmer {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+
+/* Logo Tile Glow Pulse */
+.cc-logo-pulse {
+  background: linear-gradient(135deg, var(--cc-primary), var(--cc-violet));
+  animation: cc-logo-glow 3.6s ease-in-out infinite;
+}
+
+@keyframes cc-logo-glow {
+  0%, 100% { box-shadow: 0 0 14px -3px var(--cc-primary); }
+  50% { box-shadow: 0 0 24px 3px var(--cc-violet); }
+}
+
+/* Rotating Conic Gradient for Selected Platform Card */
+.cc-conic-border-wrap {
+  position: relative;
+  border-radius: var(--cc-radius-card);
+  overflow: hidden;
+  padding: 1.5px;
+}
+
+.cc-conic-border-wrap::before {
+  content: '';
+  position: absolute;
+  top: -50%;
+  left: -50%;
+  width: 200%;
+  height: 200%;
+  background: conic-gradient(from 0deg, var(--cc-primary), var(--cc-violet), var(--cc-cyan), var(--cc-primary));
+  animation: cc-conic-spin 4s linear infinite;
+  z-index: 0;
+}
+
+.cc-conic-inner {
+  position: relative;
+  z-index: 1;
+  background: var(--cc-card-selected-inner);
+  border-radius: calc(var(--cc-radius-card) - 1.5px);
+  width: 100%;
+  height: 100%;
+}
+
+@keyframes cc-conic-spin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+/* Status Ready Dot Pulse */
+.cc-ready-ping {
+  animation: cc-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes cc-ping {
+  0% { transform: scale(0.95); opacity: 1; box-shadow: 0 0 0 0 var(--cc-ready-green); }
+  70% { transform: scale(1.1); opacity: 0.8; box-shadow: 0 0 0 6px transparent; }
+  100% { transform: scale(0.95); opacity: 1; box-shadow: 0 0 0 0 transparent; }
+}
+
+/* Staggered Rise Entry Animations */
+.cc-rise-0 { animation: cc-rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) 0s backwards; }
+.cc-rise-1 { animation: cc-rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) 0.08s backwards; }
+.cc-rise-2 { animation: cc-rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) 0.18s backwards; }
+.cc-rise-3 { animation: cc-rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) 0.30s backwards; }
+
+@keyframes cc-rise {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Focus Ring Specification */
+.cc-focus-visible:focus-visible {
+  outline: 2px solid var(--cc-focus-ring);
+  outline-offset: 2px;
+}
+
+/* Skeleton Shimmer Loading States */
+.cc-skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.04) 25%,
+    rgba(255, 255, 255, 0.12) 50%,
+    rgba(255, 255, 255, 0.04) 75%
+  );
+  background-size: 200% 100%;
+  animation: cc-skeleton-shimmer 1.8s ease-in-out infinite;
+  border-radius: 8px;
+}
+
+.cc-theme-light .cc-skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(40, 30, 90, 0.06) 25%,
+    rgba(40, 30, 90, 0.14) 50%,
+    rgba(40, 30, 90, 0.06) 75%
+  );
+  background-size: 200% 100%;
+  animation: cc-skeleton-shimmer 1.8s ease-in-out infinite;
+}
+
+@keyframes cc-skeleton-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* Streaming Caret */
+.cc-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.1em;
+  background-color: var(--cc-primary);
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  animation: cc-blink 1s steps(2, start) infinite;
+}
+
+@keyframes cc-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* Toast Slide-in */
+.cc-toast-enter {
+  animation: cc-toast-in 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes cc-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Reduced Effects Setting (user toggled or low power) */
+.cc-reduce-effects .cc-aurora-blob {
+  display: none !important;
+}
+
+.cc-reduce-effects .cc-glass-panel {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--cc-theme-dark, rgba(14, 18, 34, 0.95));
+}
+
+.cc-theme-light.cc-reduce-effects .cc-glass-panel {
+  background: #ffffff !important;
+}
+
+.cc-reduce-effects .cc-skeleton {
+  animation: none !important;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.cc-theme-light.cc-reduce-effects .cc-skeleton {
+  background: rgba(40, 30, 90, 0.08);
+}
+
+/* Prefers-Reduced-Motion accessibility override */
+@media (prefers-reduced-motion: reduce) {
+  .cc-aurora-blob,
+  .cc-conic-border-wrap::before,
+  .cc-shimmer-title,
+  .cc-logo-pulse,
+  .cc-ready-ping,
+  .cc-skeleton,
+  .cc-caret,
+  .cc-toast-enter,
+  .cc-rise-0,
+  .cc-rise-1,
+  .cc-rise-2,
+  .cc-rise-3 {
+    animation: none !important;
+    transform: none !important;
+    transition: none !important;
+  }
+}

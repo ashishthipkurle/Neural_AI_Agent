@@ -6,8 +6,10 @@ echo   FORCE KILLING ALL SERVICES
 echo ==================================================
 echo.
 
+set OLLAMA_VULKAN=1
 echo [1/4] Killing Ollama...
 taskkill /F /IM ollama.exe >NUL 2>&1
+taskkill /F /IM "ollama app.exe" >NUL 2>&1
 taskkill /F /IM "Ollama Helper.exe" >NUL 2>&1
 
 echo [2/4] Killing Python Processes (API & INDRA)...

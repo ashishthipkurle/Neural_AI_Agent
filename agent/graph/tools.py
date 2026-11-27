@@ -28,6 +28,12 @@ logger = logging.getLogger("graph.tools")
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
+def get_active_workspace_root() -> str:
+    env_root = os.environ.get("ACTIVE_WORKSPACE_ROOT")
+    if env_root and os.path.exists(env_root):
+        return os.path.abspath(env_root)
+    return WORKSPACE_ROOT
+
 # ---------------------------------------------------------------------------
 # Global State for tools
 # ---------------------------------------------------------------------------
@@ -57,7 +63,7 @@ class _PersistentShell:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,  # Line buffered
-            cwd=WORKSPACE_ROOT
+            cwd=get_active_workspace_root()
         )
         
         # Define a unique delimiter to signal command completion
@@ -258,7 +264,9 @@ def glob(pattern: str, path: Optional[str] = None) -> str:
   always better to speculatively perform multiple searches as a batch that are
   potentially useful.
 """
-    root = Path(path) if path else Path.cwd()
+    root = Path(path) if path else Path(get_active_workspace_root())
+    if not root.is_absolute():
+        root = Path(get_active_workspace_root()) / root
     try:
         matches = list(root.rglob(pattern) if "**" in pattern else root.glob(pattern))
         # Sort by mtime descending
@@ -284,7 +292,9 @@ def grep(pattern: str, path: Optional[str] = None, include: Optional[str] = None
 - When you are doing an open ended search that may require multiple rounds of
   globbing and grepping, use the Agent tool instead
 """
-    target_dir = path or str(Path.cwd())
+    target_dir = path or get_active_workspace_root()
+    if not Path(target_dir).is_absolute():
+        target_dir = str(Path(get_active_workspace_root()) / target_dir)
     cmd = ["rg", "-l", "-i", pattern]
     if include:
         cmd.append("-g")
@@ -316,7 +326,7 @@ Glob and Grep tools, if you know which directories to search.
     try:
         target = Path(path)
         if not target.is_absolute():
-            return f"Error: '{path}' is not an absolute path."
+            target = Path(get_active_workspace_root()) / target
         if not target.exists():
             return f"Error: path '{path}' does not exist."
             
@@ -382,7 +392,7 @@ Usage:
     try:
         path = Path(file_path)
         if not path.is_absolute():
-            return f"Error: '{file_path}' is not an absolute path."
+            path = Path(get_active_workspace_root()) / path
             
         content = _read_file(path)
         lines = content.splitlines(keepends=True)

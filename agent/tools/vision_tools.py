@@ -123,14 +123,21 @@ class VisionTools:
         import base64
         import requests
         
-        # If use_last_capture, find the most recent screenshot
+        # If use_last_capture, find the most recent screenshot in the OS Screenshots folder
         if use_last_capture or not path:
-            captures_dir = os.path.join(os.getcwd(), "captures")
-            if os.path.exists(captures_dir):
-                files = glob.glob(os.path.join(captures_dir, "screenshot_*.png"))
-                if files:
-                    path = max(files, key=os.path.getmtime)
-                    self.logger.info(f"Using last capture: {path}")
+            from agent.vision.screen_capture import get_system_screenshots_dir
+            search_dirs = [
+                get_system_screenshots_dir(),
+                os.path.join(os.path.expanduser("~"), "Pictures", "Screenshots"),
+                os.path.join(os.getcwd(), "captures"),
+            ]
+            files = []
+            for d in search_dirs:
+                if os.path.isdir(d):
+                    files.extend(glob.glob(os.path.join(d, "*.png")))
+            if files:
+                path = max(files, key=os.path.getmtime)
+                self.logger.info(f"Using last capture: {path}")
         
         if not path:
             return "No image provided and no recent screenshots found."
@@ -161,7 +168,10 @@ class VisionTools:
                     "model": self.vision_model,
                     "prompt": "Describe what you see in this image in detail. Be specific about any text, UI elements, applications, or content visible.",
                     "images": [image_data],
-                    "stream": False
+                    "stream": False,
+                    "options": {
+                        "num_ctx": 2048
+                    }
                 },
                 timeout=300
             )

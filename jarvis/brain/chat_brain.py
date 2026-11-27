@@ -109,7 +109,8 @@ class ChatBrain:
             stream = ollama.chat(
                 model=CHAT_MODEL,
                 messages=messages,
-                stream=True
+                stream=True,
+                options={"num_ctx": 4096, "temperature": 0.7}
             )
 
             for chunk in stream:

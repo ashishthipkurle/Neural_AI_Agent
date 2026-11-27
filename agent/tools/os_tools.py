@@ -1,4 +1,7 @@
 import os
+import re
+import asyncio
+import difflib
 import shutil
 import subprocess
 import logging
@@ -47,8 +50,8 @@ class OSTools:
         Indexes UWP/Store apps using PowerShell Get-StartApps.
         """
         try:
-            cmd = ["powershell", "-Command", "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json"]
-            out = subprocess.check_output(cmd, creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0).decode('utf-8', errors='ignore')
+            cmd = ["powershell", "-NoProfile", "-Command", "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json"]
+            out = subprocess.check_output(cmd, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0).decode('utf-8', errors='ignore')
             data = json.loads(out)
             
             if isinstance(data, dict):
@@ -75,11 +78,20 @@ class OSTools:
 
     def type_text(self, text: str):
         import pyautogui
-        pyautogui.typewrite(text)
+        if all(32 <= ord(c) < 127 for c in text) and "\n" not in text:
+            pyautogui.write(text, interval=0.015)
+        else:
+            import pyperclip
+            pyperclip.copy(text)
+            pyautogui.hotkey("ctrl", "v")
         return f"Typed: {text}"
 
     def press_key(self, key: str):
         import pyautogui
+        if "+" in key:
+            parts = [p.strip().lower() for p in key.split("+") if p.strip()]
+            pyautogui.hotkey(*parts)
+            return f"Pressed {key}"
         if key in pyautogui.KEY_NAMES:
             pyautogui.press(key)
             return f"Pressed key {key}"
@@ -153,27 +165,68 @@ class OSTools:
         except Exception as e:
             return f"Error deleting path: {e}"
 
+    @staticmethod
+    def _is_doc_shortcut(path_val: str) -> bool:
+        low = (path_val or "").lower()
+        return low.startswith(("http://", "https://")) or low.endswith((".txt", ".chm", ".pdf", ".hlp", ".html", ".htm"))
+
+    def _resolve_indexed_app(self, query: str) -> str:
+        """Resolve an indexed app name using exact, word-boundary, substring, and typo-tolerant matching."""
+        q = re.sub(r'^(?:the|my|a|an)\s+', '', (query or "").lower().strip())
+        q = re.sub(r'\s+\b(?:app|application|program|software)\b$', '', q).strip() or q
+        if not q or not self.app_index:
+            return ""
+
+        # 1. Exact match
+        if q in self.app_index:
+            return self.app_index[q]
+
+        # Prioritize real executables/Store/Squirrel apps over docs/readme shortcuts
+        ordered_items = sorted(
+            self.app_index.items(),
+            key=lambda kv: (self._is_doc_shortcut(kv[1]), len(kv[0])),
+        )
+
+        # 2. Word-boundary match (min length 2 avoids accidental 'a'/'to'/'in' hits)
+        if len(q) >= 2:
+            pat = re.compile(rf'\b{re.escape(q)}\b')
+            for name, path in ordered_items:
+                if pat.search(name):
+                    return path
+
+        # 3. Substring match (min length 3 avoids matching 'the' inside 'what is new in the latest version')
+        if len(q) >= 3:
+            for name, path in ordered_items:
+                if q in name:
+                    return path
+
+        # 4. Typo-tolerant close match against real application entries (e.g. 'desklink' -> 'decklink')
+        app_keys = [name for name, path in ordered_items if not self._is_doc_shortcut(path)]
+        close = difflib.get_close_matches(q, app_keys, n=1, cutoff=0.78)
+        if close:
+            self.logger.info(f"Fuzzy close-match app: '{q}' -> '{close[0]}'")
+            return self.app_index[close[0]]
+        return ""
+
     async def launch_app(self, app_name: str, extra_args: str = None) -> str:
         """
         Launches an application. 
         1. Checks hardcoded safe aliases.
         2. Checks dynamically indexed Start Menu shortcuts & Store Apps.
-           - Supports Exact Match
-           - Supports Fuzzy Match (e.g. "teams" -> "Microsoft Teams")
-        3. Falls back to raw system shell launch (with warning).
-        Support 'extra_args' for specific app switches (e.g. Chrome profiles).
+        3. Falls back to raw system shell launch.
         """
-        # Dictionary of common safe aliases
+        cleaned_name = re.sub(r'^(?:the|my|a|an)\s+', '', (app_name or "").lower().strip())
+        cleaned_name = re.sub(r'\s+\b(?:app|application|program|software)\b$', '', cleaned_name).strip() or cleaned_name
+
         app_map = {
             "notepad": "notepad.exe",
             "calc": "calc.exe",
             "calculator": "calc.exe",
             "chrome": "chrome.exe",
-            "chrome": "chrome.exe",
             "google chrome": "chrome.exe",
             "edge": "msedge.exe",
             "microsoft edge": "msedge.exe",
-            "browser": "msedge.exe", # Default to edge if they just say 'browser'
+            "browser": "msedge.exe",
             "cmd": "cmd.exe",
             "terminal": "wt.exe",
             "explorer": "explorer.exe",
@@ -186,48 +239,20 @@ class OSTools:
             "excel": "excel.exe",
             "word": "winword.exe"
         }
-        
-        # SPECIAL HANDLING: For browsers, try to find full path first to avoid 'start' command argument dropping issues
-        if app_name.lower() in ["chrome", "google chrome"]:
-            full_path = self._find_browser_path("chrome.exe")
-            if full_path:
-                target = full_path
-                # We found the executable, empty out app_map logic for this
-                app_map_target = None 
-            else:
-                target = "chrome.exe" # Fallback
-                app_map_target = None
-        elif app_name.lower() in ["edge", "microsoft edge", "browser"]:
-            full_path = self._find_browser_path("msedge.exe")
-            if full_path:
-                target = full_path
-                app_map_target = None
-            else:
-                target = "msedge.exe"
-                app_map_target = None
+
+        if cleaned_name in ["chrome", "google chrome"]:
+            target = self._find_browser_path("chrome.exe") or "chrome.exe"
+        elif cleaned_name in ["edge", "microsoft edge", "browser"]:
+            target = self._find_browser_path("msedge.exe") or "msedge.exe"
         else:
-             target = None
-             app_map_target = app_map.get(app_name.lower())
-        
-        if app_map_target:
-            target = app_map_target
-        
-        # If not in hardcoded map, check dynamic index
+            target = app_map.get(cleaned_name)
+
         if not target:
-            # 1. Exact Match
-            target = self.app_index.get(app_name.lower())
-            
-            # 2. Fuzzy Match
-            if not target:
-                for name, path in self.app_index.items():
-                    if app_name.lower() in name:
-                        target = path
-                        self.logger.info(f"Fuzzy match: '{app_name}' -> '{name}'")
-                        break
+            target = self._resolve_indexed_app(cleaned_name)
         
         cmd_args = ""
         # Handle Chrome Profile Logic
-        if "chrome" in app_name.lower() and extra_args and extra_args.startswith("profile:"):
+        if "chrome" in cleaned_name and extra_args and extra_args.startswith("profile:"):
             # Resolving profile name to directory
             requested_name = extra_args.replace("profile:", "").strip()
             profile_dir = self._resolve_chrome_profile(requested_name)
@@ -241,9 +266,8 @@ class OSTools:
              cmd_args = f' "{extra_args}"'
 
         if not target:
-            # Fallback: Try raw launch
-            description = f"Launch UNKNOWN application '{app_name}' (System Shell)"
-            target = app_name 
+            description = f"Launch UNKNOWN application '{cleaned_name}' (System Shell)"
+            target = cleaned_name
         else:
             description = f"Launch application {target}"
 
@@ -251,41 +275,24 @@ class OSTools:
             return "Action cancelled by user."
 
         try:
-            # Use 'start' to handle both .exe and .lnk files
-            # For 'start', the first quoted argument is the window title, so we pass an empty title ""
-            # cmd_args is already quoted if needed (e.g. "https://...")
-            
-            if cmd_args:
-                # If we have args, we append them.
-                # NOTE: cmd_args already has a leading space and quotes around the value e.g. ' "http://..."'
-                
-                # OPTIMIZATION: If target is a known executable path (e.g. Chrome/Edge), 
-                # run directly with Popen to avoid 'start' swallowing arguments.
-                # We check for .exe suffix to identify direct executable paths vs shortcuts.
+            if str(target).lower().startswith("shell:appsfolder"):
+                cmd = f'explorer {target}'
+            elif cmd_args:
                 if target.lower().endswith(".exe"):
-                    # Strip leading space/quotes from cmd_args to get raw arg
-                    # cmd_args is likely ' "http...""
                     raw_arg = cmd_args.strip()
                     if raw_arg.startswith('"') and raw_arg.endswith('"'):
                         raw_arg = raw_arg[1:-1]
-                    
                     self.logger.info(f"Direct Popen: '{target}' '{raw_arg}'")
                     await self.command_runner.run(f"{target} {raw_arg}")
-                    return f"Launched {app_name} directly"
-
-                # Fallback to start
+                    return f"Launched {cleaned_name} directly"
                 cmd = f'start "" "{target}"{cmd_args}'
             else:
                 cmd = f'start "" "{target}"'
-                
+
             self.logger.info(f"Executing: {cmd}")
             await self.command_runner.run(cmd)
-            
-            # Wait for app to open (rudimentary fix for typing race condition)
-            import time
-            time.sleep(2.0) 
-            
-            return f"Launched {app_name} {cmd_args}"
+            await asyncio.sleep(0.8)
+            return f"Launched {cleaned_name} {cmd_args}".strip()
         except Exception as e:
             return f"Error launching app: {e}"
 

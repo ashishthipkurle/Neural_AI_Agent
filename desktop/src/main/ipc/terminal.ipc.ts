@@ -80,4 +80,18 @@ export function registerTerminalHandlers(
             ptyManager.dispose(id)
         }
     })
+
+    ipcMain.removeHandler('terminal:kill')
+    ipcMain.handle('terminal:kill', async (_, id: string) => {
+        if (typeof id === 'string') {
+            ptyManager.dispose(id)
+            return { success: true }
+        }
+        return { success: false }
+    })
+
+    ipcMain.removeHandler('terminal:list')
+    ipcMain.handle('terminal:list', async () => {
+        return ptyManager.listIds()
+    })
 }

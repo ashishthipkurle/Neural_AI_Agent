@@ -2,6 +2,7 @@ import { IpcMain } from 'electron'
 import { execFile } from 'child_process'
 import path from 'path'
 import fs from 'fs'
+import { normalizeWorkspacePath } from '../services/canonicalPath'
 
 export interface GitStatusFile {
     path: string
@@ -149,13 +150,25 @@ export function registerGitHandlers(ipcMain: IpcMain): void {
             return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
         }
 
+        const normRoot = normalizeWorkspacePath(rootPath)
+        if (!normRoot || !fs.existsSync(normRoot)) {
+            return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
+        }
+
         try {
-            const check = await runGit(rootPath, ['rev-parse', '--is-inside-work-tree'])
-            if (check.exitCode !== 0 || !check.stdout.includes('true')) {
+            const topLevelRes = await runGit(normRoot, ['rev-parse', '--show-toplevel'])
+            if (topLevelRes.exitCode !== 0) {
                 return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
             }
 
-            const statusRes = await runGit(rootPath, ['status', '--porcelain=v1', '-b', '-u'])
+            const repoTopLevel = normalizeWorkspacePath(topLevelRes.stdout.trim())
+            // CRITICAL: Only accept this repo if repoTopLevel matches normRoot or normRoot is inside repoTopLevel.
+            // If repoTopLevel is outside normRoot, do NOT adopt it as this workspace's git repo!
+            if (repoTopLevel.toLowerCase() !== normRoot.toLowerCase() && !normRoot.toLowerCase().startsWith(repoTopLevel.toLowerCase())) {
+                return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
+            }
+
+            const statusRes = await runGit(normRoot, ['status', '--porcelain=v1', '-b', '-u'])
             const parsed = parseGitStatus(statusRes.stdout)
 
             return {
@@ -165,6 +178,20 @@ export function registerGitHandlers(ipcMain: IpcMain): void {
         } catch (err) {
             console.error('git:status error:', err)
             return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
+        }
+    })
+
+    // Initialize git repository
+    ipcMain.handle('git:init', async (_, rootPath: string): Promise<{ success: boolean; branch?: string; error?: string }> => {
+        const normRoot = normalizeWorkspacePath(rootPath)
+        if (!normRoot || !fs.existsSync(normRoot)) {
+            return { success: false, error: 'Directory does not exist' }
+        }
+        try {
+            const res = await runGit(normRoot, ['init', '-b', 'master'])
+            return { success: res.exitCode === 0, branch: 'master', error: res.exitCode === 0 ? undefined : res.stderr }
+        } catch (err: any) {
+            return { success: false, error: err.message }
         }
     })
 
@@ -347,17 +374,156 @@ export function registerGitHandlers(ipcMain: IpcMain): void {
         return { success: res.exitCode === 0, stdout: res.stdout, error: res.stderr }
     })
 
+    const readRemotes = async (rootPath: string) => {
+        const res = await runGit(rootPath, ['remote', '-v'])
+        if (res.exitCode !== 0) return []
+        const byName = new Map<string, { name: string; fetchUrl: string; pushUrl: string }>()
+        for (const rawLine of res.stdout.split(/\r?\n/)) {
+            const match = rawLine.match(/^([^\s]+)\s+(.+?)\s+\((fetch|push)\)$/)
+            if (!match) continue
+            const [, name, remoteUrl, kind] = match
+            const entry = byName.get(name) || { name, fetchUrl: '', pushUrl: '' }
+            if (kind === 'fetch') entry.fetchUrl = remoteUrl.trim()
+            else entry.pushUrl = remoteUrl.trim()
+            byName.set(name, entry)
+        }
+        return Array.from(byName.values())
+    }
+
+    // List configured remotes (e.g. origin -> GitHub URL)
+    ipcMain.handle('git:remotes', async (_, rootPath: string) => {
+        if (!rootPath) return { remotes: [] }
+        return { remotes: await readRemotes(rootPath) }
+    })
+
+    // Add or update a Git remote (defaults to origin)
+    ipcMain.handle(
+        'git:setRemote',
+        async (_, { rootPath, name = 'origin', url }: { rootPath: string; name?: string; url: string }) => {
+            if (!rootPath) return { success: false, error: 'Workspace path missing', remotes: [] }
+            const cleanUrl = (url || '').trim()
+            const remoteName = (name || 'origin').trim()
+            if (!cleanUrl) {
+                return { success: false, error: 'Repository URL is required', remotes: await readRemotes(rootPath) }
+            }
+            if (/[\s\r\n]/.test(cleanUrl)) {
+                return { success: false, error: 'Repository URL cannot contain spaces', remotes: await readRemotes(rootPath) }
+            }
+            if (!/^[a-zA-Z0-9._-]+$/.test(remoteName)) {
+                return { success: false, error: 'Invalid remote name', remotes: await readRemotes(rootPath) }
+            }
+            const existing = await readRemotes(rootPath)
+            const args = existing.some((r) => r.name === remoteName)
+                ? ['remote', 'set-url', remoteName, cleanUrl]
+                : ['remote', 'add', remoteName, cleanUrl]
+            const res = await runGit(rootPath, args)
+            return {
+                success: res.exitCode === 0,
+                error: res.stderr,
+                remotes: await readRemotes(rootPath)
+            }
+        }
+    )
+
     // Sync (pull, push, fetch)
     ipcMain.handle('git:sync', async (_, { rootPath, action }: { rootPath: string; action: 'push' | 'pull' | 'fetch' }) => {
         if (!rootPath) return { success: false }
-        const res = await runGit(rootPath, [action])
+        const remotes = await readRemotes(rootPath)
+        if (remotes.length === 0) {
+            return {
+                success: false,
+                needsRemote: true,
+                error: 'No remote repository linked. Connect a GitHub repository URL first.'
+            }
+        }
+
+        let res = await runGit(rootPath, [action])
+        if (
+            res.exitCode !== 0 &&
+            action === 'push' &&
+            /no upstream branch|set-upstream|No configured push destination/i.test(res.stderr)
+        ) {
+            const branchRes = await runGit(rootPath, ['rev-parse', '--abbrev-ref', 'HEAD'])
+            const currentBranch = branchRes.stdout.trim()
+            const targetRemote = remotes.find((r) => r.name === 'origin')?.name || remotes[0].name
+            if (branchRes.exitCode === 0 && currentBranch && currentBranch !== 'HEAD') {
+                res = await runGit(rootPath, ['push', '-u', targetRemote, currentBranch])
+            }
+        }
         return { success: res.exitCode === 0, stdout: res.stdout, error: res.stderr }
     })
 
-    // Git init
-    ipcMain.handle('git:init', async (_, rootPath: string) => {
-        if (!rootPath) return { success: false }
-        const res = await runGit(rootPath, ['init'])
-        return { success: res.exitCode === 0, stdout: res.stdout, error: res.stderr }
+    // Git log for Visual Git Graph (DAG commits)
+    ipcMain.handle('git:log', async (_, { rootPath, maxCount = 150 }: { rootPath: string; maxCount?: number }) => {
+        if (!rootPath) return { commits: [] }
+        try {
+            const res = await runGit(rootPath, [
+                'log',
+                `--max-count=${maxCount}`,
+                '--date=iso',
+                '--format=%H|%h|%p|%an|%ae|%ad|%s|%d'
+            ])
+            if (res.exitCode !== 0) return { commits: [] }
+
+            const lines = res.stdout.split(/\r?\n/).filter(Boolean)
+            const commits = lines.map((line) => {
+                const parts = line.split('|')
+                const hash = parts[0] || ''
+                const shortHash = parts[1] || hash.slice(0, 7)
+                const parents = (parts[2] || '').split(' ').filter(Boolean)
+                const author = parts[3] || ''
+                const email = parts[4] || ''
+                const date = parts[5] || ''
+                const subject = parts[6] || ''
+                const refsRaw = parts[7] || ''
+
+                const refs = refsRaw
+                    .replace(/^\s*\(/, '')
+                    .replace(/\)\s*$/, '')
+                    .split(',')
+                    .map((r) => r.trim())
+                    .filter(Boolean)
+
+                return {
+                    hash,
+                    shortHash,
+                    parents,
+                    author,
+                    email,
+                    date,
+                    subject,
+                    refs
+                }
+            })
+
+            return { commits }
+        } catch (err) {
+            console.error('git:log error:', err)
+            return { commits: [] }
+        }
+    })
+
+    // Git commit details (changed files)
+    ipcMain.handle('git:commitDetails', async (_, { rootPath, hash }: { rootPath: string; hash: string }) => {
+        if (!rootPath || !hash) return { files: [] }
+        try {
+            const res = await runGit(rootPath, ['show', '--stat', '--oneline', '--name-status', hash])
+            if (res.exitCode !== 0) return { files: [] }
+
+            const lines = res.stdout.split(/\r?\n/)
+            const files: Array<{ path: string; status: string }> = []
+            for (const line of lines) {
+                const match = line.match(/^([MADRCU])\s+(.+)$/)
+                if (match) {
+                    files.push({
+                        status: match[1],
+                        path: match[2].trim()
+                    })
+                }
+            }
+            return { files }
+        } catch (err) {
+            return { files: [] }
+        }
     })
 }

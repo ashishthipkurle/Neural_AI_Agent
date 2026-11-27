@@ -213,6 +213,63 @@ class IntentParser:
             return ""
 
 
+    @staticmethod
+    def _split_multi_clauses(text: str) -> List[str]:
+        """Split a multi-task instruction on 'and', 'then', 'after that', ';' or ',' outside quotes."""
+        parts = []
+        buf = []
+        quote = None
+        i = 0
+        s = (text or "").strip()
+        while i < len(s):
+            ch = s[i]
+            if ch in ("'", '"'):
+                quote = None if quote == ch else (ch if quote is None else quote)
+                buf.append(ch)
+                i += 1
+                continue
+            if quote is None:
+                m = re.match(r'\s+(?:and\s+then|after\s+that|and|then)\s+|\s*;\s*|\s*,\s+', s[i:], re.IGNORECASE)
+                if m:
+                    chunk = "".join(buf).strip()
+                    if chunk:
+                        parts.append(chunk)
+                    buf = []
+                    i += len(m.group(0))
+                    continue
+            buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    def _parse_single_clause(self, clause: str) -> List[Intent]:
+        """Parse a single normalized clause using deterministic UI rules, LLM, or fallback."""
+        c = clause.strip()
+        c_low = re.sub(r'\bscreen\s+shot\b', 'screenshot', c.lower())
+        if re.match(r'^(?:take\s+(?:a\s+)?)?screenshot$', c_low):
+            return [Intent(action="capture_screen", tool_name="capture_screen", parameters={}, confidence=1.0)]
+        m_type = re.match(r'^(?:type|write|input)\s+(.+)$', c, re.IGNORECASE)
+        if m_type:
+            val = m_type.group(1).strip().strip('"').strip("'")
+            return [Intent(action="type_text", tool_name="type_text", parameters={"text": val}, confidence=0.95)]
+        m_press = re.match(r'^(?:press|hit|tap)\s+(.+)$', c, re.IGNORECASE)
+        if m_press:
+            return [Intent(action="press_key", tool_name="press_key", parameters={"key": m_press.group(1).strip().lower()}, confidence=0.95)]
+        m_open = re.match(r'^(?:open|launch|start|run)\s+(.+)$', c_low)
+        if m_open:
+            target = m_open.group(1).strip()
+            if target == "settings":
+                return [Intent(action="open_settings", tool_name="open_settings", parameters={"page": "main"}, confidence=0.95)]
+            return [Intent(action="launch_app", tool_name="launch_app", parameters={"app_name": target}, confidence=0.95)]
+        if self.llm:
+            res = self._parse_with_llm(c)
+            if res and res[0].action not in ("chat", "unknown"):
+                return res
+        fb = self._parse_fallback(c)
+        return fb
+
     def parse(self, user_input: str) -> List[Intent]:
 
         """
@@ -306,7 +363,6 @@ class IntentParser:
                           "what do you see", "what is on screen", "read my screen", 
                           "analyze my screen", "look at my screen", "what is on my screen"]
         screenshot_keywords = [
-            "take a screenshot", "capture screen", "capture my screen", "screenshot",
             "currently open", "which app is open", "what application is currently open"
         ]
         if any(k in u_lower for k in screen_keywords) or any(k in u_lower for k in screenshot_keywords):
@@ -531,6 +587,39 @@ class IntentParser:
                         confidence=1.0,
                         reasoning="User explicitly requested browser search."
                      )]
+
+        # Deterministic fast-path overrides (before invoking slow LLM):
+        # YouTube play / search & general play music commands
+        if "youtube" in u_lower and any(k in u_lower for k in ["play", "song", "track", "music", "video", "first", "fist", "search"]):
+            from agent.core.command_router import extract_youtube_query
+            clean_q = extract_youtube_query(user_input)
+            if any(k in u_lower for k in ["play", "song", "track", "music", "first", "fist"]):
+                return [Intent(action="play_youtube", tool_name="play_youtube", parameters={"query": clean_q}, confidence=0.95, reasoning="YouTube play command")]
+            import urllib.parse
+            encoded = urllib.parse.quote_plus(clean_q)
+            return [Intent(action="browser_navigate", tool_name="browser_navigate", parameters={"url": f"https://www.youtube.com/results?search_query={encoded}"}, confidence=0.95, reasoning="YouTube search command")]
+
+        if (u_lower.startswith("play ") or "play song" in u_lower or "play music" in u_lower) and not u_lower.startswith("play/pause"):
+            from agent.core.command_router import extract_youtube_query
+            clean_q = extract_youtube_query(user_input)
+            return [Intent(action="play_youtube", tool_name="play_youtube", parameters={"query": clean_q}, confidence=0.95, reasoning="Play media on YouTube")]
+
+        clauses = self._split_multi_clauses(user_input)
+        is_mission_goal = self._should_route_to_mission(user_input) or "start mission" in u_lower
+
+        if len(clauses) >= 2 and not is_mission_goal:
+            if self.llm:
+                llm_intents = self._parse_with_llm(user_input)
+                if len(llm_intents) >= len(clauses) and all(i.action not in ("chat", "unknown") for i in llm_intents):
+                    return llm_intents
+            decomposed: List[Intent] = []
+            for cl in clauses:
+                sub_intents = self._parse_single_clause(cl)
+                for si in sub_intents:
+                    if si.action != "unknown":
+                        decomposed.append(si)
+            if decomposed:
+                return decomposed
 
         if self.llm:
             return self._parse_with_llm(user_input)
@@ -854,6 +943,34 @@ class IntentParser:
         if any(x in u.split() for x in ["hello", "hi", "hey", "hii", "greetings"]):
             intents.append(Intent(action="chat", tool_name="chat_tool", parameters={"message": "Hello! I am your AI Assistant."}))
             # Don't return yet, might be "Hi, open chrome"
+
+        # Dedicated YouTube play and search handling (reusing CommandRouter helper)
+        if "youtube" in u:
+            from agent.core.command_router import extract_youtube_query
+            clean_q = extract_youtube_query(user_input)
+            if any(k in u for k in ["play", "song", "track", "music", "video", "first", "fist"]):
+                return [Intent(action="play_youtube", tool_name="play_youtube", parameters={"query": clean_q}, confidence=0.95)]
+            elif "search" in u:
+                import urllib.parse
+                encoded = urllib.parse.quote_plus(clean_q)
+                return [Intent(action="browser_navigate", tool_name="browser_navigate", parameters={"url": f"https://www.youtube.com/results?search_query={encoded}"}, confidence=0.95)]
+
+        # General play song/music handler
+        if (u.startswith("play ") or "play song" in u or "play music" in u) and not u.startswith("play/pause"):
+            from agent.core.command_router import extract_youtube_query
+            return [Intent(action="play_youtube", tool_name="play_youtube", parameters={"query": extract_youtube_query(user_input)}, confidence=0.95)]
+
+        # Compound open and screenshot
+        if any(s in u for s in ["screenshot", "take a screenshot", "capture screen"]) and ("open" in u or "launch" in u):
+            intents = []
+            if "youtube" in u:
+                intents.append(Intent(action="browser_navigate", tool_name="browser_navigate", parameters={"url": "https://www.youtube.com"}, confidence=0.95))
+            elif "chrome" in u:
+                intents.append(Intent(action="launch_app", tool_name="launch_app", parameters={"app_name": "chrome"}, confidence=0.95))
+            elif "edge" in u:
+                intents.append(Intent(action="launch_app", tool_name="launch_app", parameters={"app_name": "edge"}, confidence=0.95))
+            intents.append(Intent(action="capture_screen", tool_name="capture_screen", parameters={}, confidence=0.95))
+            return intents
 
         # Handle complex "open X and search/go to Y" commands
         if ("launch" in u or "open" in u) and ("search" in u or "go to" in u or ".com" in u or ".org" in u):

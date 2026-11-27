@@ -1,0 +1,7 @@
+2026/11/26-00:19:22.835 2168 Reusing MANIFEST D:\All Projects\My AI Agent\agent_data\browser_profile\Default\IndexedDB\https_www.perplexity.ai_0.indexeddb.leveldb/MANIFEST-000001
+2026/11/26-00:19:22.836 2168 Recovering log #4
+2026/11/26-00:19:22.859 2168 Reusing old log D:\All Projects\My AI Agent\agent_data\browser_profile\Default\IndexedDB\https_www.perplexity.ai_0.indexeddb.leveldb/000004.log 
+2026/11/26-00:19:24.294 2168 Level-0 table #8: started
+2026/11/26-00:19:24.325 2168 Level-0 table #8: 968268 bytes OK
+2026/11/26-00:19:24.332 2168 Delete type=0 #4
+2026/11/26-00:19:24.333 2168 Manual compaction at level-0 from '\x00\x05\x00\x00\x00' @ 72057594037927935 : 1 .. '\x00\x06\x00\x00\x00' @ 0 : 0; will stop at (end)

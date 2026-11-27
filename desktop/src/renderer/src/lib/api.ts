@@ -30,12 +30,14 @@ const webAPI: Partial<ElectronAPI> = {
         delete: async () => true,
         reveal: async () => { },
         exists: async () => false,
+        readDir: async () => [],
         searchWorkspace: async () => [],
         replaceInFile: async () => 0,
         replaceAll: async () => ({ filesModified: 0, totalReplacements: 0 })
     },
     git: {
         status: async () => ({ isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }),
+        init: async () => ({ success: true, branch: 'master' }),
         diff: async () => ({ diff: '', original: '', modified: '' }),
         stage: async () => ({ success: true }),
         stageAll: async () => ({ success: true }),
@@ -47,7 +49,8 @@ const webAPI: Partial<ElectronAPI> = {
         checkout: async () => ({ success: true }),
         createBranch: async () => ({ success: true }),
         sync: async () => ({ success: true }),
-        init: async () => ({ success: true })
+        log: async () => ({ commits: [] }),
+        commitDetails: async () => ({ files: [] })
     },
     tasks: {
         detect: async () => [
@@ -58,9 +61,41 @@ const webAPI: Partial<ElectronAPI> = {
     },
     extensions: {
         list: async () => [],
+        search: async () => [],
         install: async () => ({ success: true }),
         uninstall: async () => ({ success: true }),
-        toggle: async () => ({ success: true })
+        toggle: async () => ({ success: true }),
+        getTheme: async () => null
+    },
+    workspace: {
+        getDiagnostics: async () => ({
+            activeRoot: null,
+            workspaceId: null,
+            indexStatus: { state: 'uninitialized' as const, fileCount: 0 },
+            watcherStatus: { active: false, watchedPath: null },
+            sandboxRoots: [],
+            agentBoundRoot: null,
+            gitRoot: null,
+            terminalCwds: [],
+            lastIpcErrors: [],
+            buildStamp: { commit: '557059e', builtAt: new Date().toISOString() }
+        }),
+        getBuildStamp: async () => ({ commit: '557059e', builtAt: new Date().toISOString() }),
+        detectProject: async (root: string) => ({
+            rootPath: root,
+            projectName: root.split(/[\\/]/).pop() || 'Workspace',
+            projectTypes: [],
+            summary: 'General project',
+            greeting: `Opened ${root.split(/[\\/]/).pop() || 'Workspace'}`,
+            fileCount: 0,
+            hasFlutter: false,
+            hasNodeElectron: false,
+            hasAndroid: false,
+            hasBatchScripts: false
+        }),
+        compareWithDisk: async () => ({ identical: true, diskCount: 0, explorerCount: 0, discrepancies: [] }),
+        setActiveRoot: async () => ({ success: true, workspaceId: null }),
+        onIpcLog: () => () => { }
     },
     agent: {
         sendCommand: async () => { },

@@ -24,6 +24,20 @@
   --accent-deep-rgb: 88 56 214;
   --accent-dark-rgb: 88 56 214;
 
+  --brand: #5b46e8;
+  --brand-hi: #7c5cff;
+  --brand-tint: rgba(91, 70, 232, 0.10);
+  --sh-brand: 0 6px 18px -6px rgba(91, 70, 232, 0.42);
+  --ok: #0f9d74;
+  --danger: #e5484d;
+  --warn: #d97706;
+  --info: #2563eb;
+  --ink: #16151f;
+  --ink-2: #4b495d;
+  --ink-3: #838096;
+  --surface: #ffffff;
+  --surface-2: #f4f5fa;
+
   --color-page: #f5f6fb;
   --color-text: #16151f;
   --color-muted: #6d6b80;
@@ -46,6 +60,20 @@
   --accent-rgb: 142 114 255;
   --accent-deep-rgb: 124 92 255;
   --accent-dark-rgb: 124 92 255;
+
+  --brand: #7c5cff;
+  --brand-hi: #9a82ff;
+  --brand-tint: rgba(124, 92, 255, 0.16);
+  --sh-brand: 0 6px 18px -6px rgba(124, 92, 255, 0.50);
+  --ok: #10b981;
+  --danger: #f43f5e;
+  --warn: #f59e0b;
+  --info: #60a5fa;
+  --ink: #f3f2f8;
+  --ink-2: #b4b2c7;
+  --ink-3: #7d7a94;
+  --surface: #181824;
+  --surface-2: #222232;
 
   --color-page: #0c0b14;
   --color-text: #f3f2f8;
@@ -234,10 +262,18 @@ body,
   background: rgba(22, 21, 40, 0.24);
 }
 
-/* Accessibility Focus Rings */
-:focus-visible {
+/* Accessibility Focus Rings (excluding inputs/textareas which use custom container focus) */
+:focus-visible:not(input):not(textarea):not([contenteditable="true"]) {
   outline: 2px solid rgb(var(--accent-rgb));
   outline-offset: 2px;
+}
+
+input:focus,
+input:focus-visible,
+textarea:focus,
+textarea:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
 }
 
 /* Markdown prose in reply cards */
@@ -304,3 +340,108 @@ body,
   color: #e5484d !important;
   font-weight: bold;
 }
+
+/* =========================================================================
+   WORKFLOW AGENT CANVAS ANIMATIONS
+   ========================================================================= */
+
+@keyframes blob-drift {
+  0% { transform: translate(0px, 0px) scale(1); }
+  50% { transform: translate(32px, 24px) scale(1.08); }
+  100% { transform: translate(0px, 0px) scale(1); }
+}
+
+@keyframes blob-drift-reverse {
+  0% { transform: translate(0px, 0px) scale(1); }
+  50% { transform: translate(-28px, -20px) scale(1.06); }
+  100% { transform: translate(0px, 0px) scale(1); }
+}
+
+@keyframes edge-flow {
+  0% { stroke-dashoffset: 0; }
+  100% { stroke-dashoffset: -20; }
+}
+
+@keyframes port-breathe {
+  0%, 100% { transform: scale(1); opacity: 0.65; }
+  50% { transform: scale(1.35); opacity: 1; }
+}
+
+.animate-blob-drift {
+  animation: blob-drift 26s ease-in-out infinite;
+}
+
+.animate-blob-drift-reverse {
+  animation: blob-drift-reverse 28s ease-in-out infinite;
+}
+
+.animate-edge-flow {
+  animation: edge-flow 1.4s linear infinite;
+}
+
+.animate-port-breathe {
+  animation: port-breathe 2.4s ease-in-out infinite;
+}
+
+/* =========================================================================
+   SHILPI CODING CHAT MINIMALIST ANIMATIONS
+   ========================================================================= */
+
+@keyframes shilpi-orbit {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes shilpi-sweep {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@keyframes shilpi-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.shilpi-spin-ring {
+  animation: shilpi-orbit 0.85s linear infinite;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.shilpi-sweep-bar {
+  width: 100%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(91, 70, 232, 0.25) 25%,
+    var(--brand) 50%,
+    rgba(91, 70, 232, 0.25) 75%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: shilpi-sweep 1.6s linear infinite;
+}
+
+.shilpi-working-text {
+  background: linear-gradient(
+    90deg,
+    var(--ink-2) 0%,
+    var(--brand) 50%,
+    var(--ink-2) 100%
+  );
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shilpi-shimmer 2.2s linear infinite;
+}
+
+@keyframes shilpi-dot-pulse {
+  0%, 100% { opacity: 0.28; transform: scale(0.86); }
+  50% { opacity: 1; transform: scale(1); }
+}
+
+.shilpi-grid-dot-1 { animation: shilpi-dot-pulse 1.2s ease-in-out infinite 0s; }
+.shilpi-grid-dot-2 { animation: shilpi-dot-pulse 1.2s ease-in-out infinite 0.2s; }
+.shilpi-grid-dot-3 { animation: shilpi-dot-pulse 1.2s ease-in-out infinite 0.4s; }
+.shilpi-grid-dot-4 { animation: shilpi-dot-pulse 1.2s ease-in-out infinite 0.6s; }

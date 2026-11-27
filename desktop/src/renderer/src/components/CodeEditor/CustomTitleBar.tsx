@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
     Minus,
     Maximize2,
@@ -114,13 +115,14 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
 
     // Breadcrumb path computation
     const breadcrumbs = React.useMemo(() => {
-        if (!activeFilePath) return [projectName || 'Workspace'];
+        const base = projectName || 'Workspace';
+        if (!activeFilePath) return [base];
         const clean = activeFilePath.replace(/\\/g, '/');
         const parts = clean.split('/').filter(Boolean);
         if (parts.length > 3) {
-            return [projectName, '…', parts[parts.length - 2], parts[parts.length - 1]];
+            return [base, '…', parts[parts.length - 2], parts[parts.length - 1]];
         }
-        return [projectName, ...parts.slice(-2)];
+        return [base, ...parts.slice(-2)];
     }, [projectName, activeFilePath]);
 
     const unreadCount = notifications.filter(n => !n.read).length;
@@ -148,7 +150,7 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
                         </div>
                         <div className="flex items-baseline gap-1">
                             <span className="font-serif text-[17px] font-normal text-[#16151f] dark:text-[#f3f2f8] tracking-tight">
-                                Neural
+                                Sutra
                             </span>
                             <span className="font-['Geist'] text-xs font-semibold text-[#5838d6] dark:text-[#a78bfa]">
                                 Code
@@ -417,14 +419,6 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
                         )}
                     </div>
 
-                    {/* Avatar */}
-                    <div className="relative">
-                        <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-[#5838d6]/20 to-[#7c5cff]/30 text-[#5838d6] dark:text-[#a78bfa] font-semibold text-[10px] flex items-center justify-center border border-[#7c5cff]/30">
-                            NC
-                        </div>
-                        <div className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#0f9d74] border border-white dark:border-[#0c0b14]" />
-                    </div>
-
                     <div className="w-px h-4 bg-[rgba(22,21,40,0.12)] dark:bg-[rgba(255,255,255,0.12)] mx-1" />
 
                     {/* Window Controls: 38x30px buttons */}
@@ -456,8 +450,8 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
             </header>
 
             {/* Close Confirmation Modal */}
-            {showCloseConfirm && (
-                <div className="fixed inset-0 z-[100] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
+            {showCloseConfirm && (typeof document !== 'undefined' ? createPortal(
+                <div className="fixed inset-0 z-[99999] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
                     <div className="w-full max-w-[380px] rounded-2xl bg-white/95 dark:bg-[#141320]/95 backdrop-blur-xl border border-[rgba(22,21,40,0.12)] dark:border-[rgba(255,255,255,0.10)] p-6 shadow-2xl animate-in zoom-in-95">
                         <div className="flex items-center gap-3 text-[#d97706] mb-3">
                             <div className="p-2 rounded-xl bg-[#d97706]/10">
@@ -488,8 +482,9 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
                             </button>
                         </div>
                     </div>
-                </div>
-            )}
+                </div>,
+                document.body
+            ) : null)}
         </>
     );
 };

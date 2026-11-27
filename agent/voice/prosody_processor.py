@@ -59,13 +59,9 @@ class ProsodyProcessor:
         # Add ellipses for conscious pauses if emotion allows
         # For concerned/calm/thinking/apologetic, we add more breathing room.
         if emotion_settings and emotion_settings.pauses:
-            # Replace commas with ellipsis for longer pause feeling
-            # But don't overdo it - only for long phrases
-            processed_text = processed_text.replace(", ", "... ")
-            
-            # Add explicit pause markers for the TTS engine to interpret if needed
-            # For now, we rely on the text representation "..." or "—"
-            processed_text = processed_text.replace("—", " — ")
+            # Convert semicolons/em-dashes into clean clause pauses while keeping natural flow
+            processed_text = processed_text.replace("; ", ", ").replace(": ", ", ")
+            processed_text = processed_text.replace("—", ", ").replace(" – ", ", ")
 
         # 3. Collapse multiple spaces
         processed_text = re.sub(r'\s+', ' ', processed_text).strip()

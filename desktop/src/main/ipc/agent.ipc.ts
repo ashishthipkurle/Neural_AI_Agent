@@ -53,5 +53,21 @@ export function registerAgentHandlers(ipcMain: IpcMain, mainWindow: BrowserWindo
     })
 
     ipcMain.removeAllListeners('agent:cancel')
-    ipcMain.on('agent:cancel', () => { /* Handled on backend if needed */ })
+    ipcMain.on('agent:cancel', () => {
+        const stopReq = request(
+            {
+                hostname: '127.0.0.1',
+                port: 8000,
+                path: '/api/stop',
+                method: 'POST',
+            },
+            (res) => {
+                res.resume();
+            }
+        );
+        stopReq.on('error', (err) => {
+            console.warn('Cancel stop request failed:', err?.message || err);
+        });
+        stopReq.end();
+    })
 }

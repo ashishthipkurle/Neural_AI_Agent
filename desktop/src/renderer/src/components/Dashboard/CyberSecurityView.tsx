@@ -6,7 +6,7 @@ import remarkGfm from 'remark-gfm';
 import {
     X, ShieldAlert, Terminal, Send, ChevronRight, Globe, Wifi, Smartphone,
     MapPin, MessageCircle, Monitor, Server, Key, Bug, Radio, Search,
-    Skull, Zap, Lock, Database, Eye
+    Skull, Zap, Lock, Database, Eye, Square
 } from 'lucide-react';
 
 interface Message {
@@ -17,6 +17,7 @@ interface Message {
 
 interface CyberSecurityViewProps {
     onClose: () => void;
+    isSidebarCollapsed?: boolean;
 }
 
 // ── Quick Ops Categories ──
@@ -96,7 +97,7 @@ const QUICK_OPS = [
     },
 ];
 
-export default function CyberSecurityView({ onClose }: CyberSecurityViewProps) {
+export default function CyberSecurityView({ onClose, isSidebarCollapsed = false }: CyberSecurityViewProps) {
     const {
         messages, setMessages,
         psOutput, setPsOutput,
@@ -385,18 +386,18 @@ export default function CyberSecurityView({ onClose }: CyberSecurityViewProps) {
 
     // ── Markdown Renderer ──
     const renderPhantom = (content: string) => (
-        <div className="text-[13px] leading-relaxed text-[#ccc]">
+        <div className="text-xs leading-relaxed text-[#16151f]">
             <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
-                h1: ({ children }) => <h1 className="text-base font-bold text-white mt-3 mb-1">{children}</h1>,
-                h2: ({ children }) => <h2 className="text-sm font-bold text-white mt-3 mb-1">{children}</h2>,
-                h3: ({ children }) => <h3 className="text-sm font-semibold text-gray-200 mt-2 mb-1">{children}</h3>,
-                p: ({ children }) => <p className="mb-2">{children}</p>,
-                ul: ({ children }) => <ul className="list-disc list-inside mb-2 space-y-0.5 pl-2">{children}</ul>,
-                ol: ({ children }) => <ol className="list-decimal list-inside mb-2 space-y-0.5 pl-2">{children}</ol>,
-                li: ({ children }) => <li className="text-gray-300">{children}</li>,
-                strong: ({ children }) => <strong className="font-bold text-white">{children}</strong>,
-                em: ({ children }) => <em className="italic text-gray-400">{children}</em>,
-                a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:underline">{children}</a>,
+                h1: ({ children }) => <h1 className="text-sm font-bold text-[#16151f] mt-2 mb-1">{children}</h1>,
+                h2: ({ children }) => <h2 className="text-xs font-bold text-[#16151f] mt-2 mb-1">{children}</h2>,
+                h3: ({ children }) => <h3 className="text-xs font-semibold text-[#16151f] mt-1.5 mb-1">{children}</h3>,
+                p: ({ children }) => <p className="mb-2 leading-relaxed text-[#16151f]/90">{children}</p>,
+                ul: ({ children }) => <ul className="list-disc list-inside mb-2 space-y-0.5 pl-2 text-[#16151f]/80">{children}</ul>,
+                ol: ({ children }) => <ol className="list-decimal list-inside mb-2 space-y-0.5 pl-2 text-[#16151f]/80">{children}</ol>,
+                li: ({ children }) => <li className="text-[#16151f]/80">{children}</li>,
+                strong: ({ children }) => <strong className="font-semibold text-[#16151f]">{children}</strong>,
+                em: ({ children }) => <em className="italic text-[#6d6b80]">{children}</em>,
+                a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">{children}</a>,
                 code: ({ className, children, ...props }) => {
                     const langMatch = className?.match(/language-(\w+)/);
                     if (langMatch) {
@@ -404,54 +405,95 @@ export default function CyberSecurityView({ onClose }: CyberSecurityViewProps) {
                         const codeStr = String(children).replace(/\n$/, '');
                         const isShellLang = ['bash', 'sh', 'shell', 'zsh', 'powershell', 'ps', 'ps1', 'cmd', 'bat', 'python', 'py'].includes(lang.toLowerCase());
                         return (
-                            <div className="my-2 rounded-lg overflow-hidden border border-[#333] bg-[#0a0a0a]">
-                                <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-gray-500 border-b border-[#222] bg-[#111] flex justify-between items-center">
-                                    <span>{lang}</span>
+                            <div className="my-2 rounded-xl overflow-hidden border border-[#232738] bg-[#0c0d14] shadow-sm">
+                                <div className="px-3 py-1.5 text-[10px] uppercase tracking-wider text-gray-400 border-b border-[#1f2230] bg-[#12141f] flex justify-between items-center">
+                                    <span className="font-mono text-gray-300">{lang}</span>
                                     <div className="flex gap-2">
-                                        <button onClick={() => navigator.clipboard.writeText(codeStr)} className="text-gray-500 hover:text-white transition-colors">COPY</button>
+                                        <button onClick={() => navigator.clipboard.writeText(codeStr)} className="text-gray-400 hover:text-white transition-colors">COPY</button>
                                         {isShellLang && (
                                             <button onClick={() => executeCodeBlock(codeStr, lang)}
-                                                className="text-emerald-600 hover:text-emerald-400 transition-colors font-bold flex items-center gap-1">
+                                                className="text-emerald-400 hover:text-emerald-300 transition-colors font-bold flex items-center gap-1">
                                                 <Zap size={10} /> RUN
                                             </button>
                                         )}
                                     </div>
                                 </div>
-                                <pre className="p-3 overflow-x-auto text-xs"><code className="text-green-400 font-mono" {...props}>{children}</code></pre>
+                                <pre className="p-3 overflow-x-auto text-xs"><code className="text-emerald-400 font-mono" {...props}>{children}</code></pre>
                             </div>
                         );
                     }
-                    return <code className="px-1 py-0.5 rounded bg-[#222] text-orange-300 text-xs font-mono" {...props}>{children}</code>;
+                    return <code className="px-1.5 py-0.5 rounded bg-black/[0.04] border border-[rgba(22,21,40,0.08)] text-[#16151f] text-xs font-mono font-medium" {...props}>{children}</code>;
                 },
                 pre: ({ children }) => <>{children}</>,
-                table: ({ children }) => <div className="my-2 overflow-x-auto rounded border border-[#333]"><table className="w-full text-xs">{children}</table></div>,
-                thead: ({ children }) => <thead className="bg-[#111] text-gray-300">{children}</thead>,
-                th: ({ children }) => <th className="px-2 py-1 text-left font-medium border-b border-[#333]">{children}</th>,
-                td: ({ children }) => <td className="px-2 py-1 border-b border-[#1a1a1a] text-gray-400">{children}</td>,
-                blockquote: ({ children }) => <blockquote className="border-l-2 border-gray-600 pl-3 my-2 text-gray-400 italic">{children}</blockquote>,
-                hr: () => <hr className="my-3 border-[#333]" />,
+                table: ({ children }) => <div className="my-2 overflow-x-auto rounded-xl border border-[rgba(22,21,40,0.1)]"><table className="w-full text-xs">{children}</table></div>,
+                thead: ({ children }) => <thead className="bg-black/[0.03] text-[#16151f] font-semibold">{children}</thead>,
+                th: ({ children }) => <th className="px-2.5 py-1.5 text-left font-medium border-b border-[rgba(22,21,40,0.08)]">{children}</th>,
+                td: ({ children }) => <td className="px-2.5 py-1.5 border-b border-[rgba(22,21,40,0.06)] text-[#6d6b80]">{children}</td>,
+                blockquote: ({ children }) => <blockquote className="border-l-2 border-[rgba(22,21,40,0.2)] pl-3 my-2 text-[#6d6b80] italic">{children}</blockquote>,
+                hr: () => <hr className="my-3 border-[rgba(22,21,40,0.08)]" />,
             }}>{content}</ReactMarkdown>
         </div>
     );
 
     return (
         <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[999] bg-[#000] flex flex-col overflow-hidden text-[#e0e0e0] font-sans">
+            className={`fixed top-[64px] bottom-4 right-4 z-[30] bg-[#f5f6fb] flex flex-col overflow-hidden text-[#16151f] font-sans rounded-[22px] border border-[rgba(22,21,40,0.08)] shadow-glass transition-all duration-300 ${
+                isSidebarCollapsed ? 'left-4 md:left-[84px]' : 'left-4 md:left-[296px]'
+            }`}
+            style={{
+                backgroundImage: 'radial-gradient(110% 80% at 30% 0%, #ffffff 0%, #eceef6 70%)'
+            }}>
 
             {/* ═══ TOP BAR ═══ */}
-            <div className="flex items-center justify-between px-4 py-2 border-b border-[#222] bg-[#0a0a0a] shrink-0">
+            <div className="flex items-center justify-between px-5 py-3 border-b border-[rgba(22,21,40,0.08)] bg-white/70 backdrop-blur-md shrink-0">
                 <div className="flex items-center gap-3">
-                    <ShieldAlert size={16} className="text-red-500" />
-                    <span className="text-sm font-bold tracking-wider text-white">PHANTOM OPS COMMAND</span>
-                    <div className="h-4 w-px bg-white/10" />
-                    <span className="text-[10px] px-2 py-0.5 rounded border border-[#333] bg-[#111] text-gray-400">OPSEC: SECURE</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded border border-[#333] bg-[#111] text-gray-400">MODE: OFFENSIVE</span>
-                    {isProcessing && <span className="text-[10px] px-2 py-0.5 rounded border border-red-500/30 bg-red-900/20 text-red-400 animate-pulse">● EXECUTING</span>}
+                    <div className="w-8 h-8 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center justify-center text-red-500">
+                        <ShieldAlert size={16} />
+                    </div>
+                    <div>
+                        <div className="text-sm font-semibold tracking-wide text-[#16151f] font-['Space_Grotesk']">
+                            VAJRA CYBER COMMAND
+                        </div>
+                        <div className="text-[10px] text-[#6d6b80]">
+                            Cybersecurity offensive operations & terminal command executor
+                        </div>
+                    </div>
+                    <div className="h-4 w-px bg-[rgba(22,21,40,0.1)] mx-1" />
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full border border-red-500/20 bg-red-500/10 text-red-600 font-mono font-medium">
+                        OPSEC: SECURE
+                    </span>
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full border border-amber-500/20 bg-amber-500/10 text-amber-700 font-mono font-medium">
+                        MODE: OFFENSIVE
+                    </span>
+                    {isProcessing && (
+                        <span className="text-[10px] px-2.5 py-0.5 rounded-full border border-red-500/30 bg-red-50 text-red-600 font-mono animate-pulse flex items-center gap-1.5">
+                            <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping" />
+                            EXECUTING
+                        </span>
+                    )}
                 </div>
                 <div className="flex items-center gap-2">
-                    {isProcessing && <button onClick={() => abortRef.current?.abort()} className="text-[10px] px-3 py-1 rounded border border-red-500/30 bg-red-900/20 text-red-400 hover:bg-red-900/40">ABORT</button>}
-                    <button onClick={clearMessages} className="text-[10px] px-3 py-1 rounded border border-[#333] text-gray-500 hover:text-white hover:border-[#555] transition-colors">CLEAR</button>
-                    <button onClick={onClose} className="p-1.5 rounded-lg border border-[#333] text-gray-500 hover:text-red-400 hover:border-red-500/30 transition-colors"><X size={14} /></button>
+                    {isProcessing && (
+                        <button
+                            onClick={() => abortRef.current?.abort()}
+                            className="text-xs px-3 py-1.5 rounded-xl border border-red-300 bg-red-50 text-red-600 hover:bg-red-100 font-medium transition-colors"
+                        >
+                            Abort
+                        </button>
+                    )}
+                    <button
+                        onClick={clearMessages}
+                        className="text-xs px-3 py-1.5 rounded-xl border border-[rgba(22,21,40,0.1)] bg-white/80 text-[#6d6b80] hover:text-[#16151f] hover:bg-white font-medium transition-colors shadow-xs"
+                    >
+                        Clear
+                    </button>
+                    <button
+                        onClick={onClose}
+                        className="p-1.5 rounded-xl border border-[rgba(22,21,40,0.1)] text-[#6d6b80] hover:text-red-600 hover:bg-red-50 hover:border-red-200 transition-colors"
+                        title="Close view"
+                    >
+                        <X size={15} />
+                    </button>
                 </div>
             </div>
 
@@ -459,24 +501,36 @@ export default function CyberSecurityView({ onClose }: CyberSecurityViewProps) {
             <div className="flex-1 flex min-h-0 overflow-hidden">
 
                 {/* LEFT — Quick Ops */}
-                <div style={{ width: sidebarW }} className="border-r border-[#222] bg-[#080808] flex flex-col shrink-0 overflow-hidden">
-                    <div className="px-3 py-2 text-[10px] tracking-[0.15em] text-gray-500 border-b border-[#222] font-bold">QUICK OPS</div>
-                    <div className="flex-1 overflow-y-auto custom-scrollbar">
+                <div style={{ width: sidebarW }} className="border-r border-[rgba(22,21,40,0.08)] bg-white/50 backdrop-blur-md flex flex-col shrink-0 overflow-hidden">
+                    <div className="px-4 py-2.5 text-[10px] tracking-[0.12em] text-[#6d6b80] border-b border-[rgba(22,21,40,0.08)] font-bold uppercase flex items-center justify-between">
+                        <span>Quick Ops</span>
+                        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-black/[0.04] text-[#6d6b80]">
+                            {QUICK_OPS.length} modules
+                        </span>
+                    </div>
+                    <div className="flex-1 overflow-y-auto p-2 space-y-1 custom-scrollbar">
                         {QUICK_OPS.map(cat => (
-                            <div key={cat.category}>
+                            <div key={cat.category} className="rounded-xl overflow-hidden border border-transparent">
                                 <button
                                     onClick={() => setExpandedCat(expandedCat === cat.category ? null : cat.category)}
-                                    className={`w-full text-left px-3 py-2.5 text-[11px] font-bold tracking-wider flex items-center gap-2 border-b border-[#1a1a1a] transition-colors ${expandedCat === cat.category ? 'bg-[#111] text-white' : 'text-gray-500 hover:bg-[#0d0d0d] hover:text-gray-300'}`}
+                                    className={`w-full text-left px-3 py-2 rounded-xl text-xs font-medium tracking-wide flex items-center gap-2 transition-all ${
+                                        expandedCat === cat.category
+                                            ? 'bg-black/[0.05] text-[#16151f] font-semibold shadow-xs'
+                                            : 'text-[#16151f]/80 hover:bg-white/80 hover:text-[#16151f]'
+                                    }`}
                                 >
-                                    {cat.icon}
-                                    <span className="flex-1">{cat.category}</span>
-                                    <ChevronRight size={12} className={`transition-transform ${expandedCat === cat.category ? 'rotate-90' : ''}`} />
+                                    <span className={expandedCat === cat.category ? 'text-[#16151f]' : 'text-[#6d6b80]'}>
+                                        {cat.icon}
+                                    </span>
+                                    <span className="flex-1 text-[11px] font-semibold">{cat.category}</span>
+                                    <ChevronRight size={13} className={`text-[#6d6b80] transition-transform ${expandedCat === cat.category ? 'rotate-90 text-[#16151f]' : ''}`} />
                                 </button>
                                 {expandedCat === cat.category && (
-                                    <div className="bg-[#060606]">
+                                    <div className="mt-1 space-y-0.5 pl-4 border-l border-[rgba(22,21,40,0.1)] ml-3.5 my-1">
                                         {cat.actions.map((a, i) => (
                                             <button key={i} onClick={() => sendCommand(a.cmd)} disabled={isProcessing}
-                                                className="w-full text-left px-5 py-2 text-[11px] text-gray-400 hover:bg-[#111] hover:text-white border-b border-[#111] transition-colors disabled:opacity-30 truncate">
+                                                className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-[#6d6b80] hover:text-[#16151f] hover:bg-white/90 transition-all disabled:opacity-40 truncate"
+                                                title={a.cmd}>
                                                 {a.label}
                                             </button>
                                         ))}
@@ -488,28 +542,29 @@ export default function CyberSecurityView({ onClose }: CyberSecurityViewProps) {
                 </div>
 
                 {/* DRAG HANDLE: Sidebar ↔ Chat */}
-                <div className="w-1 cursor-col-resize bg-[#222] hover:bg-[#555] active:bg-[#666] transition-colors shrink-0"
+                <div className="w-1.5 cursor-col-resize bg-black/[0.03] hover:bg-[rgba(22,21,40,0.12)] active:bg-[rgba(22,21,40,0.22)] transition-colors shrink-0"
                     onMouseDown={() => startDrag((e) => setSidebarW(w => Math.max(160, Math.min(400, e.clientX))))} />
 
                 {/* CENTER — PHANTOM Chat */}
-                <div className="flex-1 flex flex-col min-w-0 min-h-0">
-                    <div className="px-4 py-2 border-b border-[#222] bg-[#0a0a0a] flex items-center gap-2 shrink-0">
-                        <ShieldAlert size={13} className="text-red-500" />
-                        <span className="text-xs font-bold tracking-wider text-white">PHANTOM AGENT</span>
-                        <span className="text-[10px] text-gray-600 ml-auto">All queries routed through PHANTOM persona</span>
+                <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-white/40">
+                    <div className="px-4 py-2 border-b border-[rgba(22,21,40,0.08)] bg-white/60 backdrop-blur-md flex items-center gap-2 shrink-0">
+                        <ShieldAlert size={13} className="text-[#16151f]" />
+                        <span className="text-xs font-semibold tracking-wide text-[#16151f]">PHANTOM AGENT</span>
+                        <span className="text-[10px] text-[#6d6b80] ml-auto">All queries routed through PHANTOM persona</span>
                     </div>
 
-                    <div ref={termRef} className="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar bg-[#050505]">
+                    <div ref={termRef} className="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar">
                         {messages.map(msg => (
                             <div key={msg.id}>
                                 {msg.role === 'user' ? (
-                                    <div className="flex items-start gap-2 text-sm">
-                                        <span className="text-gray-500 font-mono text-xs shrink-0 mt-0.5">YOU ›</span>
-                                        <span className="text-white">{msg.content}</span>
+                                    <div className="flex justify-end">
+                                        <div className="max-w-[85%] rounded-2xl px-4 py-2.5 bg-[#16151f] text-white text-xs leading-relaxed shadow-sm">
+                                            {msg.content}
+                                        </div>
                                     </div>
                                 ) : msg.role === 'system' ? (
                                     msg.id.startsWith('exec-') ? (
-                                        <div className="bg-[#080808] border border-emerald-900/30 rounded-lg p-4">
+                                        <div className="rounded-2xl p-4 bg-[#0c0d14] border border-emerald-900/30 shadow-sm text-white">
                                             <div className="flex items-center gap-2 mb-2 pb-2 border-b border-emerald-900/20">
                                                 <Zap size={12} className="text-emerald-400" />
                                                 <span className="text-[10px] tracking-widest font-bold text-emerald-400">TERMINAL OUTPUT</span>
@@ -517,79 +572,119 @@ export default function CyberSecurityView({ onClose }: CyberSecurityViewProps) {
                                             {renderPhantom(msg.content)}
                                         </div>
                                     ) : msg.id.startsWith('fail-') ? (
-                                        <div className="bg-[#0a0505] border border-red-900/30 rounded-lg px-4 py-2 flex items-center gap-2">
-                                            <Bug size={12} className="text-red-400 shrink-0" />
-                                            <span className="text-xs text-red-400">{msg.content.replace(/\*\*/g, '')}</span>
+                                        <div className="rounded-xl px-4 py-2.5 bg-rose-50 border border-rose-200 flex items-center gap-2 text-rose-700 text-xs shadow-xs">
+                                            <Bug size={14} className="text-rose-500 shrink-0" />
+                                            <span>{msg.content.replace(/\*\*/g, '')}</span>
                                         </div>
                                     ) : msg.content.includes('🔄') ? (
-                                        <div className="text-xs text-amber-500 animate-pulse flex items-center gap-2 py-1">
+                                        <div className="text-xs text-amber-600 animate-pulse flex items-center gap-2 py-1 font-medium">
                                             <div className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
                                             {msg.content}
                                         </div>
                                     ) : msg.content.includes('⏳') ? (
-                                        <div className="text-xs text-amber-500 animate-pulse">{msg.content}</div>
+                                        <div className="text-xs text-amber-600 animate-pulse font-medium">{msg.content}</div>
                                     ) : (
-                                        <div className="text-xs text-gray-500">{msg.content}</div>
+                                        <div className="text-xs text-[#6d6b80] italic">{msg.content}</div>
                                     )
                                 ) : (
-                                    <div className="bg-[#0a0a0a] border border-[#222] rounded-lg p-4">
-                                        <div className="flex items-center gap-2 mb-2 pb-2 border-b border-[#1a1a1a]">
-                                            <ShieldAlert size={12} className="text-red-500" />
-                                            <span className="text-[10px] tracking-widest font-bold text-red-500">PHANTOM</span>
+                                    <div className="flex justify-start">
+                                        <div className="max-w-[90%] rounded-2xl p-4 bg-white/95 border border-[rgba(22,21,40,0.08)] shadow-sm text-xs leading-relaxed text-[#16151f]">
+                                            <div className="flex items-center gap-2 mb-2 pb-1.5 border-b border-[rgba(22,21,40,0.06)]">
+                                                <ShieldAlert size={13} className="text-[#16151f]" />
+                                                <span className="text-[10px] tracking-widest font-bold text-[#16151f] uppercase">PHANTOM</span>
+                                            </div>
+                                            {renderPhantom(msg.content)}
                                         </div>
-                                        {renderPhantom(msg.content)}
                                     </div>
                                 )}
                             </div>
                         ))}
                     </div>
 
-                    {/* Command Input */}
-                    <form onSubmit={e => { e.preventDefault(); sendCommand(input); }}
-                        className="border-t border-[#222] bg-[#0a0a0a] px-4 py-4 flex items-center gap-3 shrink-0">
-                        <span className="text-gray-500 text-sm font-mono shrink-0">PHANTOM ›</span>
-                        <input ref={inputRef} value={input} onChange={e => setInput(e.target.value)} onKeyDown={handleKeyDown}
-                            disabled={isProcessing} autoComplete="off" spellCheck={false}
-                            className="flex-1 bg-[#111] border border-[#333] rounded-lg px-4 py-3 text-sm text-white placeholder:text-gray-600 outline-none focus:border-[#555] disabled:opacity-40 transition-colors"
-                            placeholder={isProcessing ? 'Executing... (Ctrl+C to abort)' : 'Ask PHANTOM anything... hack wifi, exploit website, generate payload...'} />
-                        <button type="submit" disabled={!input.trim() || isProcessing}
-                            className="px-5 py-3 rounded-lg bg-[#222] border border-[#333] text-white hover:bg-[#333] disabled:opacity-20 transition-colors flex items-center gap-2 text-sm font-medium">
-                            <Send size={14} /> EXEC
-                        </button>
-                    </form>
+                    {/* Command Input Composer */}
+                    <div className="border-t border-[rgba(22,21,40,0.06)] bg-white/70 backdrop-blur-md px-4 py-3 shrink-0">
+                        <form onSubmit={e => { e.preventDefault(); sendCommand(input); }}
+                            className="relative flex items-center w-full px-2.5 py-1.5 rounded-full bg-white/95 border border-[rgba(22,21,40,0.1)] shadow-[0_2px_12px_-2px_rgba(22,21,40,0.06)] focus-within:border-[rgba(22,21,40,0.25)] focus-within:shadow-[0_4px_20px_-2px_rgba(22,21,40,0.1)] transition-all">
+                            
+                            {/* Terminal Tag */}
+                            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/[0.04] text-[#16151f] text-[11px] font-mono font-semibold tracking-tight shrink-0 select-none mr-1">
+                                <Terminal size={12} className="text-[#6d6b80]" />
+                                <span>PHANTOM</span>
+                            </div>
+
+                            {/* Input Field */}
+                            <input
+                                ref={inputRef}
+                                value={input}
+                                onChange={e => setInput(e.target.value)}
+                                onKeyDown={handleKeyDown}
+                                disabled={isProcessing}
+                                autoComplete="off"
+                                spellCheck={false}
+                                className="flex-1 bg-transparent border-0 border-none outline-none focus:outline-none focus:ring-0 px-2 py-1.5 text-xs text-[#16151f] placeholder:text-[#6d6b80]/60 font-sans disabled:cursor-not-allowed"
+                                placeholder={isProcessing ? 'Executing command... (Ctrl+C to abort)' : 'Ask PHANTOM anything... hack wifi, exploit website, generate payload...'}
+                            />
+
+                            {/* Keyboard Hint */}
+                            <span className="hidden sm:inline-block text-[10px] text-[#a29eb6] font-mono px-2 py-0.5 rounded bg-black/[0.03] mr-1.5 select-none">
+                                Enter ↵
+                            </span>
+
+                            {/* Send / Stop Action Button */}
+                            {isProcessing ? (
+                                <button
+                                    type="button"
+                                    onClick={() => abortRef.current?.abort()}
+                                    className="w-8 h-8 rounded-full bg-rose-500 hover:bg-rose-600 text-white flex items-center justify-center transition-all active:scale-95 shadow-sm shrink-0"
+                                    title="Abort execution (Ctrl+C)"
+                                >
+                                    <Square size={12} fill="currentColor" />
+                                </button>
+                            ) : (
+                                <button
+                                    type="submit"
+                                    disabled={!input.trim()}
+                                    className="w-8 h-8 rounded-full bg-[#16151f] hover:bg-[#2c2a3b] text-white flex items-center justify-center transition-all active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed shadow-sm shrink-0"
+                                    title="Execute command"
+                                >
+                                    <Send size={13} className="translate-x-[0.5px]" />
+                                </button>
+                            )}
+                        </form>
+                    </div>
                 </div>
 
                 {/* DRAG HANDLE: Chat ↔ Terminals */}
-                <div className="w-1 cursor-col-resize bg-[#222] hover:bg-[#555] active:bg-[#666] transition-colors shrink-0"
+                <div className="w-1.5 cursor-col-resize bg-black/[0.03] hover:bg-[rgba(22,21,40,0.12)] active:bg-[rgba(22,21,40,0.22)] transition-colors shrink-0"
                     onMouseDown={() => startDrag((e) => setTerminalW(w => Math.max(250, Math.min(600, window.innerWidth - e.clientX))))} />
 
                 {/* RIGHT — Terminals Stacked */}
-                <div style={{ width: terminalW }} className="flex flex-col shrink-0">
+                <div style={{ width: terminalW }} className="flex flex-col shrink-0 border-l border-[rgba(22,21,40,0.08)]">
 
                     {/* PowerShell Terminal */}
-                    <div style={{ height: `${termSplitPct}%` }} className="flex flex-col border-b border-[#222] min-h-0">
-                        <div className="px-3 py-2 border-b border-[#222] bg-[#0a0a0a] flex items-center gap-2 shrink-0">
-                            <Terminal size={13} className="text-blue-400" />
-                            <span className="text-[11px] font-bold tracking-wider text-white">POWERSHELL</span>
-                            <div className="w-1.5 h-1.5 rounded-full bg-blue-400 ml-1" />
-                            <button onClick={() => setPsOutput(['Windows PowerShell', ''])} className="ml-auto text-[10px] text-gray-600 hover:text-white transition-colors">Clear</button>
+                    <div style={{ height: `${termSplitPct}%` }} className="flex flex-col border-b border-[rgba(22,21,40,0.08)] min-h-0 bg-[#0c0d14]">
+                        <div className="px-3.5 py-2 border-b border-[#1f2230] bg-[#12141f] flex items-center gap-2 shrink-0">
+                            <Terminal size={13} className="text-sky-400" />
+                            <span className="text-[11px] font-bold tracking-wider text-gray-200">POWERSHELL</span>
+                            <div className="w-1.5 h-1.5 rounded-full bg-sky-400 ml-1" />
+                            <button onClick={() => setPsOutput(['Windows PowerShell', ''])} className="ml-auto text-[10px] text-gray-400 hover:text-white transition-colors">Clear</button>
                         </div>
-                        <div ref={psRef} className="flex-1 overflow-y-auto p-2 font-mono text-xs custom-scrollbar bg-[#050505]">
+                        <div ref={psRef} className="flex-1 overflow-y-auto p-3 font-mono text-xs custom-scrollbar bg-[#0c0d14] text-gray-200">
                             {psOutput.map((line, i) => (
-                                <div key={i} className={`whitespace-pre-wrap ${line.startsWith('PS') ? 'text-blue-300' : line.startsWith('[exit') ? 'text-red-400' : line.startsWith('Error') ? 'text-red-400' : 'text-gray-300'}`}>{line}</div>
+                                <div key={i} className={`whitespace-pre-wrap ${line.startsWith('PS') ? 'text-sky-300 font-semibold' : line.startsWith('[exit') ? 'text-rose-400' : line.startsWith('Error') ? 'text-rose-400' : 'text-gray-300'}`}>{line}</div>
                             ))}
                         </div>
                         <form onSubmit={e => { e.preventDefault(); runPsCmd(psInput); }}
-                            className="border-t border-[#222] bg-[#050505] px-3 py-1.5 flex items-center gap-1 shrink-0">
-                            <span className="text-blue-400 text-xs font-mono">PS&gt;</span>
+                            className="border-t border-[#1f2230] bg-[#0c0d14] px-3.5 py-2 flex items-center gap-1.5 shrink-0">
+                            <span className="text-sky-400 text-xs font-mono font-bold">PS&gt;</span>
                             <input value={psInput} onChange={e => setPsInput(e.target.value)}
-                                className="flex-1 bg-transparent text-xs text-white outline-none font-mono caret-blue-400"
+                                className="flex-1 bg-transparent text-xs text-white outline-none font-mono caret-sky-400"
                                 autoComplete="off" spellCheck={false} autoFocus />
                         </form>
                     </div>
 
                     {/* DRAG HANDLE: PowerShell ↔ Bash */}
-                    <div className="h-1 cursor-row-resize bg-[#222] hover:bg-[#555] active:bg-[#666] transition-colors shrink-0"
+                    <div className="h-1.5 cursor-row-resize bg-black/[0.04] hover:bg-[rgba(22,21,40,0.12)] active:bg-[rgba(22,21,40,0.22)] transition-colors shrink-0"
                         onMouseDown={(e) => {
                             const startY = e.clientY;
                             const startPct = termSplitPct;
@@ -608,23 +703,23 @@ export default function CyberSecurityView({ onClose }: CyberSecurityViewProps) {
                         }} />
 
                     {/* Bash Terminal */}
-                    <div style={{ height: `${100 - termSplitPct}%` }} className="flex flex-col min-h-0">
-                        <div className="px-3 py-2 border-b border-[#222] bg-[#0a0a0a] flex items-center gap-2 shrink-0">
-                            <Terminal size={13} className="text-green-400" />
-                            <span className="text-[11px] font-bold tracking-wider text-white">BASH</span>
-                            <div className="w-1.5 h-1.5 rounded-full bg-green-400 ml-1" />
-                            <button onClick={() => setBashOutput(['GNU bash', ''])} className="ml-auto text-[10px] text-gray-600 hover:text-white transition-colors">Clear</button>
+                    <div style={{ height: `${100 - termSplitPct}%` }} className="flex flex-col min-h-0 bg-[#0c0d14]">
+                        <div className="px-3.5 py-2 border-b border-[#1f2230] bg-[#12141f] flex items-center gap-2 shrink-0">
+                            <Terminal size={13} className="text-emerald-400" />
+                            <span className="text-[11px] font-bold tracking-wider text-gray-200">BASH</span>
+                            <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 ml-1" />
+                            <button onClick={() => setBashOutput(['GNU bash', ''])} className="ml-auto text-[10px] text-gray-400 hover:text-white transition-colors">Clear</button>
                         </div>
-                        <div ref={bashRef} className="flex-1 overflow-y-auto p-2 font-mono text-xs custom-scrollbar bg-[#050505]">
+                        <div ref={bashRef} className="flex-1 overflow-y-auto p-3 font-mono text-xs custom-scrollbar bg-[#0c0d14] text-gray-200">
                             {bashOutput.map((line, i) => (
-                                <div key={i} className={`whitespace-pre-wrap ${line.startsWith('$') ? 'text-green-300' : line.startsWith('[exit') ? 'text-red-400' : line.startsWith('Error') ? 'text-red-400' : 'text-gray-300'}`}>{line}</div>
+                                <div key={i} className={`whitespace-pre-wrap ${line.startsWith('$') ? 'text-emerald-300 font-semibold' : line.startsWith('[exit') ? 'text-rose-400' : line.startsWith('Error') ? 'text-rose-400' : 'text-gray-300'}`}>{line}</div>
                             ))}
                         </div>
                         <form onSubmit={e => { e.preventDefault(); runBashCmd(bashInput); }}
-                            className="border-t border-[#222] bg-[#050505] px-3 py-1.5 flex items-center gap-1 shrink-0">
-                            <span className="text-green-400 text-xs font-mono">$</span>
+                            className="border-t border-[#1f2230] bg-[#0c0d14] px-3.5 py-2 flex items-center gap-1.5 shrink-0">
+                            <span className="text-emerald-400 text-xs font-mono font-bold">$</span>
                             <input value={bashInput} onChange={e => setBashInput(e.target.value)}
-                                className="flex-1 bg-transparent text-xs text-white outline-none font-mono caret-green-400"
+                                className="flex-1 bg-transparent text-xs text-white outline-none font-mono caret-emerald-400"
                                 autoComplete="off" spellCheck={false} />
                         </form>
                     </div>

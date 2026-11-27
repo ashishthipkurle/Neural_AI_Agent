@@ -27,7 +27,8 @@ from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 import re
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import json
@@ -150,16 +151,16 @@ def _auto_route_model(
 
     # If not explicitly configured, try to infer from available_models.
     if not complex_model:
-        # Prefer qwen3-coder as the complex/primary model
+        # Prefer deepseek-coder or qwen as the complex/primary model
         complex_model = _pick_from_available_models(
             available_models,
-            lambda m: "qwen3-coder" in m.lower(),
+            lambda m: "deepseek-coder" in m.lower() or "qwen" in m.lower(),
         )
     if not complex_model:
-        # Fall back to gpt-oss as a strong secondary option
+        # Fall back to other available models
         complex_model = _pick_from_available_models(
             available_models,
-            lambda m: "gpt-oss:120b" in m,
+            lambda m: "cloud" in m.lower() or "phi" in m.lower(),
         )
     if not configured_simple and available_models:
         # Prefer Kimi for "simple" if present.
@@ -265,8 +266,17 @@ async def lifespan(app: FastAPI):
         # Inject WebSocket broadcaster into agent/voice_manager
         # Ensure it's thread-safe as it's called from VoiceManager's worker threads
         loop = asyncio.get_running_loop()
-        def sync_broadcast(event_type, role, text, task_id=None, partial=False):
-            coro = broadcast_event(event_type, role, text, task_id, partial)
+        agent.loop = loop
+        def sync_broadcast(event_type, role="system", text="", task_id=None, partial=False, **kwargs):
+            if isinstance(event_type, dict):
+                evt = event_type
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(manager.broadcast(evt)))
+                return
+            metadata = kwargs.get("metadata")
+            if metadata is None:
+                extra = {k: v for k, v in kwargs.items() if v is not None}
+                metadata = extra if extra else None
+            coro = broadcast_event(event_type, role, text, task_id, partial, metadata=metadata)
             loop.call_soon_threadsafe(lambda: asyncio.create_task(coro))
 
         agent.sync_broadcast = sync_broadcast
@@ -290,7 +300,7 @@ async def lifespan(app: FastAPI):
         
         # Hook into VoiceSession (V2) if available
         if hasattr(agent, '_voice_session') and agent._voice_session:
-            def broadcast_voice_state(state, level, transcript, message, task_id, step):
+            def broadcast_voice_state(state, level=0.0, transcript="", message="", task_id="", step="", spectrum=None):
                 # Broadcast custom voice state to websocket
                 event = {
                     "type": "voice_state",
@@ -302,6 +312,8 @@ async def lifespan(app: FastAPI):
                     "step": step,
                     "timestamp": datetime.utcnow().isoformat()
                 }
+                if spectrum is not None:
+                    event["spectrum"] = spectrum
                 # Run threadsafe
                 asyncio.run_coroutine_threadsafe(manager.broadcast(event), loop)
 
@@ -311,8 +323,13 @@ async def lifespan(app: FastAPI):
                 logger.info(f"🎙 Voice Command detected: {command}")
                 # We are in a background thread here, dispatch back to main loop
                 async def run_process():
-                    await broadcast_event("status", "system", "Processing...")
-                    await agent.process_input(command)
+                    try:
+                        await broadcast_event("stt", "user", command)
+                        await broadcast_event("status", "system", "Processing...")
+                        await agent.process_input(command, source="local")
+                    finally:
+                        if agent._voice_session and agent._voice_session.state in ["THINKING", "ACTING"]:
+                            agent._voice_session.set_state("IDLE")
                 asyncio.run_coroutine_threadsafe(run_process(), loop)
                 
             agent._voice_session.on_command_callback = handle_voice_command
@@ -320,6 +337,16 @@ async def lifespan(app: FastAPI):
             # Start the state machine loop thread
             agent._voice_session.start()
             logger.info("🎙 Voice Session (V2) loop started")
+
+        if hasattr(agent, '_voice_manager') and agent._voice_manager:
+            def broadcast_vm_voice_state(state):
+                event = {
+                    "type": "voice_state",
+                    "state": state,
+                    "timestamp": datetime.utcnow().isoformat()
+                }
+                asyncio.run_coroutine_threadsafe(manager.broadcast(event), loop)
+            agent._voice_manager.on_voice_state = broadcast_vm_voice_state
             
             
         logger.info("✅ Agent initialized with Voice-Chat Bridge")
@@ -327,6 +354,28 @@ async def lifespan(app: FastAPI):
         # Start background services (Learning, Tasks, Telegram)
         await agent.start_services()
         logger.info("✅ Background services started")
+
+        # Speak formal startup greeting once services and TTS are online
+        async def _deliver_startup_greeting():
+            try:
+                await asyncio.sleep(1.5)
+                hour = datetime.now().hour
+                period = (
+                    "morning" if 5 <= hour < 12
+                    else "afternoon" if 12 <= hour < 17
+                    else "evening"
+                )
+                greeting = (
+                    f"Good {period}, sir. Indra is online and all systems are operational. "
+                    "How may I assist you?"
+                )
+                await broadcast_event("assistant", "assistant", greeting)
+                if agent and getattr(agent, "_voice_manager", None):
+                    await agent._voice_manager.speak(greeting, suppress_sync=True)
+            except Exception as greet_err:
+                logger.warning(f"Startup greeting failed: {greet_err}")
+
+        asyncio.create_task(_deliver_startup_greeting())
     except Exception as e:
         logger.error(f"❌ Failed to initialize agent: {e}")
         agent = None
@@ -468,10 +517,68 @@ async def toggle_mute(request: MuteRequest):
     if agent is None or agent._voice_manager is None:
         raise HTTPException(status_code=503, detail="Agent or voice manager not initialized")
     
-    agent._voice_manager.set_muted(request.muted)
+    if hasattr(agent._voice_manager, "set_muted"):
+        agent._voice_manager.set_muted(request.muted)
+    else:
+        agent._voice_manager.is_muted = request.muted
     logger.info(f"🎤 Microphone mute toggled: {'MUTED' if request.muted else 'ACTIVE'}")
+    await broadcast_event("status", "system", "Microphone muted" if request.muted else "Microphone active")
     
     return {"muted": request.muted, "status": "success"}
+
+
+@app.post("/api/stop")
+async def stop_agent_speech():
+    """Stop active speech/voice playback and cancel any running task sequence immediately."""
+    if agent:
+        if hasattr(agent, "request_cancel"):
+            agent.request_cancel()
+        if agent._voice_manager:
+            if hasattr(agent._voice_manager, "stop_speaking"):
+                agent._voice_manager.stop_speaking()
+            elif hasattr(agent._voice_manager, "cancel_current_action"):
+                agent._voice_manager.cancel_current_action()
+    return {"status": "stopped"}
+
+
+@app.get("/api/tts")
+async def get_tts_stream(text: str):
+    """
+    Synthesize speech using local Piper male voice (fallback to edge-tts) and stream audio bytes.
+    """
+    if not text or not text.strip():
+        raise HTTPException(status_code=400, detail="Text cannot be empty")
+    
+    # Strip markdown symbols for clean speech synthesis
+    clean_text = re.sub(r"[\*\_`#\[\]\(\)>]", "", text).strip()
+    if not clean_text:
+        clean_text = text.strip()
+
+    try:
+        # Primary: Local Piper male voice (offline, instant, no 403)
+        tts_engine = getattr(getattr(agent, "_voice_manager", None), "tts", None)
+        if tts_engine and hasattr(tts_engine, "synthesise_wav_bytes"):
+            wav_bytes = await asyncio.to_thread(tts_engine.synthesise_wav_bytes, clean_text)
+            if wav_bytes:
+                return StreamingResponse(io.BytesIO(wav_bytes), media_type="audio/wav")
+
+        import edge_tts
+        voice = "en-GB-RyanNeural"
+        communicate = edge_tts.Communicate(clean_text, voice, rate="+20%")
+        
+        async def audio_generator():
+            try:
+                async for chunk in communicate.stream():
+                    if chunk["type"] == "audio":
+                        yield chunk["data"]
+            except Exception as stream_err:
+                logger.warning(f"TTS Stream interrupted: {stream_err}")
+                return
+                    
+        return StreamingResponse(audio_generator(), media_type="audio/mpeg")
+    except Exception as e:
+        logger.error(f"TTS Streaming failed: {e}")
+        return StreamingResponse(io.BytesIO(b""), media_type="audio/mpeg")
 
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -519,6 +626,15 @@ async def chat(request: ChatRequest):
 
         # Process through the full agent pipeline (Normal Path)
         response = await agent.process_input(request.message, image_data=request.image)
+        if isinstance(response, dict):
+            response = (
+                response.get("response")
+                or response.get("plan_text")
+                or response.get("message")
+                or str(response)
+            )
+        elif not isinstance(response, str):
+            response = str(response)
         
         logger.info(f"📤 Response: {response[:100]}...")
         
@@ -751,7 +867,7 @@ async def generate_code(request: ChatRequest):
         # 1) request.model_name (explicit UI selection)
         # 2) if image is present -> vision_model
         # 3) AUTO (no model_name) -> smart routing by complexity
-        fallback_model = "qwen3-coder:480b-cloud"
+        fallback_model = "deepseek-coder:6.7b"
         if request.model_name and request.model_name.strip():
             coding_model = request.model_name.strip()
         elif request.image:
@@ -761,25 +877,49 @@ async def generate_code(request: ChatRequest):
                 llm_config=llm_config,
                 text=request.message,
                 kind="code",
-                fallback_model=llm_config.get("model_name") or fallback_model,
+                fallback_model=llm_config.get("coding_model") or fallback_model,
             )
         logger.info(f"🤖 Using model: {coding_model}")
         
+        # Determine generation options dynamically based on model capacity
+        model_lower = coding_model.lower()
+        if "phi3" in model_lower or "mini" in model_lower or "3b" in model_lower:
+            gen_options = {
+                "temperature": 0.3,
+                "num_predict": 1536,
+                "num_ctx": 4096,
+            }
+        elif "deepseek" in model_lower or "qwen" in model_lower or "7b" in model_lower:
+            gen_options = {
+                "temperature": 0.1,
+                "num_predict": 4096,
+                "num_ctx": 16384,
+            }
+        elif "cloud" in model_lower or "minimax" in model_lower or "glm" in model_lower:
+            gen_options = {
+                "temperature": 0.1,
+                "num_predict": 8192,
+                "num_ctx": 32768,
+            }
+        else:
+            gen_options = {
+                "temperature": 0.2,
+                "num_predict": 2048,
+                "num_ctx": 8192,
+            }
+
         # Direct call to Ollama with coding model
         # Timeout set to 600s (10 min) for slow CPU-based generation
         import httpx
         async with httpx.AsyncClient(timeout=600.0) as client:
-            logger.info("📡 Sending request to Ollama (this may take 2-5 minutes on CPU)...")
+            logger.info(f"📡 Sending request to Ollama using {coding_model} (capacity tuned)...")
             response = await client.post(
                 "http://localhost:11434/api/generate",
                 json={
                     "model": coding_model,
                     "prompt": request.message,
                     "stream": False,
-                    "options": {
-                        "temperature": 0.2,  # Lower for more precise code
-                        "num_predict": 2048,  # More tokens for complete code
-                    }
+                    "options": gen_options
                 }
             )
             
@@ -794,10 +934,36 @@ async def generate_code(request: ChatRequest):
                     status="success",
                     action_taken="code_generation"
                 )
-            else:
-                error_text = response.text
-                logger.error(f"❌ Ollama error: {error_text}")
-                raise Exception(f"Ollama returned status {response.status_code}: {error_text}")
+            
+            # Graceful fallback: If model returned 404/410, automatically fallback to local installed model
+            if response.status_code in [404, 410] and coding_model != fallback_model:
+                logger.warning(f"⚠️ Model '{coding_model}' returned {response.status_code}. Automatically falling back to '{fallback_model}'...")
+                fallback_resp = await client.post(
+                    "http://localhost:11434/api/generate",
+                    json={
+                        "model": fallback_model,
+                        "prompt": request.message,
+                        "stream": False,
+                        "options": {
+                            "temperature": 0.1,
+                            "num_predict": 4096,
+                            "num_ctx": 16384,
+                        }
+                    }
+                )
+                if fallback_resp.status_code == 200:
+                    fb_data = fallback_resp.json()
+                    fb_text = fb_data.get("response", "")
+                    notice = f"*(Note: '{coding_model}' was unavailable in Ollama [HTTP {response.status_code}]. Processed using your installed local '{fallback_model}')*\n\n"
+                    return ChatResponse(
+                        response=notice + fb_text,
+                        status="success",
+                        action_taken="code_generation_fallback"
+                    )
+
+            error_text = response.text
+            logger.error(f"❌ Ollama error: {error_text}")
+            raise Exception(f"Ollama returned status {response.status_code}: {error_text}")
                 
     except httpx.TimeoutException:
         logger.error("⏱️ Request timed out")
@@ -811,10 +977,193 @@ async def generate_code(request: ChatRequest):
         logger.error(f"❌ Code generation error: {e}")
         logger.error(traceback.format_exc())
         return ChatResponse(
-            response=f"Code generation failed: {str(e) or 'Unknown error'}. Make sure Ollama is running and the model is installed (e.g. ollama pull qwen3-coder:480b-cloud or ollama pull gpt-oss:120b-cloud).",
+            response=f"Code generation failed: {str(e) or 'Unknown error'}. Make sure Ollama is running and the model is installed (e.g. ollama pull deepseek-coder:6.7b or ollama pull qwen2.5-coder:7b).",
             status="error",
             action_taken=None
         )
+
+
+class CodingOpenFile(BaseModel):
+    path: str
+    content: str = ""
+    language: Optional[str] = None
+
+
+class CodingImageAttachment(BaseModel):
+    name: str = "image.png"
+    mime_type: str = "image/png"
+    data_base64: str
+
+
+class CodingContextFile(BaseModel):
+    path: str
+    name: Optional[str] = None
+    content: str = ""
+    language: Optional[str] = None
+
+
+class CodingHookRequest(BaseModel):
+    instruction: str
+    model_name: Optional[str] = None
+    provider: Optional[str] = None
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    workspace_root: Optional[str] = None
+    active_file: Optional[str] = None
+    open_files: List[CodingOpenFile] = []
+    images: List[CodingImageAttachment] = []
+    context_files: List[CodingContextFile] = []
+    history: List[Dict[str, str]] = []
+    ask_before_editing: bool = False
+    auto_approve_commands: bool = False
+
+
+class CodingCommandDecisionRequest(BaseModel):
+    approval_id: str
+    decision: str  # "allow" | "always" | "reject"
+
+
+@app.post("/api/coding/command-decision")
+async def coding_command_decision(req: CodingCommandDecisionRequest):
+    """Resolve a pending interactive terminal command approval from the Shilpi UI."""
+    from agent.coding.claude_hook import resolve_command_approval
+
+    ok = resolve_command_approval(req.approval_id, req.decision)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Command approval prompt expired or not found")
+    return {"ok": True, "approval_id": req.approval_id, "decision": req.decision}
+
+
+@app.get("/api/coding/models")
+async def list_coding_models(include_unavailable: bool = False):
+    """Return available Ollama local/cloud and configured external LLM coding models."""
+    from agent.core.llm_provider import discover_coding_models
+    cfg_arg = {"llm": _get_llm_config()}
+    if include_unavailable:
+        try:
+            models = await discover_coding_models(cfg_arg, include_unavailable=True)
+        except TypeError:
+            models = await discover_coding_models(cfg_arg)
+    else:
+        models = await discover_coding_models(cfg_arg)
+    return {"models": models}
+
+
+@app.post("/api/coding/run-stream")
+async def run_coding_hook_stream(req: CodingHookRequest, http_request: Request):
+    """Run the universal Claude-Code-style coding hook and stream live NDJSON events."""
+    from agent.coding import ClaudeCodeHookEngine
+
+    if not req.instruction or not req.instruction.strip():
+        raise HTTPException(status_code=400, detail="Instruction cannot be empty")
+
+    if req.workspace_root and os.path.isdir(req.workspace_root):
+        os.environ["ACTIVE_WORKSPACE_ROOT"] = os.path.abspath(req.workspace_root)
+
+    cfg = dict(getattr(agent, "config", None) or {})
+    if not cfg.get("llm"):
+        cfg["llm"] = _get_llm_config()
+
+    queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+    cancelled = False
+
+    async def _emit(ev: Dict[str, Any]) -> None:
+        await queue.put(json.dumps(ev, ensure_ascii=False) + "\n")
+
+    async def _worker() -> None:
+        nonlocal cancelled
+        engine = ClaudeCodeHookEngine(config=cfg)
+        try:
+            await engine.run(
+                instruction=req.instruction,
+                model_name=req.model_name,
+                workspace_root=req.workspace_root,
+                active_file=req.active_file,
+                open_files=[f.model_dump() for f in req.open_files],
+                images=[img.model_dump() for img in req.images],
+                context_files=[cf.model_dump() for cf in req.context_files],
+                history=req.history,
+                ask_before_editing=req.ask_before_editing,
+                auto_approve_commands=req.auto_approve_commands,
+                provider_override=req.provider,
+                api_key_override=req.api_key,
+                base_url_override=req.base_url,
+                emit=_emit,
+                is_cancelled=lambda: cancelled,
+            )
+        except asyncio.CancelledError:
+            await _emit({"type": "aborted", "text": "Stopped by user."})
+        except Exception as exc:
+            from agent.core.llm_provider import mark_coding_model_unavailable, pick_best_auto_coding_model
+
+            err_str = str(exc) or exc.__class__.__name__
+            low = err_str.lower()
+            code = 500
+            title = "Coding hook error"
+            if "410" in err_str or "retired" in low:
+                code, title = 410, "Model retired"
+                if req.model_name and req.model_name.lower() != "auto":
+                    mark_coding_model_unavailable(req.model_name, "retired")
+            elif "402" in err_str or "payment required" in low or "usage credits" in low or "subscribe" in low:
+                code, title = 402, "Ollama Cloud credits/plan required"
+                if req.model_name and req.model_name.lower() != "auto":
+                    mark_coding_model_unavailable(req.model_name, "payment_required")
+            elif "more system memory" in low or "insufficient memory" in low or "out of memory" in low:
+                code, title = 507, "Insufficient system memory"
+                if req.model_name and req.model_name.lower() != "auto":
+                    mark_coding_model_unavailable(req.model_name, "insufficient_memory")
+            elif "401" in err_str or "403" in err_str or "unauthorized" in low or "api key" in low:
+                code, title = 401, "Authentication / API key required"
+                if req.model_name and req.model_name.lower() != "auto":
+                    mark_coding_model_unavailable(req.model_name, "auth_required")
+            elif "404" in err_str or "not found" in low:
+                code, title = 404, "Model not installed"
+                if req.model_name and req.model_name.lower() != "auto":
+                    mark_coding_model_unavailable(req.model_name, "not_found")
+            elif "connect" in low or "refused" in low or "timeout" in low:
+                code, title = 503, "Model provider unreachable"
+
+            suggested = "phi3:mini"
+            try:
+                picked = await pick_best_auto_coding_model(cfg, has_images=bool(req.images))
+                if picked and picked != req.model_name:
+                    suggested = picked
+            except Exception:
+                pass
+
+            await _emit({
+                "type": "error",
+                "code": code,
+                "title": title,
+                "message": err_str,
+                "suggested_model": suggested,
+            })
+        finally:
+            await queue.put(None)
+
+    worker_task = asyncio.create_task(_worker())
+
+    async def _stream():
+        nonlocal cancelled
+        try:
+            while True:
+                if await http_request.is_disconnected():
+                    cancelled = True
+                    worker_task.cancel()
+                    break
+                try:
+                    line = await asyncio.wait_for(queue.get(), timeout=0.4)
+                except asyncio.TimeoutError:
+                    continue
+                if line is None:
+                    break
+                yield line
+        finally:
+            cancelled = True
+            if not worker_task.done():
+                worker_task.cancel()
+
+    return StreamingResponse(_stream(), media_type="application/x-ndjson")
 
 
 class SaveFileRequest(BaseModel):
@@ -1048,19 +1397,34 @@ class ApplyDiffRequest(BaseModel):
 class AgentProposeRequest(BaseModel):
     instruction: str
     active_file: Optional[str] = None
+    workspace_root: Optional[str] = None
 
 class PlanApprovalRequest(BaseModel):
     thread_id: str
     approved: bool = True
     feedback: Optional[str] = ""
     active_file: Optional[str] = None
+    workspace_root: Optional[str] = None
+
+@app.post("/api/workspace/set-root")
+async def api_set_workspace_root(payload: dict):
+    root = payload.get("root")
+    if root and os.path.exists(root):
+        os.environ["ACTIVE_WORKSPACE_ROOT"] = os.path.abspath(root)
+        return {"success": True, "active_root": os.environ["ACTIVE_WORKSPACE_ROOT"]}
+    return {"success": False, "error": "Invalid or missing root directory"}
 
 @app.post("/api/agent/propose_edit", response_model=CopilotResponse)
 async def agent_propose_edit(request: AgentProposeRequest):
     if not agent:
         raise HTTPException(503, "Agent not initialized")
         
+    if request.workspace_root and os.path.exists(request.workspace_root):
+        os.environ["ACTIVE_WORKSPACE_ROOT"] = os.path.abspath(request.workspace_root)
+
     prompt = f"The user requested: {request.instruction}\n"
+    if request.workspace_root:
+        prompt += f"Active Workspace Root: {request.workspace_root}\n"
     if request.active_file:
         prompt += f"Background context: They are currently looking at {request.active_file}\n"
         
@@ -1156,7 +1520,7 @@ async def copilot_suggest(request: CopilotRequest):
     # Here we assume this endpoint is called automatically by cursor movement (debounce).
     
     llm_config = _get_llm_config()
-    fallback_model = "qwen3-coder:480b-cloud"
+    fallback_model = "deepseek-coder:6.7b"
     if request.model_name and request.model_name.strip():
         coding_model = request.model_name.strip()
     else:
@@ -1237,7 +1601,7 @@ async def copilot_refactor(request: CopilotRequest):
     instruction = request.user_input
     
     llm_config = _get_llm_config()
-    fallback_model = "qwen3-coder:480b-cloud"
+    fallback_model = "deepseek-coder:6.7b"
     if request.model_name and request.model_name.strip():
         coding_model = request.model_name.strip()
     else:
@@ -1335,7 +1699,7 @@ async def copilot_explain(request: CopilotRequest):
         return CopilotResponse(explanation="No code provided to explain.", intent="explain_code")
 
     llm_config = _get_llm_config()
-    fallback_model = "qwen3-coder:480b-cloud"
+    fallback_model = "deepseek-coder:6.7b"
     if request.model_name and request.model_name.strip():
         coding_model = request.model_name.strip()
     else:

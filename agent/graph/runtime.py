@@ -204,12 +204,14 @@ class LangGraphRuntime:
                     "config": config,
                 }
 
-                return {
-                    "needs_approval": True,
-                    "plan_text": plan_text,
-                    "thread_id": thread_id,
-                    "response": plan_text,
-                }
+                if proposal_mode:
+                    return {
+                        "needs_approval": True,
+                        "plan_text": plan_text,
+                        "thread_id": thread_id,
+                        "response": plan_text,
+                    }
+                return str(plan_text)
 
             # ── Normal completion ──
             patches = []

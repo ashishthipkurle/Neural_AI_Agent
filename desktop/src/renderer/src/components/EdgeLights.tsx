@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import type { AIState } from "../types/neural";
 
 type IndraState = "idle" | "listening" | "thinking" | "speaking" | "executing";
 
@@ -10,35 +10,16 @@ const STATE_COLORS: Record<IndraState, [string, string]> = {
   executing: ["#f59e0b", "#ef4444"],      // Amber — "Working"
 };
 
-export default function EdgeLights() {
-  const [state, setState] = useState<IndraState>("idle");
+interface EdgeLightsProps {
+  aiState?: AIState;
+}
 
-  // Poll INDRA state every 500ms via REST
-  useEffect(() => {
-    let active = true;
+export default function EdgeLights({ aiState = "idle" }: EdgeLightsProps) {
+  const mapped: IndraState = aiState === "working" ? "executing" : (aiState as IndraState) || "idle";
 
-    const poll = async () => {
-      while (active) {
-        try {
-          const res = await fetch("http://127.0.0.1:8001/api/state");
-          if (res.ok) {
-            const data = await res.json();
-            if (data.state) setState(data.state as IndraState);
-          }
-        } catch {
-          // INDRA not running — stay idle
-        }
-        await new Promise(r => setTimeout(r, 500));
-      }
-    };
+  if (mapped === "idle") return null;
 
-    poll();
-    return () => { active = false; };
-  }, []);
-
-  if (state === "idle") return null;
-
-  const [c1, c2] = STATE_COLORS[state] || STATE_COLORS.idle;
+  const [c1, c2] = STATE_COLORS[mapped] || STATE_COLORS.idle;
 
   return (
     <>

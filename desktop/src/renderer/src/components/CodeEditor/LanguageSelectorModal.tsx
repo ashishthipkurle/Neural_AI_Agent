@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { Search, Code2, Check, X } from 'lucide-react';
 
 export const SUPPORTED_LANGUAGES = [
@@ -56,10 +57,10 @@ export const LanguageSelectorModal: React.FC<LanguageSelectorModalProps> = ({
             l.ext.toLowerCase().includes(search.toLowerCase())
     );
 
-    return (
+    const modal = (
         <div
             onClick={onClose}
-            className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-start justify-center pt-[15vh] p-4 animate-in fade-in duration-150"
+            className="fixed inset-0 z-[99999] bg-black/50 backdrop-blur-sm flex items-start justify-center pt-[15vh] p-4 animate-in fade-in duration-150"
         >
             <div
                 onClick={(e) => e.stopPropagation()}
@@ -111,4 +112,7 @@ export const LanguageSelectorModal: React.FC<LanguageSelectorModalProps> = ({
             </div>
         </div>
     );
+
+    if (typeof document === 'undefined') return modal;
+    return createPortal(modal, document.body);
 };

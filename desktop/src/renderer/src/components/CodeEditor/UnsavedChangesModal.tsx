@@ -1,4 +1,5 @@
 import React from 'react';
+import { createPortal } from 'react-dom';
 import { AlertCircle, Save, Trash2, X } from 'lucide-react';
 
 interface UnsavedChangesModalProps {
@@ -18,10 +19,10 @@ export const UnsavedChangesModal: React.FC<UnsavedChangesModalProps> = ({
 }) => {
     if (!isOpen) return null;
 
-    return (
+    const modal = (
         <div
             onClick={onCancel}
-            className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
+            className="fixed inset-0 z-[99999] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
         >
             <div
                 onClick={(e) => e.stopPropagation()}
@@ -64,4 +65,7 @@ export const UnsavedChangesModal: React.FC<UnsavedChangesModalProps> = ({
             </div>
         </div>
     );
+
+    if (typeof document === 'undefined') return modal;
+    return createPortal(modal, document.body);
 };

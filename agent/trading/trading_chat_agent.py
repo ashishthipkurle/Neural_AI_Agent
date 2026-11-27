@@ -75,37 +75,29 @@ class TradingChatAgent:
             state_summary_dict = self._full_summary()
             state_summary = state_summary_dict.get("response", "No engine state available yet.")
             
-            # Setup the LLM via Ollama using standard OpenAI client
-            client = openai.OpenAI(
-                base_url="http://localhost:11434/v1",
-                api_key="ollama"
-            )
-            
-            # Construct the prompt
-            system_prompt = (
-                "You are Neural, Ashish's personal trading copilot.\n"
-                "You're knowledgeable, friendly, and talk like a sharp trader friend.\n"
-                "Use the engine data below to answer — don't make up numbers.\n"
-                "Keep it conversational. If there's no data, just say so naturally.\n"
-                "If greeted, greet back warmly.\n\n"
-                f"=== CURRENT ENGINE STATE ===\n{state_summary}\n============================"
-            )
-            
-            # Generate response
-            response = client.chat.completions.create(
-                model="qwen3-coder:480b-cloud",
-                messages=[
+            # Call Ollama native API with bounded context
+            payload = {
+                "model": "deepseek-coder:6.7b",
+                "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": query}
                 ],
-                temperature=0.3
-            )
-            
-            return {
-                "response": response.choices[0].message.content,
-                "source": "Ollama LLM",
-                "data": self._engine_state
+                "stream": False,
+                "options": {
+                    "num_ctx": 4096,
+                    "temperature": 0.3,
+                    "num_predict": 1024
+                }
             }
+            resp = requests.post("http://localhost:11434/api/chat", json=payload, timeout=120)
+            if resp.status_code == 200:
+                answer = resp.json().get("message", {}).get("content", "").strip()
+                return {
+                    "response": answer,
+                    "source": "Ollama LLM",
+                    "data": self._engine_state
+                }
+            raise RuntimeError(f"Ollama returned {resp.status_code}: {resp.text}")
             
         except Exception as e:
             self.logger.error(f"LLM Chat Error (OpenAI client): {e}", exc_info=True)

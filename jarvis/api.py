@@ -48,14 +48,26 @@ def init_bridge(router, chat_brain, executor, speaker, latency, memory, injectio
     _injection_guard = injection_guard
     logger.info("INDRA API Bridge initialized")
 
+@app.on_event("startup")
+async def _on_api_startup():
+    global _loop
+    try:
+        _loop = asyncio.get_running_loop()
+        logger.info(f"INDRA API Bridge event loop bound: {_loop}")
+    except Exception as e:
+        logger.warning(f"Could not bind INDRA API loop: {e}")
+
 def broadcast_state(state: str):
     """Broadcast INDRA state to all connected WebSocket clients."""
-    global _current_state
+    global _current_state, _loop
     _current_state = state
     message = json.dumps({"type": "state", "state": state})
     
+    if _loop is None or not _loop.is_running():
+        return
+
     dead = []
-    for ws in _ws_connections:
+    for ws in list(_ws_connections):
         try:
             asyncio.run_coroutine_threadsafe(ws.send_text(message), _loop)
         except Exception:

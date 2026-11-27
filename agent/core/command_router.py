@@ -1,9 +1,101 @@
 import re
 import os
+import time
+import difflib
+import asyncio
 import logging
 import webbrowser
 import subprocess
-from typing import Dict, Any, List, Tuple
+import urllib.parse
+from typing import Dict, Any, List, Tuple, Optional, Callable, Awaitable
+
+
+def extract_youtube_query(user_text: str) -> str:
+    """Extract clean song/search query from single or compound YouTube/play prompts."""
+    u = (user_text or "").lower().strip()
+    # 1. Explicit "search <query> [and play ...]" pattern
+    m = re.search(
+        r'\bsearch\s+(?:for\s+)?(.+?)(?:\s+(?:and|then)\s+(?:then\s+)?(?:play|open|click|pick|choose)\b|\s+(?:on|in)\s+youtube\b|$)',
+        u,
+    )
+    if m:
+        candidate = re.sub(r'\b(on|in|from|youtube|please)\b', ' ', m.group(1)).strip()
+        candidate = re.sub(r'\s+', ' ', candidate)
+        if candidate:
+            return candidate
+
+    # 2. Explicit "play <query> [on youtube]" pattern (when "first one in the list" isn't the query)
+    m2 = re.search(r'\bplay\s+(?!the\s+(?:first|fist|top|1st)\b)(.+?)(?:\s+(?:on|in|from)\s+youtube\b|$)', u)
+    if m2:
+        candidate = re.sub(r'\b(on|in|from|youtube|please|the\s+song|song)\b', ' ', m2.group(1)).strip()
+        candidate = re.sub(r'\s+', ' ', candidate)
+        if candidate and candidate not in {"music", "video", "track"}:
+            return candidate
+
+    # 3. General boilerplate stripping fallback
+    cleaned = re.sub(
+        r'\b(open|launch|go\s+to|goto|navigate\s+to|visit|search|for|on|in|from|the|a|an|'
+        r'first|fist|1st|one|result|results|list|item|top|play|playing|song|songs|music|'
+        r'track|tracks|video|videos|youtube|and|then|please)\b',
+        ' ',
+        u,
+    )
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned or "songs"
+
+
+def resolve_youtube_video_details(query: str) -> Tuple[str, str, str]:
+    """Fetch first organic YouTube video URL, search URL, and video title."""
+    clean_q = (query or "").strip() or "songs"
+    encoded = urllib.parse.quote_plus(clean_q)
+    search_url = f"https://www.youtube.com/results?search_query={encoded}"
+    try:
+        import json as _json
+        import requests
+        resp = requests.get(
+            search_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=4.0,
+        )
+        if resp.status_code == 200:
+            video_id = ""
+            for pattern in (
+                r'"videoRenderer":\s*\{\s*"videoId":\s*"([a-zA-Z0-9_-]{11})"',
+                r'"videoId":"([a-zA-Z0-9_-]{11})"',
+                r'watch\?v=([a-zA-Z0-9_-]{11})',
+            ):
+                matches = re.findall(pattern, resp.text)
+                if matches:
+                    video_id = matches[0]
+                    break
+            if video_id:
+                title = clean_q
+                m_title = re.search(
+                    rf'"videoId"\s*:\s*"{re.escape(video_id)}".{{0,1200}}?"title"\s*:\s*\{{\s*"runs"\s*:\s*\[\s*\{{\s*"text"\s*:\s*("(?:[^"\\]|\\.)*")',
+                    resp.text,
+                    re.DOTALL,
+                )
+                if m_title:
+                    try:
+                        parsed = _json.loads(m_title.group(1))
+                        if isinstance(parsed, str) and parsed.strip():
+                            title = parsed.strip()
+                    except Exception:
+                        pass
+                return f"https://www.youtube.com/watch?v={video_id}&autoplay=1", search_url, title
+    except Exception:
+        pass
+    return search_url, search_url, clean_q
+
+
+def resolve_youtube_video_url(query: str) -> Tuple[str, str]:
+    """Fetch first organic YouTube video URL for query; falls back to search URL."""
+    video_url, search_url, _ = resolve_youtube_video_details(query)
+    return video_url, search_url
+
 from agent.tools.os_tools import OSTools
 from agent.security.sandbox import SecureCommandRunner
 from agent.core.pc_commands import (
@@ -31,10 +123,23 @@ class CommandRouter:
     pc_commands registry module.
     """
     
-    def __init__(self):
+    def __init__(
+        self,
+        skill_router=None,
+        progress_callback: Optional[Callable] = None,
+        realtime_speaker: Optional[Callable[[str], Any]] = None,
+        async_speaker: Optional[Callable[[str], Awaitable[None]]] = None,
+    ):
         self.logger = logging.getLogger("CommandRouter")
         self.os_tools = OSTools()
         self.command_runner = SecureCommandRunner()
+        self.skill_router = skill_router
+        self.progress_callback = progress_callback
+        self.realtime_speaker = realtime_speaker
+        self.async_speaker = async_speaker
+        self._cancel_requested = False
+        self._active_command = ""
+        self._narrated_count = 0
         
         # Use the comprehensive registries from pc_commands
         self.known_apps = list(APP_REGISTRY.keys())
@@ -48,99 +153,1109 @@ class CommandRouter:
             except re.error:
                 self.logger.warning(f"Invalid regex pattern: {pattern_str}")
 
+    _LEADING_VERB_CHOICES = (
+        "open", "launch", "start", "run", "search", "find", "play",
+        "research", "investigate", "make", "create", "generate", "export",
+        "convert", "send", "share", "deliver", "go", "visit", "navigate",
+        "take", "capture", "click", "press", "type", "write", "close",
+        "minimize", "maximize", "restore", "wait", "pause", "sleep",
+        "kill", "end",
+    )
+
+    @classmethod
+    def _normalize_command(cls, text: str) -> str:
+        """Normalize whitespace, grammar/typos ('lay' -> 'play', 'youtub' -> 'youtube'), and fillers."""
+        u = re.sub(r'\s+', ' ', (text or "").lower().strip())
+        u = re.sub(r'\bscreen\s+shot\b', 'screenshot', u)
+        u = re.sub(r'\byou\s+tube\b', 'youtube', u)
+
+        filler_re = re.compile(
+            r'^(?:ok|okay|alright|hey\s+indra|hi\s+indra|hello\s+indra|indra|'
+            r'please|kindly|can\s+you|could\s+you|would\s+you|now|just)\b[\s,]*'
+        )
+        while True:
+            updated = filler_re.sub('', u, count=1).strip()
+            if updated == u:
+                break
+            u = updated
+
+        # Safe domain/command typo repair
+        typo_pairs = (
+            (r'\b(?:youtub|youtbe|yutube|utube|youtbue)\b', 'youtube'),
+            (r'\b(?:setings|seting|settngs|settigns)\b', 'settings'),
+            (r'\b(?:open|in|go\s+to)\s+setting\b', lambda m: m.group(0)[:-7] + 'settings'),
+            (r'\b(?:serch|seach|saerch|serach|sarch)\b', 'search'),
+            (r'\b(?:screnshot|screensht|screensot|screeshot)\b', 'screenshot'),
+            (r'\b(?:cemera|camra|camara|camrea)\b', 'camera'),
+            (r'\b(?:vedio|vidoe|vedeo|vdieo)\b', 'video'),
+            (r'\b(?:fist|firts|frist|1st)\b', 'first'),
+            (r'\b(?:opn|opne|oepn)\b', 'open'),
+            (r'\b(?:reaserch|reasearch|resarch|reserch|reseaarch)\b', 'research'),
+            (r'\b(?:telegarm|telegrame|telgram|telegam)\b', 'telegram'),
+            (r'\b(?:disply|dispaly|diplay)\b', 'display'),
+            (r'\b(?:mak|maek|mkae)\s+(?=(?:a\s+)?(?:pdf|report)\b)', 'make '),
+            (r'\b(?:sned|sedn|snde)\s+(?=(?:it|this|that|pdf|report|file|on|to)\b)', 'send '),
+            (r'\b(?:paly|plau|ply|palay|pay)\s+(?=(?:the\s+)?(?:first|top|song|songs|music|video|videos|track)\b)', 'play '),
+            (r'\blay\s+(?=(?:the\s+)?(?:first|top|song|songs|music|video|videos|track|it|that)\b)', 'play '),
+        )
+        for pat, rep in typo_pairs:
+            u = re.sub(pat, rep, u)
+
+        # Repair a slightly misspelled leading verb (e.g., "lauch", "clik", "captur")
+        words = u.split()
+        if words and words[0] not in cls._LEADING_VERB_CHOICES and len(words[0]) >= 3:
+            match = difflib.get_close_matches(words[0], cls._LEADING_VERB_CHOICES, n=1, cutoff=0.80)
+            if match:
+                words[0] = match[0]
+                u = " ".join(words)
+
+        return re.sub(r'\s+', ' ', u).strip()
+
+    @staticmethod
+    def _split_raw_clauses(text: str) -> List[str]:
+        """Split a multi-task command on connectors or run-on action boundaries outside quotes."""
+        parts: List[str] = []
+        buf: List[str] = []
+        quote: Optional[str] = None
+        i = 0
+        s = (text or "").strip()
+        while i < len(s):
+            ch = s[i]
+            if ch in ("'", '"'):
+                quote = None if quote == ch else (ch if quote is None else quote)
+                buf.append(ch)
+                i += 1
+                continue
+            if quote is None:
+                m = re.match(
+                    r'\s+(?:and\s+then|after\s+that|afterwards|and|then)\s+|\s*;\s*|\s*,\s+',
+                    s[i:],
+                    re.IGNORECASE,
+                )
+                if m:
+                    chunk = "".join(buf).strip()
+                    if chunk:
+                        parts.append(chunk)
+                    buf = []
+                    i += len(m.group(0))
+                    continue
+            buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+
+        # Also split run-on commands missing connectors (e.g., "open youtube search songs play first video")
+        object_tail_re = re.compile(
+            r'\b(?:youtube|youtub|settings|setting|setings|camera|cemera|chrome|brave|edge|browser|'
+            r'notepad|calculator|explorer|screenshot|picture|photo|video|videos|song|songs|music|'
+            r'display|pdf|it|that|list|file|tab|window)\s+(?=(?:open|opn|launch|start|search|serch|find|'
+            r'research|reaserch|make|create|send|play|lay|take|capture|click|type|press|go\s+to|visit|close)\b)',
+            re.IGNORECASE,
+        )
+        refined: List[str] = []
+        for chunk in parts:
+            last = 0
+            for m in object_tail_re.finditer(chunk):
+                split_at = m.end()
+                prefix = chunk[last:split_at].strip()
+                # Avoid splitting phrases like "search for play station"
+                if not re.search(r'\b(?:for|to|in|on|of|the|a|an)\s*$', prefix, re.IGNORECASE):
+                    if prefix:
+                        refined.append(prefix)
+                    last = split_at
+            rem = chunk[last:].strip()
+            if rem:
+                refined.append(rem)
+        return refined
+
+    def request_cancel(self) -> None:
+        """Signal an active multi-step command sequence to abort cleanly."""
+        self._cancel_requested = True
+
+    def clear_cancel(self) -> None:
+        """Clear pending cancellation before starting a new command."""
+        self._cancel_requested = False
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_requested
+
+    async def _sleep_cancelable(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, returning False promptly if cancelled."""
+        remaining = max(0.0, float(seconds))
+        while remaining > 0:
+            if self._cancel_requested:
+                return False
+            chunk = min(0.1, remaining)
+            await asyncio.sleep(chunk)
+            remaining -= chunk
+        return not self._cancel_requested
+
+    def _narrate(self, phrase: str) -> None:
+        """Fallback fire-and-forget cue if no async step speaker is attached."""
+        if not phrase or self._cancel_requested or not self.realtime_speaker:
+            return
+        try:
+            self.realtime_speaker(phrase)
+        except Exception as e:
+            self.logger.debug(f"Realtime narrate error: {e}")
+
+    def _next_step_phrase(
+        self,
+        kind: str,
+        detail: str = "",
+        is_last: bool = False,
+    ) -> str:
+        """Build natural conversational British phrasing ('sir' on opener only; human flow mid-task)."""
+        is_first = self._narrated_count == 0
+        self._narrated_count += 1
+        clean_d = (detail or "").strip()
+
+        if kind == "youtube_open":
+            return "Right away, sir. Let me open YouTube first." if is_first else "Let me open YouTube now."
+        if kind == "youtube_search":
+            return f"Right away, sir. Let's look up {clean_d} on YouTube." if is_first else f"Now let me search for {clean_d}..."
+        if kind == "youtube_play":
+            return "Alright, I'll play the first result from the list."
+        if kind == "open_settings":
+            return "Certainly, sir. Let me open Windows Settings first." if is_first else "Switching over to Settings now."
+        if kind == "search_settings":
+            return f"Let me search for {clean_d} in Settings."
+        if kind == "search_youtube":
+            return f"Now looking up {clean_d} on YouTube."
+        if kind == "search":
+            return f"Sure, sir. Searching for {clean_d}." if is_first else f"Let me look up {clean_d}..."
+        if kind == "screenshot":
+            if is_first:
+                return "Right away, sir. Capturing a screenshot now."
+            return "And finally, taking a quick screenshot." if is_last else "Now capturing a screenshot."
+        if kind == "camera_photo":
+            return "Certainly, sir. Let me snap a picture." if is_first else "Hold on, taking a picture now."
+        if kind == "open_app":
+            return f"Right away, sir. Opening {clean_d} first." if is_first else f"Next, let me open {clean_d}."
+        if kind == "new_tab":
+            return "Right away, sir. Opening a new tab." if is_first else "Now opening a new tab."
+        if kind == "navigate":
+            return f"Certainly, sir. Opening {clean_d}." if is_first else f"Opening {clean_d} now."
+        if kind == "research":
+            return f"Right away, sir. Researching {clean_d} now." if is_first else f"Now researching {clean_d}..."
+        if kind == "pdf":
+            if is_first:
+                return "Right away, sir. Creating the PDF report now."
+            return "And creating the PDF report now." if not is_last else "Finally, generating the PDF report."
+        if kind == "telegram_send":
+            if is_first:
+                return "Right away, sir. Sending it to Telegram."
+            return "And finally, sending it to Telegram." if is_last else "Sending the report on Telegram."
+        return clean_d
+
+    async def _perform_with_speech(self, phrase: str, coro_fn: Callable[[], Awaitable[Any]]) -> Any:
+        """Run spoken narration and the step's action concurrently so speech stays locked in pace."""
+        if self.async_speaker and phrase and not self._cancel_requested:
+            action_res, _ = await asyncio.gather(coro_fn(), self.async_speaker(phrase))
+            return action_res
+        if phrase:
+            self._narrate(phrase)
+        return await coro_fn()
+
+    def _build_single_step_phrase(self, norm_part: str, exec_ctx: Dict[str, Any], is_last: bool = False) -> str:
+        """Determine human step phrase for a single command unit."""
+        topic = self._extract_research_topic(norm_part)
+        if topic:
+            return self._next_step_phrase("research", topic, is_last=is_last)
+        if self._is_pdf_clause(norm_part):
+            return self._next_step_phrase("pdf", is_last=is_last)
+        if self._is_telegram_artifact_clause(norm_part):
+            return self._next_step_phrase("telegram_send", is_last=is_last)
+        m_search = re.match(r"^(?:search|google|find)\s+(?:for\s+)?(.+)$", norm_part)
+        if m_search:
+            q = m_search.group(1).strip()
+            ctx_app = (exec_ctx.get("opened_app") or "").strip().lower()
+            if exec_ctx.get("active_context") == "app" and ctx_app == "settings":
+                return self._next_step_phrase("search_settings", q, is_last=is_last)
+            if exec_ctx.get("active_context") == "site" and exec_ctx.get("opened_site") == "youtube":
+                return self._next_step_phrase("search_youtube", q, is_last=is_last)
+            if ctx_app:
+                return f"Let me search for {q} in {ctx_app}."
+            return self._next_step_phrase("search", q, is_last=is_last)
+        sys_cmd = match_system_command(norm_part)
+        if re.match(r"^(?:open|create|make|start)\s+(?:a\s+|an\s+|another\s+)?new\s+tab$", norm_part) or norm_part == "new tab":
+            return self._next_step_phrase("new_tab", is_last=is_last)
+        if sys_cmd and sys_cmd.get("action") == "browser" and sys_cmd.get("params", {}).get("operation") == "new_tab":
+            return self._next_step_phrase("new_tab", is_last=is_last)
+        if sys_cmd and sys_cmd.get("action") == "open_settings":
+            return self._next_step_phrase("open_settings", is_last=is_last)
+        if sys_cmd and sys_cmd.get("action") == "screenshot":
+            return self._next_step_phrase("screenshot", is_last=is_last)
+        if re.match(r"^(?:take|click|capture|snap)\s+(?:a\s+|the\s+)?(?:picture|photo|selfie|pic|snap)$", norm_part):
+            return self._next_step_phrase("camera_photo", is_last=is_last)
+        m_open = re.match(r"^(?:open|launch|start|run)\s+(.+)$", norm_part)
+        if m_open:
+            target = re.sub(r"^(?:the|my|a|an)\s+", "", m_open.group(1).strip())
+            return self._next_step_phrase("open_app", target, is_last=is_last)
+        m_nav = re.match(r"^(?:go\s+to|navigate\s+to|visit)\s+(.+)$", norm_part)
+        if m_nav:
+            return self._next_step_phrase("navigate", m_nav.group(1).strip(), is_last=is_last)
+        return ""
+
+    @staticmethod
+    def _compact_window_sync(title_hints: Optional[Tuple[str, ...]] = None, exe_hints: Optional[Tuple[str, ...]] = None) -> bool:
+        """Ensure an opened app/browser window sits in compact restored (~72%) mode, not full screen."""
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+
+            work_rect = wintypes.RECT()
+            if not user32.SystemParametersInfoW(48, 0, ctypes.byref(work_rect), 0):  # SPI_GETWORKAREA
+                return False
+            wx, wy = work_rect.left, work_rect.top
+            ww = max(800, work_rect.right - work_rect.left)
+            wh = max(600, work_rect.bottom - work_rect.top)
+            target_w = min(max(820, int(ww * 0.72)), 1180)
+            target_h = min(max(540, int(wh * 0.72)), 760)
+            target_x = wx + max(0, (ww - target_w) // 2)
+            # Nudge upward slightly so the bottom-center overlay card remains unobstructed
+            target_y = wy + max(16, int((wh - target_h) * 0.28))
+
+            skip_titles = ("sutra", "program manager", "windows input experience", "taskbar")
+            def _win_meta(hwnd):
+                pid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                pname = ""
+                if pid.value:
+                    hp = kernel32.OpenProcess(0x1000, False, pid.value)
+                    if hp:
+                        try:
+                            buf = ctypes.create_unicode_buffer(512)
+                            sz = ctypes.c_ulong(512)
+                            if kernel32.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(sz)):
+                                pname = os.path.basename(buf.value).lower()
+                        finally:
+                            kernel32.CloseHandle(hp)
+                tbuf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, tbuf, 512)
+                return pname, tbuf.value.lower()
+
+            candidates = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            t_hints = tuple(h.lower() for h in (title_hints or ()))
+            e_hints = tuple(h.lower() for h in (exe_hints or ()))
+
+            def _cb(hwnd, _lp):
+                if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                    return True
+                pname, tlow = _win_meta(hwnd)
+                if not tlow or any(sk in tlow for sk in skip_titles) or pname in ("electron.exe", "antigravity.exe"):
+                    return True
+                score = 0
+                if t_hints and any(h in tlow for h in t_hints):
+                    score += 4
+                if e_hints and pname in e_hints:
+                    score += 3
+                if score > 0:
+                    candidates.append((score, hwnd))
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            target_hwnd = None
+            if candidates:
+                candidates.sort(key=lambda x: x[0], reverse=True)
+                target_hwnd = candidates[0][1]
+            else:
+                fg = user32.GetForegroundWindow()
+                if fg:
+                    pname, tlow = _win_meta(fg)
+                    if tlow and not any(sk in tlow for sk in skip_titles) and pname not in ("electron.exe", "antigravity.exe"):
+                        target_hwnd = fg
+
+            if not target_hwnd:
+                return False
+
+            # Restore out of SW_SHOWMAXIMIZED (3) / full-screen coverage
+            class WINDOWPLACEMENT(ctypes.Structure):
+                _fields_ = [
+                    ("length", wintypes.UINT),
+                    ("flags", wintypes.UINT),
+                    ("showCmd", wintypes.UINT),
+                    ("ptMinPosition", wintypes.POINT),
+                    ("ptMaxPosition", wintypes.POINT),
+                    ("rcNormalPosition", wintypes.RECT),
+                ]
+            wp = WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+            cur_rect = wintypes.RECT()
+            user32.GetWindowRect(target_hwnd, ctypes.byref(cur_rect))
+            cur_w = cur_rect.right - cur_rect.left
+            cur_h = cur_rect.bottom - cur_rect.top
+            is_max = user32.GetWindowPlacement(target_hwnd, ctypes.byref(wp)) and wp.showCmd == 3
+            if is_max or (cur_w >= int(ww * 0.92) and cur_h >= int(wh * 0.90)):
+                user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
+                time.sleep(0.08)
+            if is_max or cur_w > target_w + 40 or cur_h > target_h + 40:
+                user32.SetWindowPos(target_hwnd, 0, target_x, target_y, target_w, target_h, 0x0004 | 0x0040)
+            return True
+        except Exception:
+            return False
+
+    async def _ensure_compact_window(
+        self,
+        title_hints: Optional[Tuple[str, ...]] = None,
+        exe_hints: Optional[Tuple[str, ...]] = None,
+        delay: float = 0.45,
+    ) -> None:
+        """Wait briefly for window creation and resize out of fullscreen/maximized state."""
+        if os.name != "nt":
+            return
+        if delay > 0 and not await self._sleep_cancelable(delay):
+            return
+        await asyncio.to_thread(self._compact_window_sync, title_hints, exe_hints)
+
+    def _emit_multitask(
+        self,
+        event_type: str,
+        title: str,
+        tasks: List[Dict[str, Any]],
+        task_id: str,
+        command: str = "",
+        outcome: Optional[str] = None,
+    ) -> None:
+        """Broadcast structured multi-task HUD events if a progress callback is wired."""
+        if not self.progress_callback:
+            return
+        try:
+            payload: Dict[str, Any] = {
+                "task_id": task_id,
+                "title": title,
+                "tasks": [dict(t) for t in tasks],
+            }
+            cmd_text = command or self._active_command
+            if cmd_text:
+                payload["command"] = cmd_text
+            if outcome:
+                payload["outcome"] = outcome
+            self.progress_callback(event_type, "system", title, task_id, metadata=payload)
+        except Exception as e:
+            self.logger.debug(f"Multitask emit error: {e}")
+
+    @staticmethod
+    def _extract_research_topic(part: str) -> Optional[str]:
+        """Extract topic if a normalized clause is a web/deep research instruction."""
+        p = re.sub(r'\s+', ' ', (part or "").strip().lower())
+        m = re.match(
+            r"^(?:do\s+(?:a\s+)?|run\s+(?:a\s+)?|conduct\s+(?:a\s+)?)?"
+            r"(?:deep\s+)?research\s+(?:(?:about|on|of|o|regarding|for|into)\s+)?(.+)$",
+            p,
+        )
+        if not m:
+            m = re.match(r"^(?:investigate|find\s+out\s+about|deep\s+dive\s+into)\s+(.+)$", p)
+        if not m:
+            return None
+        topic = re.sub(r'\s+(?:for\s+me|please)\s*$', '', m.group(1).strip()).strip()
+        return topic or None
+
+    @staticmethod
+    def _is_pdf_clause(part: str) -> bool:
+        """Return True if a normalized clause requests creating/exporting a PDF report."""
+        p = re.sub(r'\s+', ' ', (part or "").strip().lower())
+        return bool(re.match(
+            r"^(?:make|makes|create|creates|generate|generates|build|export|convert(?:\s+it)?(?:\s+to)?|"
+            r"save(?:\s+it)?(?:\s+as)?|turn(?:\s+it)?(?:\s+into)?)\s+"
+            r"(?:(?:a|the|an|into|to|as)\s+)?(?:pdf(?:\s+(?:report|file|document|of\s+it|from\s+it))?|(?:pdf\s+)?report)$",
+            p,
+        ))
+
+    @staticmethod
+    def _is_telegram_artifact_clause(part: str) -> bool:
+        """Return True for report/PDF/screenshot/file delivery on Telegram (not 'check telegram' or GUI chat)."""
+        p = re.sub(r'\s+', ' ', (part or "").strip().lower())
+        return bool(re.match(
+            r"^(?:send|share|deliver|forward|post)\s+"
+            r"(?:(?:it|that|this|(?:the\s+)?(?:pdf|report|file|document|summary|research|results?|screenshot|screen\s+shot|photo|picture|pic|image|snap))\s+)?"
+            r"(?:on|to|via|in|over)\s+(?:the\s+)?telegram$",
+            p,
+        ))
+
+    @staticmethod
+    def _is_screenshot_clause(part: str) -> bool:
+        """Return True if a normalized clause captures a screenshot or photo."""
+        p = re.sub(r'\bscreen\s+shot\b', 'screenshot', re.sub(r'\s+', ' ', (part or "").strip().lower()))
+        return bool(
+            "screenshot" in p
+            or re.match(r"^(?:take|click|capture|snap)\s+(?:a\s+|the\s+)?(?:picture|photo|selfie|pic|snap)$", p)
+        )
+
+    @classmethod
+    def _format_step_label(
+        cls,
+        clause: str,
+        opened_app: Optional[str] = None,
+        has_pdf: bool = False,
+        artifact_kind: Optional[str] = None,
+    ) -> str:
+        """Turn a command clause into a crisp human-readable checklist item."""
+        low = cls._normalize_command(clause)
+        low = re.sub(r'\bscreen\s+shot\b', 'screenshot', low)
+        topic = cls._extract_research_topic(low)
+        if topic:
+            return f"Research '{topic}'"
+        if cls._is_pdf_clause(low):
+            return "Create PDF report"
+        if cls._is_telegram_artifact_clause(low):
+            if any(k in low for k in ("screenshot", "photo", "picture", "pic", "image", "snap")):
+                return "Send screenshot on Telegram"
+            if artifact_kind == "pdf" or (has_pdf and artifact_kind is None):
+                return "Send PDF on Telegram"
+            if artifact_kind == "screenshot":
+                return "Send screenshot on Telegram"
+            return "Send report on Telegram"
+        if re.match(r'^(?:take\s+(?:a\s+)?)?screenshot$', low):
+            return "Take a screenshot"
+        if re.match(r'^(?:take|click|capture|snap)\s+(?:a\s+|the\s+)?(?:picture|photo|selfie|pic|snap)$', low):
+            return "Take a picture"
+        m_open = re.match(r'^(?:open|launch|start|run)\s+(.+)$', low)
+        if m_open:
+            t = re.sub(r'^(?:the|my|a|an)\s+', '', m_open.group(1).strip())
+            if t == "settings":
+                return "Open Windows Settings"
+            return f"Open {t.title()}"
+        m_search = re.match(r'^(?:search|google|find)\s+(?:for\s+)?(.+)$', low)
+        if m_search:
+            q = m_search.group(1).strip()
+            if opened_app:
+                return f"Search '{q}' in {opened_app.title()}"
+            return f"Search for '{q}'"
+        m_type = re.match(r'^(?:type|write|enter\s+text|input)\s+(.+)$', clause.strip(), re.IGNORECASE)
+        if m_type:
+            val = m_type.group(1).strip().strip('"').strip("'")
+            short = val if len(val) <= 32 else val[:29] + "..."
+            return f"Type '{short}'"
+        clean = clause.strip()
+        return clean[0].upper() + clean[1:] if clean else "Execute step"
+
+    def _is_single_fast_command(self, part: str, allow_telegram_artifact: bool = False) -> bool:
+        """Return True if a single normalized clause matches a deterministic fast command."""
+        p = self._normalize_command(part)
+        if not p:
+            return False
+        if self._extract_research_topic(p) is not None:
+            return True
+        if self._is_pdf_clause(p):
+            return True
+        if allow_telegram_artifact and self._is_telegram_artifact_clause(p):
+            return True
+        if (p.startswith("play ") or "play song" in p or "play music" in p) and not p.startswith("play/pause"):
+            return True
+        if re.match(r"^(?:take|click|capture|snap)\s+(?:a\s+|the\s+)?(?:picture|photo|selfie|pic|snap)$", p):
+            return True
+        if re.match(r"^(open|launch|start|run)\s+(.+)$", p):
+            return True
+        if re.match(r"^(go\s+to|navigate\s+to|visit)\s+(.+)$", p):
+            return True
+        if re.match(r"^(?:search|google|find)\s+(?:for\s+)?(.+)$", p):
+            return True
+        if re.match(r"^(?:type|write|enter\s+text|input)\s+(.+)$", p):
+            return True
+        if re.match(r"^(?:press|hit|tap)\s+(.+)$", p):
+            return True
+        if re.match(r"^(?:wait|pause|sleep)\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)?$", p):
+            return True
+        if p in {"save", "save file", "save document", "save it", "copy", "copy that", "copy it", "paste", "paste it", "select all", "new tab", "close tab", "switch window", "scroll down", "scroll up"}:
+            return True
+        if re.match(r"^(?:open|create|make|start)\s+(?:a\s+|an\s+|another\s+)?(?:new\s+)?tab$", p):
+            return True
+        if re.match(r"^(kill\s+process|end\s+task)\s+(.+)$", p):
+            return True
+        if re.match(r"^(minimize|maximize|restore|close)\s+(?:this\s+)?window$", p):
+            return True
+        if match_system_command(p) is not None:
+            return True
+        for compiled_pattern, _ in self._compiled_patterns:
+            if compiled_pattern.search(p):
+                return True
+        return False
+
     def can_handle(self, user_input: str) -> bool:
         """Check if the input matches any known fast patterns."""
-        u = user_input.lower().strip()
+        u = self._normalize_command(user_input)
 
         # EXCEPTION: Ordered multi-step browser workflows should go through mission/planning.
         # Example: "Go to X, search for Y, open first 3 results, summarize them"
         if all(k in u for k in ["go to", "search", "open first"]) and "summar" in u:
             return False
-        
-        # EXCEPTION: If input looks like "search X on Y" (browser specific), let IntentParser handle it.
-        # This prevents this simple regex router from stealing complex browser-launch intents.
-        if "search" in u and (" on " in u or " using " in u or " in " in u):
-            return False
-            
-        # EXCEPTION: Compound browser launch + search should go to LLM to preserve intent
-        # e.g., "open chrome and search cars"
-        if " and search " in u and any(b in u for b in ["chrome", "browser", "edge", "firefox", "brave"]):
-            return False
-        
+
         # EXCEPTION: Mission mode commands go to SkillRouter
         if "start mission" in u or "mission mode" in u:
             return False
-        
-        # EXCEPTION: Telegram commands go to ToolRouter/SkillRouter
-        if "telegram" in u or "check telegram" in u:
+
+        # EXCEPTION: Interactive AI chat missions go through MissionControlSkill
+        if any(s in u for s in ("chatgpt", "chat.openai", "gemini", "claude", "perplexity", "copilot")) and any(
+            v in u for v in ("chat", "discuss", "talk", "converse", "interact")
+        ):
             return False
-        
+
+        # EXCEPTION: React/coding website scaffold goals go through MissionControlSkill / LangGraph
+        if any(v in u for v in ("build", "create", "develop", "landing page")) and any(
+            k in u for k in ("website", "react", "landing page", "web app", "webapp", "frontend")
+        ):
+            return False
+
+        # EXCEPTION: Explicit Telegram inbox checks or contact messaging go to Telegram/Desktop skills
+        if "check telegram" in u or "telegram message" in u:
+            return False
+
         # EXCEPTION: Compound commands with conversational/complex actions go to LLM
-        # e.g. "go to chatgpt and chat with him" — "chat" needs LLM understanding
         if " and " in u and any(k in u for k in ["chat ", "talk ", "ask ", "tell ", "discuss ", "message "]):
             return False
-        
-        # Check compiled fast-path patterns
-        for compiled_pattern, handler_name in self._compiled_patterns:
-            if compiled_pattern.search(u):
+
+        parts = [self._normalize_command(p) for p in self._split_raw_clauses(u) if p.strip()]
+        has_deliverable = any(
+            self._extract_research_topic(p) is not None
+            or self._is_pdf_clause(p)
+            or "screenshot" in p
+            or re.match(r"^(?:take|click|capture|snap)\s+(?:a\s+|the\s+)?(?:picture|photo|selfie|pic|snap)$", p)
+            for p in parts
+        )
+
+        # Allow Telegram only as an artifact-delivery step inside a deliverable workflow
+        if "telegram" in u:
+            if len(parts) > 1 and has_deliverable and all(
+                self._is_single_fast_command(p, allow_telegram_artifact=True) for p in parts
+            ):
                 return True
-        
-        # Check for direct system command matches
-        if match_system_command(u) is not None:
+            return False
+
+        # Fast-path YouTube / media playback commands BEFORE generic search exception
+        # so phrases like "... play the first one in the list" aren't rejected due to " in ".
+        if "youtube" in u:
             return True
-            
+
+        if (u.startswith("play ") or "play song" in u or "play music" in u) and not u.startswith("play/pause"):
+            return True
+
+        # Check single command fast paths
+        if self._is_single_fast_command(u):
+            # Preserve "search X on <browser>" for explicit single-step browser launcher if no multi-clause split
+            if "search" in u and (" on " in u or " using " in u) and any(b in u for b in ["chrome", "edge", "firefox", "brave", "opera"]):
+                return False
+            return True
+
+        # Check compound fast commands split by "and", "then", "after that", ";", or ","
+        if len(parts) > 1 and all(self._is_single_fast_command(p) for p in parts):
+            return True
+
         return False
 
+    def _build_execution_plan(self, user_input: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Group multi-task clauses into ordered execution units + flat HUD checklist tasks."""
+        raw_parts = self._split_raw_clauses(user_input)
+        step_pairs: List[Tuple[str, str]] = []
+        for rp in raw_parts:
+            np = self._normalize_command(rp)
+            if np:
+                step_pairs.append((rp, np))
+
+        units: List[Dict[str, Any]] = []
+        tasks: List[Dict[str, Any]] = []
+        preview_app: Optional[str] = None
+        i = 0
+
+        while i < len(step_pairs):
+            rp, np = step_pairs[i]
+
+            is_yt_head = (
+                np in ("open youtube", "launch youtube", "go to youtube", "visit youtube", "youtube")
+                or ("youtube" in np and any(k in np for k in ["search", "play", "song", "video", "music", "track"]))
+            )
+            if is_yt_head:
+                j = i + 1
+                has_search = "search" in np
+                has_play = any(k in np for k in ["play", "song", "video", "music", "track", "first", "fist", "1st"])
+                while j < len(step_pairs):
+                    _, next_np = step_pairs[j]
+                    if not has_search and re.match(r"^(?:search|google|find)\s+(?:for\s+)?(.+)$", next_np) and "camera" not in next_np and "settings" not in next_np:
+                        has_search = True
+                        j += 1
+                        continue
+                    if (
+                        re.match(r"^(?:play|click|open|select|pick)\s+(?:the\s+)?(?:first|fist|1st|top|it)\b", next_np)
+                        or re.match(r"^play\s+(?:song|songs|music|video|videos|track|first|the\s+first|it)\b", next_np)
+                    ):
+                        has_play = True
+                        j += 1
+                        continue
+                    break
+
+                if has_play or has_search:
+                    combined_yt_text = " and ".join(sp[0] for sp in step_pairs[i:j])
+                    combined_yt_norm = " and ".join(sp[1] for sp in step_pairs[i:j])
+                    clean_q = extract_youtube_query(combined_yt_norm)
+                    start_idx = len(tasks)
+                    if has_play:
+                        yt_labels = [
+                            "Open YouTube in browser",
+                            f"Search YouTube for '{clean_q}'",
+                            "Play first video in results list",
+                        ]
+                        for offset, lbl in enumerate(yt_labels):
+                            tasks.append({"id": start_idx + offset, "label": lbl, "status": "pending", "agent": "computer_control"})
+                        units.append({
+                            "kind": "youtube_play",
+                            "query": clean_q,
+                            "search_explicit": has_search,
+                            "raw": combined_yt_text,
+                            "task_indices": [start_idx, start_idx + 1, start_idx + 2],
+                        })
+                    else:
+                        yt_labels = [
+                            "Open YouTube in browser",
+                            f"Search YouTube for '{clean_q}'",
+                        ]
+                        for offset, lbl in enumerate(yt_labels):
+                            tasks.append({"id": start_idx + offset, "label": lbl, "status": "pending", "agent": "computer_control"})
+                        units.append({
+                            "kind": "youtube_search",
+                            "query": clean_q,
+                            "raw": combined_yt_text,
+                            "task_indices": [start_idx, start_idx + 1],
+                        })
+                    preview_app = "youtube"
+                    i = j
+                    continue
+
+            # Regular single clause unit
+            idx = len(tasks)
+            is_wait_step = bool(re.match(r"^(?:wait|pause|sleep)\s+\d", np))
+            is_research = self._extract_research_topic(np) is not None
+            is_pdf = self._is_pdf_clause(np)
+            is_tg = self._is_telegram_artifact_clause(np)
+            latest_artifact_kind: Optional[str] = None
+            has_pdf_in_plan = False
+            for _, prev_np in step_pairs[: i + 1]:
+                if self._is_pdf_clause(prev_np):
+                    latest_artifact_kind = "pdf"
+                    has_pdf_in_plan = True
+                elif self._extract_research_topic(prev_np) is not None:
+                    latest_artifact_kind = "report"
+                elif self._is_screenshot_clause(prev_np):
+                    latest_artifact_kind = "screenshot"
+            label_source = rp if re.match(r"^(?:type|write|enter\s+text|input)\b", np) else np
+            if is_research:
+                step_agent = "general"
+            elif is_wait_step or is_pdf or is_tg:
+                step_agent = "workflow"
+            else:
+                step_agent = "computer_control"
+            tasks.append({
+                "id": idx,
+                "label": self._format_step_label(
+                    label_source,
+                    opened_app=preview_app,
+                    has_pdf=has_pdf_in_plan,
+                    artifact_kind=latest_artifact_kind,
+                ),
+                "status": "pending",
+                "agent": step_agent,
+            })
+            units.append({
+                "kind": "single",
+                "raw": rp,
+                "norm": np,
+                "task_indices": [idx],
+            })
+            m_open = re.match(r"^(?:open|launch|start|run)\s+(.+)$", np)
+            if m_open:
+                t_clean = re.sub(r"^(?:the|my|a|an)\s+", "", m_open.group(1).strip())
+                preview_app = None if t_clean in ("new tab", "another tab", "tab", "new window") else t_clean
+            else:
+                sys_preview = match_system_command(np)
+                if sys_preview and sys_preview.get("action") == "open_settings":
+                    preview_app = "settings"
+                elif sys_preview and sys_preview.get("action") == "file_navigate":
+                    preview_app = "explorer"
+                elif sys_preview and sys_preview.get("action") == "browser":
+                    preview_app = None
+            i += 1
+
+        return units, tasks
+
     async def execute(self, user_input: str) -> Dict[str, Any]:
-        """Execute the command, handling compound commands."""
-        u = user_input.lower().strip()
+        """Execute single or multi-step command sequences with context & live HUD tracking."""
+        self.clear_cancel()
+        self._narrated_count = 0
+        self._active_command = (user_input or "").strip()
+        u = self._normalize_command(user_input)
         self.logger.info(f"Fast routing: '{u}'")
-        
-        # Split compound commands on " and "
-        parts = re.split(r'\s+and\s+', u)
-        
-        results = []
-        for part in parts:
-            part = part.strip()
-            result = await self._execute_single(part)
-            results.append(result)
-        
-        # Combine responses
+        task_id = f"mt-{int(time.time() * 1000)}"
+
+        units, tasks = self._build_execution_plan(user_input)
+        if not units:
+            return {"response": "My apologies, sir. I could not parse that instruction.", "action_taken": False}
+
+        exec_ctx: Dict[str, Any] = {
+            "opened_app": None,
+            "is_browser": None,
+            "opened_site": None,
+            "active_context": None,
+            "needs_window_settle": False,
+            "last_topic": None,
+            "last_summary": None,
+            "last_report_path": None,
+            "last_artifact": None,
+            "last_artifact_type": None,
+        }
+
+        is_multitask = len(tasks) > 1 or any(
+            unit["kind"] in ("youtube_play", "youtube_search")
+            or re.match(r"^(?:open|launch|start|run|go\s+to|navigate\s+to)\s+", unit.get("norm", ""))
+            for unit in units
+        ) and len(tasks) >= 2
+
+        if is_multitask:
+            self._emit_multitask("multitask_start", "Indra Multitasking", tasks, task_id, command=self._active_command)
+
+        def _finish_cancelled() -> Dict[str, Any]:
+            for t in tasks:
+                if t["status"] in ("pending", "in_progress"):
+                    t["status"] = "skipped"
+            if is_multitask:
+                self._emit_multitask("multitask_end", "Indra Multitasking", tasks, task_id, command=self._active_command, outcome="stopped")
+            return {"response": "Task sequence stopped, sir.", "action_taken": False, "stopped": True}
+
+        results: List[Dict[str, Any]] = []
+        total_units = len(units)
+        for unit_idx, unit in enumerate(units):
+            if self.is_cancelled():
+                return _finish_cancelled()
+
+            is_last_unit = unit_idx == total_units - 1
+            kind = unit["kind"]
+            t_indices = unit["task_indices"]
+
+            if kind == "youtube_play":
+                clean_q = unit["query"]
+
+                async def _yt_progress(sub_idx: int, status: str, base_indices=t_indices):
+                    if is_multitask and 0 <= sub_idx < len(base_indices):
+                        tasks[base_indices[sub_idx]]["status"] = status
+                        self._emit_multitask("multitask_update", "Indra Multitasking", tasks, task_id, command=self._active_command)
+
+                res = await self._handle_play_youtube(
+                    {
+                        "query": clean_q,
+                        "search_explicit": unit.get("search_explicit", False),
+                        "_progress_cb": _yt_progress,
+                        "browser_app": exec_ctx.get("is_browser"),
+                    },
+                    unit["raw"],
+                )
+                if res.get("stopped") or self.is_cancelled():
+                    return _finish_cancelled()
+                results.append(res)
+                if is_multitask:
+                    ok = res.get("action_taken", True)
+                    for ti in t_indices:
+                        if tasks[ti]["status"] != "done":
+                            tasks[ti]["status"] = "done" if ok else "failed"
+                    self._emit_multitask("multitask_update", "Indra Multitasking", tasks, task_id, command=self._active_command)
+                exec_ctx["opened_site"] = "youtube"
+                exec_ctx["opened_app"] = None
+                exec_ctx["active_context"] = "site"
+                exec_ctx["needs_window_settle"] = True
+                if not await self._sleep_cancelable(0.2):
+                    return _finish_cancelled()
+
+            elif kind == "youtube_search":
+                clean_q = unit["query"]
+                browser_app = exec_ctx.get("is_browser")
+                search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(clean_q)}"
+                if is_multitask:
+                    tasks[t_indices[0]]["status"] = "in_progress"
+                    self._emit_multitask("multitask_update", "Indra Multitasking", tasks, task_id, command=self._active_command)
+
+                async def _yt_s1():
+                    await self._open_url_visible("https://www.youtube.com", prefer_same_tab=False, browser_app=browser_app)
+                    ok = await self._wait_for_youtube_window(2.8)
+                    if ok:
+                        await self._ensure_compact_window(("youtube", "brave", "chrome", "edge", "firefox"), delay=0.0)
+                    return ok
+
+                if not await self._perform_with_speech(self._next_step_phrase("youtube_open"), _yt_s1):
+                    return _finish_cancelled()
+
+                if is_multitask:
+                    tasks[t_indices[0]]["status"] = "done"
+                    if len(t_indices) > 1:
+                        tasks[t_indices[1]]["status"] = "in_progress"
+                    self._emit_multitask("multitask_update", "Indra Multitasking", tasks, task_id, command=self._active_command)
+
+                async def _yt_s2():
+                    await self._search_youtube_visibly(clean_q, search_url, browser_app=browser_app)
+                    return await self._sleep_cancelable(1.2)
+
+                if not await self._perform_with_speech(self._next_step_phrase("youtube_search", clean_q, is_last=is_last_unit), _yt_s2):
+                    return _finish_cancelled()
+
+                res = {
+                    "response": f"Opened YouTube and searched for '{clean_q}', sir.",
+                    "spoken": f"opened YouTube and searched for {clean_q}",
+                    "action_taken": True,
+                }
+                results.append(res)
+                if is_multitask:
+                    for ti in t_indices:
+                        tasks[ti]["status"] = "done"
+                    self._emit_multitask("multitask_update", "Indra Multitasking", tasks, task_id, command=self._active_command)
+                exec_ctx["opened_site"] = "youtube"
+                exec_ctx["opened_app"] = None
+                exec_ctx["active_context"] = "site"
+                exec_ctx["needs_window_settle"] = True
+                if not await self._sleep_cancelable(0.2):
+                    return _finish_cancelled()
+
+            else:
+                ti = t_indices[0]
+                raw_part = unit["raw"]
+                norm_part = unit["norm"]
+                phrase = ""
+                if is_multitask:
+                    tasks[ti]["status"] = "in_progress"
+                    self._emit_multitask("multitask_update", "Indra Multitasking", tasks, task_id, command=self._active_command)
+                    phrase = self._build_single_step_phrase(norm_part, exec_ctx, is_last=is_last_unit)
+
+                async def _run_single_unit():
+                    if unit_idx > 0 and exec_ctx.get("needs_window_settle"):
+                        interacts_with_ui = bool(
+                            re.match(r"^(?:search|google|find|type|write|enter\s+text|input|press|hit|tap)\b", norm_part)
+                            or re.match(r"^(?:take|click|capture|snap)\s+(?:a\s+|the\s+)?(?:picture|photo|selfie|pic|snap)$", norm_part)
+                            or norm_part in {"save", "save file", "save document", "save it", "copy", "paste", "select all", "new tab", "close tab", "scroll down", "scroll up"}
+                            or "screenshot" in norm_part
+                        )
+                        if interacts_with_ui:
+                            settle = 2.0 if exec_ctx.get("opened_app") == "camera" else 1.2
+                            if not await self._sleep_cancelable(settle):
+                                return {"stopped": True, "action_taken": False}
+                        exec_ctx["needs_window_settle"] = False
+                    return await self._execute_single(norm_part, raw_part=raw_part, exec_ctx=exec_ctx)
+
+                result = await self._perform_with_speech(phrase, _run_single_unit)
+                if (result and result.get("stopped")) or self.is_cancelled():
+                    return _finish_cancelled()
+                results.append(result)
+
+                if is_multitask:
+                    tasks[ti]["status"] = "done" if result.get("action_taken", True) else "failed"
+                    self._emit_multitask("multitask_update", "Indra Multitasking", tasks, task_id, command=self._active_command)
+                    if not await self._sleep_cancelable(0.15):
+                        return _finish_cancelled()
+
+        if is_multitask:
+            outcome = "failed" if any(t["status"] == "failed" for t in tasks) else "done"
+            self._emit_multitask("multitask_end", "Indra Multitasking", tasks, task_id, command=self._active_command, outcome=outcome)
+
+        # Combine responses into warm, human conversational text & naturally paced speech
         if len(results) == 1:
             return results[0]
         else:
-            combined_response = " and ".join([r.get("response", "Done") for r in results])
+            clauses: List[str] = []
+            spoken_clauses: List[str] = []
+            all_ok = all(r.get("action_taken", True) for r in results)
+
+            def _extract_settings_term(text: str) -> Optional[str]:
+                m = re.match(r"^(?:opened|searched)\s+(?:windows\s+)?settings\s+for\s+(.+)$", text, re.I)
+                if m:
+                    return m.group(1)
+                m = re.match(r"^opened\s+(.+?)\s+settings$", text, re.I)
+                return m.group(1) if m else None
+
+            def _append_clause(target: List[str], item: str, spoken_mode: bool = False) -> None:
+                term = (
+                    _extract_settings_term(item)
+                    if target and re.match(r"^opened windows settings(?:\s+\([^)]+\))?$", target[-1], re.I)
+                    else None
+                )
+                if term:
+                    if spoken_mode:
+                        clean_term = term.strip("'\"")
+                        target[-1] = f"pulled up {clean_term} in Windows Settings"
+                    else:
+                        target[-1] = f"opened Windows Settings and looked up {term}"
+                else:
+                    target.append(item)
+
+            for r in results:
+                txt = (r.get("response") or "Completed the step.").strip()
+                txt = re.sub(
+                    r"^(?:Certainly,\s*sir\.\s*|Right away,\s*sir\.\s*|Understood,\s*sir\.\s*|Very well,\s*sir\.\s*|My apologies,\s*sir\.\s*)",
+                    "",
+                    txt,
+                    flags=re.IGNORECASE,
+                )
+                txt = re.sub(r",?\s*sir\.?$", "", txt, flags=re.IGNORECASE).strip().rstrip(".")
+                if txt:
+                    low_txt = txt[0].lower() + txt[1:] if len(txt) > 1 else txt.lower()
+                    _append_clause(clauses, low_txt, spoken_mode=False)
+
+                s_txt = (r.get("spoken") or txt).strip().rstrip(".")
+                # Keep spoken phrasing human — never read raw filesystem paths or underscore filenames aloud
+                s_txt = re.sub(r"\s+and\s+saved\s+to\s+[a-z]:\\[^\n;]+", " and saved it to your Screenshots folder", s_txt, flags=re.IGNORECASE)
+                s_txt = re.sub(r"\s+at\s+(?:workspace[\\/][^\s,;]+|[a-z]:\\[^\s,;]+)", "", s_txt, flags=re.IGNORECASE)
+                s_txt = re.sub(r"\s*\([a-z0-9_.\-]+\.(?:md|pdf|png)\)", "", s_txt, flags=re.IGNORECASE)
+                if s_txt:
+                    low_s = s_txt[0].lower() + s_txt[1:] if len(s_txt) > 1 else s_txt.lower()
+                    _append_clause(spoken_clauses, low_s, spoken_mode=True)
+
+            def _human_join(items: List[str], two_sentence_split: bool = False) -> str:
+                if not items:
+                    return ""
+                if len(items) == 1:
+                    return f"I {items[0]}."
+                if len(items) == 2:
+                    return f"I {items[0]}, and {items[1]}."
+                if two_sentence_split and len(items) >= 3:
+                    mid = items[:-1]
+                    first_part = ", ".join(mid[:-1]) + f", and {mid[-1]}" if len(mid) > 1 else mid[0]
+                    return f"I {first_part}. After that, I've also {items[-1]}."
+                return "I " + ", ".join(items[:-1]) + f", and {items[-1]}."
+
+            if all_ok:
+                written_body = _human_join(clauses)
+                combined_response = (
+                    f"Everything is ready, sir. {written_body}" if written_body else "Everything is ready, sir."
+                )
+                spoken_body = _human_join(spoken_clauses, two_sentence_split=True)
+                spoken_summary = (
+                    f"All finished, sir! {spoken_body}" if spoken_body else "All finished, sir!"
+                )
+            else:
+                written_body = ", ".join(clauses)
+                combined_response = (
+                    f"I ran into an issue finishing everything, sir: {written_body}."
+                    if written_body else "Some tasks could not be completed, sir."
+                )
+                spoken_summary = "I finished what I could, sir... though one step hit an issue. You can check the details in chat."
+
             return {
                 "response": combined_response,
-                "action_taken": True,
-                "results": results
+                "spoken_response": spoken_summary,
+                "action_taken": any(r.get("action_taken", False) for r in results),
+                "results": results,
             }
 
-    async def _execute_single(self, command: str) -> Dict[str, Any]:
-        """Execute a single command (no 'and' splits)."""
-        
+    async def _execute_single(self, command: str, raw_part: Optional[str] = None, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Execute a single command clause with optional cross-step execution context."""
+        command = self._normalize_command(command)
+        raw_clean = re.sub(r'\s+', ' ', (raw_part or command).strip())
+        # Strip leading polite words from raw_clean case-insensitively to preserve typed text case
+        raw_clean = re.sub(
+            r'^(?:(?:ok|okay|alright|hey\s+indra|hi\s+indra|hello\s+indra|indra|please|kindly|can\s+you|could\s+you|would\s+you|now|just)\b[\s,]*)+',
+            '',
+            raw_clean,
+            flags=re.IGNORECASE,
+        ).strip()
+
+        # Check for media/song play commands in single part
+        if (command.startswith("play ") or "play song" in command or "play music" in command) and not command.startswith("play/pause"):
+            clean_q = re.sub(r'\b(play|the|first|fist|song|songs|video|music|track|on\s+youtube)\b', ' ', command).strip()
+            return await self._handle_play_youtube({"query": clean_q or "songs"}, command)
+
+        # Camera photo capture: "take a picture", "click a picture", "take a photo"
+        if re.match(r"^(?:take|click|capture|snap)\s+(?:a\s+|the\s+)?(?:picture|photo|selfie|pic|snap)$", command):
+            return await self._handle_camera_photo(exec_ctx=exec_ctx)
+
+        # Typing into currently active window: "type hello", "write Hello World"
+        m_type = re.match(r"^(?:type|write|enter\s+text|input)\s+(.+)$", raw_clean, re.IGNORECASE)
+        if m_type:
+            text_val = m_type.group(1).strip().strip('"').strip("'")
+            return await self._handle_type_text(text_val)
+
+        # Keypress & UI shortcuts
+        m_press = re.match(r"^(?:press|hit|tap)\s+(.+)$", command)
+        if m_press:
+            return await self._handle_press_key(m_press.group(1).strip())
+
+        if (
+            command in ("new tab", "close tab")
+            or re.match(r"^(?:open|create|make|start)\s+(?:a\s+|an\s+|another\s+)?new\s+tab$", command)
+        ):
+            op = "close_tab" if command == "close tab" else "new_tab"
+            return await self._handle_browser({"operation": op}, command, exec_ctx=exec_ctx)
+
+        shortcut_map = {
+            "save": "ctrl+s", "save file": "ctrl+s", "save document": "ctrl+s", "save it": "ctrl+s",
+            "copy": "ctrl+c", "copy that": "ctrl+c", "copy it": "ctrl+c",
+            "paste": "ctrl+v", "paste it": "ctrl+v",
+            "select all": "ctrl+a",
+            "switch window": "alt+tab",
+        }
+        if command in shortcut_map:
+            return await self._handle_press_key(shortcut_map[command])
+
+        if command in ("scroll down", "scroll up"):
+            try:
+                import pyautogui
+                pyautogui.scroll(-500 if command == "scroll down" else 500)
+                return {"response": f"Scrolled {'down' if command == 'scroll down' else 'up'}, sir.", "action_taken": True}
+            except Exception as e:
+                return {"response": f"My apologies, sir. Could not scroll: {e}", "action_taken": False}
+
+        # Explicit pause/wait between steps
+        m_wait = re.match(r"^(?:wait|pause|sleep)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)?$", command)
+        if m_wait:
+            secs = min(float(m_wait.group(1)), 30.0)
+            await asyncio.sleep(secs)
+            return {"response": f"Paused for {secs:g} seconds, sir.", "action_taken": True}
+
+        # 0a. Workflow actions: Web Research, PDF generation, Telegram artifact delivery
+        research_topic = self._extract_research_topic(command)
+        if research_topic:
+            return await self._handle_research_topic(research_topic, exec_ctx=exec_ctx)
+
+        if self._is_pdf_clause(command):
+            return await self._handle_make_pdf(exec_ctx=exec_ctx)
+
+        if self._is_telegram_artifact_clause(command):
+            return await self._handle_send_telegram(exec_ctx=exec_ctx)
+
+        # Handle context-aware "search <query>" BEFORE standalone system checks if an app was opened
+        m_search = re.match(r"^(?:search|google|find)\s+(?:for\s+)?(.+)$", command)
+        if m_search:
+            query = m_search.group(1).strip()
+            if exec_ctx and (exec_ctx.get("opened_app") or exec_ctx.get("is_browser") or exec_ctx.get("opened_site")):
+                return await self._handle_contextual_search(query, exec_ctx)
+            return await self._search(query)
+
         # 0. Check for system commands first (power, volume, brightness, display, etc.)
         sys_cmd = match_system_command(command)
         if sys_cmd:
-            return await self._handle_system_command(sys_cmd, command)
-        
-        # 1. App Launch: "open notepad", "launch chrome"
+            res = await self._handle_system_command(sys_cmd, command, exec_ctx=exec_ctx)
+            if exec_ctx is not None and sys_cmd.get("action") in ("open_settings", "launch", "file_navigate"):
+                exec_ctx["opened_site"] = None
+                exec_ctx["is_browser"] = None
+                exec_ctx["active_context"] = "app"
+                if sys_cmd["action"] == "open_settings":
+                    exec_ctx["opened_app"] = "settings"
+                elif sys_cmd["action"] == "file_navigate":
+                    exec_ctx["opened_app"] = "explorer"
+                else:
+                    exec_ctx["opened_app"] = sys_cmd.get("params", {}).get("app") or None
+                exec_ctx["needs_window_settle"] = True
+            return res
+
+        # 1. App Launch: "open notepad", "launch chrome", "open settings"
         match = re.match(r"^(open|launch|start|run)\s+(.+)$", command)
         if match:
             target = match.group(2).strip()
-            return await self._handle_open(target)
-        
+            return await self._handle_open(target, exec_ctx=exec_ctx)
+
         # 2. Navigation: "go to youtube.com"
         match = re.match(r"^(go\s+to|navigate\s+to|visit)\s+(.+)$", command)
         if match:
             url = match.group(2).strip()
-            return await self._navigate(url)
-        
-        # 3. Search: "search python tutorials", "google cats"
-        match = re.match(r"^(search|google)\s+(?:for\s+)?(.+)$", command)
-        if match:
-            query = match.group(2).strip()
-            return await self._search(query)
+            return await self._navigate(url, exec_ctx=exec_ctx)
         
         # 4. Process management: "kill process chrome", "end task notepad"
         match = re.match(r"^(kill\s+process|end\s+task)\s+(.+)$", command)
@@ -157,9 +1272,247 @@ class CommandRouter:
         # Fallback - couldn't parse
         return {"response": f"Couldn't parse: {command}", "action_taken": False}
 
+    # ======================== RESEARCH / PDF / TELEGRAM WORKFLOW HANDLERS ========================
+
+    async def _handle_research_topic(self, topic: str, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Run deep research on a topic via DeepResearchSkill (with Wikipedia fallback) and save Markdown report."""
+        slug = re.sub(r"[^a-z0-9]+", "_", (topic or "topic").lower()).strip("_")[:40] or "topic"
+        report_dir = os.path.join("workspace", "reports")
+        os.makedirs(report_dir, exist_ok=True)
+        out_md = os.path.join(report_dir, f"research_{slug}_{int(time.time())}.md").replace("\\", "/")
+
+        def _research_progress(msg: str) -> None:
+            if self.progress_callback:
+                try:
+                    self.progress_callback("step", "system", f"🔬 {msg}", None)
+                except Exception:
+                    pass
+
+        report_path = ""
+        summary = ""
+        canonical_topic = topic
+        succeeded = False
+
+        if self.skill_router:
+            try:
+                exec_res = await self.skill_router.execute_skill_action(
+                    "research",
+                    "deep_research",
+                    {
+                        "topic": topic,
+                        "query": topic,
+                        "limit": 6,
+                        "output_path": out_md,
+                        "progress_cb": _research_progress,
+                    },
+                )
+                skill_res = getattr(exec_res, "result", None) if exec_res is not None else None
+                if getattr(exec_res, "success", False) and skill_res and getattr(skill_res, "success", False):
+                    data = getattr(skill_res, "data", None) or {}
+                    report_path = (data.get("report_path") or out_md)
+                    canonical_topic = (data.get("canonical_topic") or topic).strip() or topic
+                    summary = (data.get("summary") or getattr(skill_res, "message", "") or "").strip()
+                    succeeded = bool(report_path and os.path.exists(report_path))
+            except Exception as exc:
+                self.logger.warning(f"DeepResearchSkill failed for '{topic}': {exc}")
+
+        if not succeeded:
+            try:
+                from agent.tools.web_search import WebSearchTool
+                tool = WebSearchTool()
+                raw_json = await asyncio.to_thread(tool.search, topic, 3)
+                findings = []
+                if raw_json and raw_json.startswith("["):
+                    import json as _json
+                    findings = _json.loads(raw_json)
+                if findings:
+                    lines = [f"# Research Report: {topic.title()}", "", "## Executive Summary", ""]
+                    lines.append(f"Research compiled from {len(findings)} reference source(s) on **{topic}**.")
+                    lines.extend(["", "---", "", "## Detailed Findings", ""])
+                    summary_parts = []
+                    for i, item in enumerate(findings, 1):
+                        title = item.get("title", topic.title())
+                        link = item.get("link", "")
+                        snippet = (item.get("snippet", "") or "").strip()
+                        lines.append(f"### {i}. [{title}]({link})")
+                        lines.append("")
+                        lines.append(snippet)
+                        lines.append("")
+                        if snippet:
+                            summary_parts.append(f"{title}: {snippet[:260]}")
+                    lines.append(f"*Report generated on {time.strftime('%Y-%m-%d %H:%M:%S')}*")
+                    with open(out_md, "w", encoding="utf-8") as f:
+                        f.write("\n".join(lines))
+                    report_path = out_md
+                    summary = "\n".join(summary_parts) if summary_parts else f"Research report compiled on {topic}."
+                    succeeded = True
+                elif raw_json and "error" not in raw_json.lower():
+                    with open(out_md, "w", encoding="utf-8") as f:
+                        f.write(f"# Research Report: {topic.title()}\n\n## Findings\n\n{raw_json}\n")
+                    report_path = out_md
+                    summary = raw_json
+                    succeeded = True
+            except Exception as fb_exc:
+                self.logger.warning(f"Fallback research failed for '{topic}': {fb_exc}")
+
+        if not succeeded:
+            # Ensure downstream PDF/Telegram steps fail honestly if nothing could be gathered
+            if exec_ctx is not None:
+                exec_ctx["last_topic"] = topic
+            return {
+                "response": f"My apologies, sir. I could not gather research results for '{topic}'.",
+                "spoken": f"could not complete research on {topic}",
+                "action_taken": False,
+            }
+
+        if exec_ctx is not None:
+            exec_ctx["last_topic"] = canonical_topic
+            exec_ctx["last_summary"] = summary
+            exec_ctx["last_report_path"] = report_path
+            exec_ctx["last_artifact"] = report_path
+            exec_ctx["last_artifact_type"] = "md"
+
+        return {
+            "response": f"Researched '{canonical_topic}' and saved the report ({os.path.basename(report_path)}), sir.",
+            "spoken": f"researched {canonical_topic}",
+            "action_taken": True,
+            "report_path": report_path,
+        }
+
+    async def _handle_make_pdf(self, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Render the latest research/report Markdown (or summary) into a formatted PDF file."""
+        ctx = exec_ctx or {}
+        md_path = ctx.get("last_report_path")
+        if not md_path or not os.path.exists(md_path):
+            summary = ctx.get("last_summary")
+            topic = ctx.get("last_topic") or "Report"
+            if summary:
+                os.makedirs(os.path.join("workspace", "reports"), exist_ok=True)
+                slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:40] or "report"
+                md_path = os.path.join("workspace", "reports", f"report_{slug}_{int(time.time())}.md").replace("\\", "/")
+                with open(md_path, "w", encoding="utf-8") as f:
+                    f.write(f"# {topic.title()}\n\n{summary}\n")
+                ctx["last_report_path"] = md_path
+            else:
+                return {
+                    "response": "My apologies, sir. There is no research content ready to convert into a PDF.",
+                    "spoken": "could not create the PDF because no research content was ready",
+                    "action_taken": False,
+                }
+
+        from agent.skills.mission.skill import render_markdown_to_pdf
+        topic = ctx.get("last_topic") or "Research Report"
+        pdf_path = await render_markdown_to_pdf(md_path, title=f"Research Report: {topic}")
+        if not pdf_path or not os.path.exists(pdf_path):
+            return {
+                "response": "My apologies, sir. Failed to render the PDF file.",
+                "spoken": "could not create the PDF file",
+                "action_taken": False,
+            }
+
+        ctx["last_artifact"] = pdf_path
+        ctx["last_artifact_type"] = "pdf"
+        return {
+            "response": f"Created the PDF report at {pdf_path}, sir.",
+            "spoken": "created the PDF report",
+            "action_taken": True,
+            "pdf_path": pdf_path,
+        }
+
+    async def _handle_send_telegram(self, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Deliver the generated PDF, screenshot, or report artifact via TelegramSkill."""
+        if not self.skill_router:
+            return {
+                "response": "My apologies, sir. Telegram skill is not connected.",
+                "spoken": "could not send to Telegram because Telegram is not connected",
+                "action_taken": False,
+            }
+
+        ctx = exec_ctx or {}
+        artifact = ctx.get("last_artifact")
+        artifact_type = ctx.get("last_artifact_type")
+        topic = ctx.get("last_topic")
+
+        if artifact and os.path.exists(artifact):
+            ext = os.path.splitext(str(artifact))[1].lower()
+            is_image = artifact_type == "screenshot" or ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+            is_pdf = ext == ".pdf"
+            if is_image:
+                caption = "Screenshot"
+                action = "send_photo"
+            elif topic:
+                caption = f"Research Report: {topic}"
+                action = "send_document"
+            else:
+                caption = f"File: {os.path.basename(artifact)}"
+                action = "send_document"
+
+            exec_res = await self.skill_router.execute_skill_action(
+                "telegram",
+                action,
+                {"path": artifact, "caption": caption[:1000]},
+            )
+            skill_res = getattr(exec_res, "result", None)
+            ok = bool(getattr(exec_res, "success", False) and (skill_res is None or getattr(skill_res, "success", True)))
+            if not ok and action == "send_photo":
+                exec_res = await self.skill_router.execute_skill_action(
+                    "telegram",
+                    "send_document",
+                    {"path": artifact, "caption": caption[:1000]},
+                )
+                skill_res = getattr(exec_res, "result", None)
+                ok = bool(getattr(exec_res, "success", False) and (skill_res is None or getattr(skill_res, "success", True)))
+
+            if ok:
+                if is_image:
+                    return {
+                        "response": f"Sent the screenshot ({os.path.basename(artifact)}) to Telegram, sir.",
+                        "spoken": "sent the screenshot to Telegram",
+                        "action_taken": True,
+                    }
+                return {
+                    "response": f"Sent {os.path.basename(artifact)} to Telegram, sir.",
+                    "spoken": "sent the PDF report to Telegram" if is_pdf else "sent the report to Telegram",
+                    "action_taken": True,
+                }
+            err = getattr(skill_res, "error", None) or getattr(exec_res, "error", None) or "Unknown Telegram error"
+            return {
+                "response": f"Failed to send {'screenshot' if is_image else 'file'} to Telegram: {err}",
+                "spoken": "could not send the screenshot to Telegram" if is_image else "could not send the file to Telegram",
+                "action_taken": False,
+            }
+
+        summary = ctx.get("last_summary")
+        if summary:
+            exec_res = await self.skill_router.execute_skill_action(
+                "telegram",
+                "send_message",
+                {"message": summary[:4000]},
+            )
+            skill_res = getattr(exec_res, "result", None)
+            ok = bool(getattr(exec_res, "success", False) and (skill_res is None or getattr(skill_res, "success", True)))
+            if ok:
+                return {
+                    "response": "Sent the summary to Telegram, sir.",
+                    "spoken": "sent the summary to Telegram",
+                    "action_taken": True,
+                }
+            err = getattr(skill_res, "error", None) or getattr(exec_res, "error", None) or "Unknown Telegram error"
+            return {
+                "response": f"Failed to send message to Telegram: {err}",
+                "spoken": "could not send the message to Telegram",
+                "action_taken": False,
+            }
+
+        return {
+            "response": "My apologies, sir. No report or file was generated to send to Telegram.",
+            "spoken": "there was nothing ready to send to Telegram",
+            "action_taken": False,
+        }
+
     # ======================== SYSTEM COMMAND HANDLER ========================
 
-    async def _handle_system_command(self, cmd_info: Dict[str, Any], original_text: str) -> Dict[str, Any]:
+    async def _handle_system_command(self, cmd_info: Dict[str, Any], original_text: str, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Handle a system-level command matched from the pc_commands registry."""
         action = cmd_info["action"]
         params = cmd_info.get("params", {})
@@ -176,7 +1529,7 @@ class CommandRouter:
             elif action == "window_management":
                 return await self._handle_window_management(params, original_text)
             elif action == "screenshot":
-                return await self._handle_screenshot(params, original_text)
+                return await self._handle_screenshot(params, original_text, exec_ctx=exec_ctx)
             elif action == "screen_record":
                 return await self._handle_screen_record(params, original_text)
             elif action == "file_navigate":
@@ -187,16 +1540,143 @@ class CommandRouter:
                 return await self._handle_system_maintenance(params, original_text)
             elif action == "open_settings":
                 return await self._handle_open_settings(params, original_text)
+            elif action == "browser":
+                return await self._handle_browser(params, original_text, exec_ctx=exec_ctx)
             elif action == "network":
                 return await self._handle_network(params, original_text)
             elif action == "launch":
                 app = params.get("app_name", "")
-                return await self._handle_open(app)
+                return await self._handle_open(app, exec_ctx=exec_ctx)
+            elif action in ["play_youtube", "youtube_play"]:
+                return await self._handle_play_youtube(params, original_text)
+            elif action == "webcam":
+                op = params.get("operation", "")
+                if op == "take_photo":
+                    return await self._handle_camera_photo(exec_ctx=exec_ctx)
+                await self.command_runner.run("start microsoft.windows.camera:")
+                return {"response": "Opening Camera, sir.", "action_taken": True}
+            elif action == "audio":
+                op = params.get("operation", "")
+                if op in ["play", "pause", "play_pause", "toggle"]:
+                    try:
+                        import pyautogui
+                        pyautogui.press('playpause')
+                        return {"response": "Toggled media playback.", "action_taken": True}
+                    except Exception as e:
+                        return {"response": f"Audio control failed: {e}", "action_taken": False}
+                elif op in ["stop", "stop_playback"]:
+                    try:
+                        import pyautogui
+                        pyautogui.press('stop')
+                        return {"response": "Stopped media playback.", "action_taken": True}
+                    except Exception as e:
+                        return {"response": f"Audio control failed: {e}", "action_taken": False}
+                elif "song" in original_text or "music" in original_text or "play" in original_text:
+                    clean_q = re.sub(r'\b(play|the|first|fist|song|songs|video|music|track|on\s+youtube)\b', ' ', original_text).strip()
+                    return await self._handle_play_youtube({"query": clean_q or "songs"}, original_text)
+                else:
+                    return {"response": f"Audio action '{op}' executed.", "action_taken": True}
             else:
                 return {"response": f"Unknown system action: {action}", "action_taken": False}
         except Exception as e:
             self.logger.error(f"System command failed: {e}")
             return {"response": f"Failed to execute: {e}", "action_taken": False}
+
+    # ======================== BROWSER CONTROL ========================
+
+    async def _handle_browser(
+        self,
+        params: Dict[str, Any],
+        original_text: str,
+        exec_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Handle browser tab, navigation, zoom, and scroll actions cleanly with context tracking."""
+        op = (params or {}).get("operation", "new_tab")
+        import pyautogui
+
+        async def _focus_browser() -> bool:
+            if os.name == "nt":
+                ok, _ = await asyncio.to_thread(self._find_and_focus_browser_sync, False)
+                return bool(ok)
+            return False
+
+        if op == "new_tab":
+            focused = await _focus_browser()
+            if focused or os.name != "nt":
+                pyautogui.hotkey("ctrl", "t")
+                await asyncio.sleep(0.28)
+            else:
+                webbrowser.open("https://www.google.com")
+                await self._ensure_compact_window(("google", "brave", "chrome", "edge", "firefox"), delay=0.6)
+            if exec_ctx is not None:
+                exec_ctx["opened_site"] = None
+                exec_ctx["opened_app"] = None
+                if not exec_ctx.get("is_browser"):
+                    exec_ctx["is_browser"] = "browser"
+                exec_ctx["active_context"] = "browser"
+                exec_ctx["needs_window_settle"] = True
+            return {"response": "Opened a new browser tab, sir.", "spoken": "opened a new tab", "action_taken": True}
+
+        if op in ("scroll_down", "scroll_up", "page_down", "page_up"):
+            await _focus_browser()
+            if op in ("scroll_down", "scroll_up"):
+                pyautogui.scroll(-500 if op == "scroll_down" else 500)
+            else:
+                pyautogui.press("pagedown" if op == "page_down" else "pageup")
+            return {"response": "Scrolled in your browser, sir.", "action_taken": True}
+
+        browser_shortcuts = {
+            "close_tab": ("ctrl", "w"),
+            "close_window": ("alt", "f4"),
+            "reopen_tab": ("ctrl", "shift", "t"),
+            "next_tab": ("ctrl", "tab"),
+            "prev_tab": ("ctrl", "shift", "tab"),
+            "new_window": ("ctrl", "n"),
+            "incognito": ("ctrl", "shift", "n"),
+            "duplicate_tab": ("ctrl", "l"),
+            "back": ("alt", "left"),
+            "forward": ("alt", "right"),
+            "refresh": ("f5",),
+            "hard_refresh": ("ctrl", "shift", "r"),
+            "stop_loading": ("escape",),
+            "scroll_top": ("home",),
+            "scroll_bottom": ("end",),
+            "zoom_in": ("ctrl", "equal"),
+            "zoom_out": ("ctrl", "minus"),
+            "zoom_reset": ("ctrl", "0"),
+            "bookmark": ("ctrl", "d"),
+            "show_bookmarks": ("ctrl", "shift", "o"),
+            "show_bookmarks_bar": ("ctrl", "shift", "b"),
+            "hide_bookmarks_bar": ("ctrl", "shift", "b"),
+            "show_history": ("ctrl", "h"),
+            "show_downloads": ("ctrl", "j"),
+            "inspect": ("ctrl", "shift", "i"),
+            "dev_tools": ("f12",),
+            "console": ("ctrl", "shift", "j"),
+            "view_source": ("ctrl", "u"),
+            "print": ("ctrl", "p"),
+            "save_pdf": ("ctrl", "p"),
+            "find_replace": ("ctrl", "f"),
+            "copy_url": ("ctrl", "l"),
+        }
+        keys = browser_shortcuts.get(op)
+        if keys:
+            await _focus_browser()
+            if len(keys) == 1:
+                pyautogui.press(keys[0])
+            else:
+                pyautogui.hotkey(*keys)
+            if op == "copy_url":
+                await asyncio.sleep(0.08)
+                pyautogui.hotkey("ctrl", "c")
+            if exec_ctx is not None and op in ("close_tab", "new_window", "incognito", "reopen_tab", "next_tab", "prev_tab"):
+                exec_ctx["opened_site"] = None
+                exec_ctx["opened_app"] = None
+                exec_ctx["active_context"] = "browser"
+            label = op.replace("_", " ")
+            return {"response": f"Executed browser action: {label}, sir.", "action_taken": True}
+
+        return {"response": f"Browser action '{op}' is not supported directly, sir.", "action_taken": False}
 
     # ======================== POWER ========================
 
@@ -444,29 +1924,500 @@ $new = [math]::Max(0, $cur - {step});
             return {"response": f"Failed: {e}", "action_taken": False}
         return {"response": f"Window {action} failed.", "action_taken": False}
 
+    # ======================== YOUTUBE PLAY ========================
+
+    @staticmethod
+    def _set_clipboard_unicode(user32, kernel32, value: str) -> None:
+        CF_UNICODETEXT = 13
+        data_bytes = (value + "\0").encode("utf-16-le")
+        h_mem = kernel32.GlobalAlloc(0x0042, len(data_bytes))
+        if h_mem:
+            p_mem = kernel32.GlobalLock(h_mem)
+            if p_mem:
+                ctypes_mod = __import__("ctypes")
+                ctypes_mod.memmove(p_mem, data_bytes, len(data_bytes))
+                kernel32.GlobalUnlock(h_mem)
+                user32.EmptyClipboard()
+                user32.SetClipboardData(CF_UNICODETEXT, h_mem)
+
+    @staticmethod
+    def _find_and_focus_browser_sync(require_youtube_title: bool = False) -> tuple:
+        """Return (is_browser_active, active_window_title_lower), bringing browser forward if needed."""
+        if os.name != "nt":
+            return False, ""
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            browser_exes = {
+                "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe"
+            }
+
+            def _win_info(hwnd):
+                if not hwnd:
+                    return "", ""
+                pid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                proc_name = ""
+                if pid.value:
+                    hproc = kernel32.OpenProcess(0x1000, False, pid.value)
+                    if hproc:
+                        try:
+                            buf = ctypes.create_unicode_buffer(512)
+                            size = ctypes.c_ulong(512)
+                            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                                proc_name = os.path.basename(buf.value).lower()
+                        finally:
+                            kernel32.CloseHandle(hproc)
+                tbuf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, tbuf, 512)
+                return proc_name, tbuf.value.lower()
+
+            fg = user32.GetForegroundWindow()
+            fg_proc, fg_title = _win_info(fg)
+            fg_ok = (fg_proc in browser_exes or any(k in fg_title for k in ("youtube", "brave", "chrome", "edge", "firefox")))
+            if fg_ok and (not require_youtube_title or "youtube" in fg_title):
+                return True, fg_title
+
+            # Enumerate top-level visible windows to bring YouTube browser tab to foreground
+            matched = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _cb(hwnd, _lp):
+                if user32.IsWindowVisible(hwnd):
+                    p, t = _win_info(hwnd)
+                    if "youtube" in t and (p in browser_exes or p):
+                        matched.append((hwnd, t, True))
+                    elif not require_youtube_title and p in browser_exes:
+                        matched.append((hwnd, t, False))
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if matched:
+                matched.sort(key=lambda x: not x[2])
+                hwnd, t, _ = matched[0]
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE if minimized
+                user32.SetForegroundWindow(hwnd)
+                time.sleep(0.18)
+                return True, t
+            return fg_ok, fg_title
+        except Exception:
+            return False, ""
+
+    @staticmethod
+    def _navigate_active_browser_sync(url: str) -> bool:
+        """If a browser window is available on Windows, navigate its active tab to url."""
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            import pyautogui
+            ok, _ = CommandRouter._find_and_focus_browser_sync(require_youtube_title=False)
+            if not ok:
+                return False
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            prev_clip = None
+            CF_UNICODETEXT = 13
+            if user32.OpenClipboard(0):
+                try:
+                    if user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                        h_old = user32.GetClipboardData(CF_UNICODETEXT)
+                        if h_old:
+                            p_old = kernel32.GlobalLock(h_old)
+                            if p_old:
+                                prev_clip = ctypes.wstring_at(p_old)
+                                kernel32.GlobalUnlock(h_old)
+                    CommandRouter._set_clipboard_unicode(user32, kernel32, url)
+                finally:
+                    user32.CloseClipboard()
+
+            pyautogui.hotkey("ctrl", "l")
+            time.sleep(0.16)
+            pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.10)
+            pyautogui.press("enter")
+            time.sleep(0.12)
+
+            if prev_clip is not None and user32.OpenClipboard(0):
+                try:
+                    CommandRouter._set_clipboard_unicode(user32, kernel32, prev_clip)
+                finally:
+                    user32.CloseClipboard()
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _search_youtube_in_browser_sync(query: str, search_url: str) -> bool:
+        """Visibly focus YouTube search bar, type query, press Enter; verify results loaded or fallback."""
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            import pyautogui
+            ok, title = CommandRouter._find_and_focus_browser_sync(require_youtube_title=True)
+            if not ok or "youtube" not in title:
+                return CommandRouter._navigate_active_browser_sync(search_url)
+
+            # Focus YouTube's search bar using '/' shortcut and type visibly
+            pyautogui.press("/")
+            time.sleep(0.28)
+            pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.08)
+            if all(32 <= ord(c) < 127 for c in query):
+                pyautogui.write(query, interval=0.05)
+            else:
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                if user32.OpenClipboard(0):
+                    try:
+                        CommandRouter._set_clipboard_unicode(user32, kernel32, query)
+                    finally:
+                        user32.CloseClipboard()
+                pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.25)
+            pyautogui.press("enter")
+
+            # Verify YouTube navigated to search results (<title> becomes '<query> - YouTube...')
+            q_lower = query.lower().strip()
+            for _ in range(10):
+                time.sleep(0.18)
+                _, now_title = CommandRouter._find_and_focus_browser_sync(require_youtube_title=True)
+                if q_lower and q_lower.split()[0] in now_title:
+                    return True
+
+            # Fallback cleanly in same tab if homepage modal swallowed '/'
+            return CommandRouter._navigate_active_browser_sync(search_url)
+        except Exception:
+            return False
+
+    async def _wait_for_youtube_window(self, max_wait: float = 3.2) -> bool:
+        """Poll until browser window with YouTube is ready and hydrated, respecting cancel."""
+        elapsed = 0.0
+        while elapsed < max_wait:
+            if self.is_cancelled():
+                return False
+            ok, title = await asyncio.to_thread(self._find_and_focus_browser_sync, True)
+            if ok and "youtube" in title:
+                return await self._sleep_cancelable(1.1)
+            if not await self._sleep_cancelable(0.35):
+                return False
+            elapsed += 0.35
+        return not self.is_cancelled()
+
+    async def _search_youtube_visibly(
+        self,
+        query: str,
+        search_url: str,
+        browser_app: Optional[str] = None,
+    ) -> None:
+        if os.name == "nt":
+            searched = await asyncio.to_thread(self._search_youtube_in_browser_sync, query, search_url)
+            if searched:
+                return
+        await self._open_url_visible(search_url, prefer_same_tab=True, browser_app=browser_app)
+
+    async def _open_url_visible(
+        self,
+        url: str,
+        prefer_same_tab: bool = False,
+        browser_app: Optional[str] = None,
+    ) -> None:
+        """Open URL in user's explicit browser or default system browser (reusing tab when focused)."""
+        if prefer_same_tab:
+            navigated = await asyncio.to_thread(self._navigate_active_browser_sync, url)
+            if navigated:
+                return
+        if browser_app and browser_app != "browser":
+            await self.os_tools.launch_app(browser_app, url)
+            return
+        webbrowser.open(url)
+
+    async def _handle_play_youtube(self, params: Dict, original_text: str) -> Dict[str, Any]:
+        """Handle YouTube search & play step-by-step visibly using default system browser."""
+        clean_q = (params.get("query") or "").strip() or "songs"
+        progress_cb = params.get("_progress_cb")
+        browser_app = params.get("browser_app")
+
+        async def _notify(sub_idx: int, status: str) -> None:
+            if progress_cb:
+                try:
+                    res = progress_cb(sub_idx, status)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+
+        try:
+            # Explicit opt-in Playwright automation only when caller specifies it
+            if params.get("use_playwright") and self.skill_router:
+                skill_res = await self.skill_router.execute_skill_action(
+                    "browser",
+                    "youtube_search_and_play",
+                    {"query": clean_q, **({"_progress_cb": progress_cb} if progress_cb else {})},
+                )
+                if skill_res.success and skill_res.result and skill_res.result.success:
+                    data = skill_res.result.data or {}
+                    title = data.get("title") or clean_q
+                    return {
+                        "response": skill_res.result.message or f"Opened YouTube, searched for '{clean_q}', and started playing '{title}', sir.",
+                        "action_taken": True,
+                        "url": data.get("url", ""),
+                    }
+
+            # Step 1: Open YouTube homepage visibly and resize out of fullscreen
+            await _notify(0, "in_progress")
+
+            async def _step_open_yt():
+                await self._open_url_visible("https://www.youtube.com", prefer_same_tab=False, browser_app=browser_app)
+                ok = await self._wait_for_youtube_window(3.2)
+                if ok:
+                    await self._ensure_compact_window(("youtube", "brave", "chrome", "edge", "firefox"), delay=0.0)
+                return ok
+
+            if not await self._perform_with_speech(self._next_step_phrase("youtube_open"), _step_open_yt):
+                return {"response": "Task sequence stopped, sir.", "action_taken": False, "stopped": True}
+            await _notify(0, "done")
+
+            # Step 2: Type search query inside YouTube visibly & hold on search results list
+            await _notify(1, "in_progress")
+            search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(clean_q)}"
+            lookup_task = asyncio.create_task(asyncio.to_thread(resolve_youtube_video_details, clean_q))
+
+            async def _step_search_yt():
+                await self._search_youtube_visibly(clean_q, search_url, browser_app=browser_app)
+                return await self._sleep_cancelable(3.0)
+
+            if not await self._perform_with_speech(self._next_step_phrase("youtube_search", clean_q), _step_search_yt):
+                lookup_task.cancel()
+                return {"response": "Task sequence stopped, sir.", "action_taken": False, "stopped": True}
+            await _notify(1, "done")
+
+            # Step 3: Open and play the first video in the results list
+            await _notify(2, "in_progress")
+            try:
+                video_url, _, video_title = await asyncio.wait_for(lookup_task, timeout=4.0)
+            except Exception:
+                video_url, video_title = search_url, clean_q
+
+            async def _step_play_yt():
+                if self.is_cancelled():
+                    return False
+                await self._open_url_visible(video_url, prefer_same_tab=True, browser_app=browser_app)
+                await self._ensure_compact_window(("youtube", "brave", "chrome", "edge", "firefox"), delay=0.25)
+                return await self._sleep_cancelable(0.8)
+
+            if not await self._perform_with_speech(self._next_step_phrase("youtube_play"), _step_play_yt):
+                return {"response": "Task sequence stopped, sir.", "action_taken": False, "stopped": True}
+            await _notify(2, "done")
+
+            spoken_short = (
+                f"opened YouTube, searched for {clean_q}, and played the first video"
+                if "watch?v=" in video_url
+                else f"opened YouTube and searched for {clean_q}"
+            )
+            msg = (
+                f"Opened YouTube, searched for '{clean_q}', and started playing '{video_title}', sir."
+                if "watch?v=" in video_url
+                else f"Opened YouTube and searched for '{clean_q}', sir."
+            )
+            return {"response": msg, "spoken": spoken_short, "action_taken": True, "url": video_url}
+        except Exception as e:
+            return {"response": f"My apologies, sir. I could not play YouTube: {e}", "action_taken": False}
+
+    async def _handle_camera_photo(self, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Open Windows Camera (if not already open) and capture a picture visibly."""
+        try:
+            opened_before = (exec_ctx or {}).get("opened_app") == "camera"
+            if not opened_before and os.name == "nt":
+                await self.command_runner.run("start microsoft.windows.camera:")
+                await self._ensure_compact_window(("camera",), ("windowscamera.exe",), delay=1.8)
+                await self._sleep_cancelable(0.8)
+            elif opened_before:
+                await asyncio.sleep(0.5)
+
+            if os.name == "nt":
+                # Focus Windows Camera and invoke the Take Photo button via UI Automation
+                ps_snap = (
+                    "Add-Type -AssemblyName UIAutomationClient; "
+                    "$ws = New-Object -ComObject WScript.Shell; "
+                    "$ws.AppActivate('Camera') | Out-Null; "
+                    "Start-Sleep -Milliseconds 350; "
+                    "$root = [System.Windows.Automation.AutomationElement]::RootElement; "
+                    "$winCond = New-Object System.Windows.Automation.PropertyCondition("
+                    "[System.Windows.Automation.AutomationElement]::NameProperty, 'Camera'); "
+                    "$win = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $winCond); "
+                    "$clicked = $false; "
+                    "if ($win) { "
+                    "$btnCond = New-Object System.Windows.Automation.PropertyCondition("
+                    "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
+                    "[System.Windows.Automation.ControlType]::Button); "
+                    "$btns = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond); "
+                    "foreach ($b in $btns) { "
+                    "$n = $b.Current.Name; $aid = $b.Current.AutomationId; "
+                    "if (($n -match 'Take photo|Take picture') -or ($aid -match 'CaptureButton')) { "
+                    "$inv = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); "
+                    "if ($inv) { $inv.Invoke(); $clicked = $true; break } } } } "
+                    "if ($clicked) { Write-Output 'INVOKED' }"
+                )
+                snap_res = await self.command_runner.run(["powershell", "-NoProfile", "-Command", ps_snap])
+                if "INVOKED" not in (snap_res.stdout or ""):
+                    import pyautogui
+                    pyautogui.press("space")
+
+            return {"response": "Certainly, sir. I have clicked a picture using the Camera.", "action_taken": True}
+        except Exception as e:
+            return {"response": f"My apologies, sir. Could not take a picture: {e}", "action_taken": False}
+
+    # ======================== CONTEXTUAL UI ACTIONS ========================
+
+    async def _handle_type_text(self, text: str) -> Dict[str, Any]:
+        """Type text cleanly into the currently active window."""
+        if not text:
+            return {"response": "Nothing specified to type, sir.", "action_taken": False}
+        try:
+            import pyautogui
+            if all(32 <= ord(c) < 127 for c in text) and "\n" not in text:
+                pyautogui.write(text, interval=0.018)
+            else:
+                import pyperclip
+                pyperclip.copy(text)
+                pyautogui.hotkey("ctrl", "v")
+            return {"response": f"Typed '{text}', sir.", "action_taken": True}
+        except Exception as e:
+            return {"response": f"My apologies, sir. Could not type text: {e}", "action_taken": False}
+
+    async def _handle_press_key(self, key_expr: str) -> Dict[str, Any]:
+        """Press a single key or hotkey combination (e.g., 'enter', 'ctrl+s')."""
+        try:
+            import pyautogui
+            aliases = {"return": "enter", "esc": "escape", "del": "delete", "win": "winleft", "windows": "winleft"}
+            parts = [aliases.get(p.strip().lower(), p.strip().lower()) for p in re.split(r'[+\s]+', key_expr) if p.strip()]
+            if not parts:
+                return {"response": "No key specified, sir.", "action_taken": False}
+            if len(parts) == 1:
+                pyautogui.press(parts[0])
+            else:
+                pyautogui.hotkey(*parts)
+            return {"response": f"Pressed {key_expr}, sir.", "action_taken": True}
+        except Exception as e:
+            return {"response": f"My apologies, sir. Failed to press {key_expr}: {e}", "action_taken": False}
+
+    async def _handle_contextual_search(self, query: str, exec_ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute a search inside the most recently opened window/app/browser instead of Wikipedia."""
+        opened_app = (exec_ctx.get("opened_app") or "").lower().strip()
+        browser = exec_ctx.get("is_browser")
+        opened_site = exec_ctx.get("opened_site")
+        active_ctx = exec_ctx.get("active_context")
+
+        if active_ctx != "app":
+            if opened_site == "youtube":
+                url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+                await self._open_url_visible(url, prefer_same_tab=True, browser_app=browser)
+                return {"response": f"Searched YouTube for '{query}', sir.", "action_taken": True}
+
+            if browser:
+                url = query if ("." in query and " " not in query) else f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}"
+                if not url.startswith("http"):
+                    url = f"https://{url}"
+                explicit_browser = None if browser == "browser" else browser
+                try:
+                    await self._open_url_visible(url, prefer_same_tab=True, browser_app=explicit_browser)
+                    target_label = "your browser" if not explicit_browser else explicit_browser.title()
+                    return {
+                        "response": f"Searched for '{query}' in {target_label}, sir.",
+                        "spoken": f"searched for {query}",
+                        "action_taken": True,
+                    }
+                except Exception:
+                    webbrowser.open(url)
+                    return {
+                        "response": f"Searched for '{query}' in your browser, sir.",
+                        "spoken": f"searched for {query}",
+                        "action_taken": True,
+                    }
+
+        if opened_app == "settings" and os.name == "nt":
+            try:
+                # Activate Settings and focus its UIA Edit search input with retries for cold launch
+                ps_focus = (
+                    "Add-Type -AssemblyName UIAutomationClient; "
+                    "$ws = New-Object -ComObject WScript.Shell; "
+                    "$root = [System.Windows.Automation.AutomationElement]::RootElement; "
+                    "$winCond = New-Object System.Windows.Automation.PropertyCondition("
+                    "[System.Windows.Automation.AutomationElement]::NameProperty, 'Settings'); "
+                    "$editCond = New-Object System.Windows.Automation.PropertyCondition("
+                    "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
+                    "[System.Windows.Automation.ControlType]::Edit); "
+                    "for ($attempt = 0; $attempt -lt 4; $attempt++) { "
+                    "$ws.AppActivate('Settings') | Out-Null; "
+                    "$win = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $winCond); "
+                    "if ($win) { "
+                    "$box = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editCond); "
+                    "if ($box) { $box.SetFocus(); Write-Output 'FOCUSED'; exit 0 } "
+                    "} "
+                    "Start-Sleep -Milliseconds 350 "
+                    "}"
+                )
+                focus_res = await self.command_runner.run(["powershell", "-NoProfile", "-Command", ps_focus])
+                if "FOCUSED" in (focus_res.stdout or ""):
+                    import pyautogui
+                    await asyncio.sleep(0.15)
+                    pyautogui.write(query, interval=0.025)
+                    await asyncio.sleep(0.55)
+                    pyautogui.press("enter")
+                    return {"response": f"Searched Windows Settings for '{query}', sir.", "action_taken": True}
+            except Exception as e:
+                self.logger.warning(f"Settings UIA search fallback: {e}")
+
+            page = extract_settings_page(query)
+            uri = f"ms-settings:{page}" if page and page != "main" else "ms-settings:"
+            await self.command_runner.run(f"start {uri}")
+            await self._ensure_compact_window(("settings",), ("systemsettings.exe", "applicationframehost.exe"), delay=0.5)
+            return {"response": f"Opened Windows Settings for '{query}', sir.", "spoken": f"opened display settings" if page == "display" else f"opened settings for {query}", "action_taken": True}
+
+        # General desktop application search (Explorer Ctrl+E, others Ctrl+F)
+        try:
+            import pyautogui
+            if "explorer" in opened_app:
+                pyautogui.hotkey("ctrl", "e")
+            else:
+                pyautogui.hotkey("ctrl", "f")
+            await asyncio.sleep(0.3)
+            pyautogui.write(query, interval=0.02)
+            await asyncio.sleep(0.2)
+            pyautogui.press("enter")
+            return {"response": f"Searched for '{query}' inside {opened_app or 'the active window'}, sir.", "action_taken": True}
+        except Exception as e:
+            return {"response": f"My apologies, sir. In-app search failed: {e}", "action_taken": False}
+
     # ======================== SCREENSHOT ========================
 
-    async def _handle_screenshot(self, params: Dict, original_text: str) -> Dict[str, Any]:
-        """Handle screenshot commands."""
-        mode = params.get("mode", "full")
+    async def _handle_screenshot(
+        self,
+        params: Dict,
+        original_text: str,
+        exec_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Handle screenshot commands silently without popping up Snipping Tool."""
         try:
-            if os.name == "nt":
-                if mode == "full":
-                    await self.command_runner.run('snippingtool /clip')
-                    return {"response": "Screenshot taken.", "action_taken": True}
-                elif mode == "region":
-                    await self.command_runner.run('snippingtool')
-                    return {"response": "Snipping tool opened for region capture.", "action_taken": True}
-                elif mode == "active_window":
-                    try:
-                        import pyautogui
-                        pyautogui.hotkey('alt', 'printscreen')
-                        return {"response": "Active window screenshot copied to clipboard.", "action_taken": True}
-                    except Exception:
-                        pass
-            return {"response": "Screenshot captured.", "action_taken": True}
+            from agent.vision.screen_capture import ScreenCapture
+            capture = ScreenCapture()
+            path = await asyncio.to_thread(capture.capture)
+            if exec_ctx is not None and path:
+                exec_ctx["last_artifact"] = path
+                exec_ctx["last_artifact_type"] = "screenshot"
+                exec_ctx["last_topic"] = None
+            return {
+                "response": f"Captured a screenshot ({path}), sir.",
+                "spoken": "captured a screenshot",
+                "action_taken": True,
+                "file_path": path,
+            }
         except Exception as e:
-            return {"response": f"Screenshot failed: {e}", "action_taken": False}
+            return {"response": f"My apologies, sir. The screenshot failed: {e}", "action_taken": False}
 
     async def _handle_screen_record(self, params: Dict, original_text: str) -> Dict[str, Any]:
         """Handle screen recording commands."""
@@ -500,6 +2451,7 @@ $new = [math]::Max(0, $cur - {step});
         folder = folder_map.get(location)
         if folder and os.path.exists(folder):
             await self.command_runner.run(f'explorer "{folder}"')
+            await self._ensure_compact_window((location.lower(), "file explorer"), ("explorer.exe",), delay=0.5)
             return {"response": f"Opened {location.title()} folder.", "action_taken": True}
         
         return {"response": f"Folder not found: {location}", "action_taken": False}
@@ -547,9 +2499,11 @@ $new = [math]::Max(0, $cur - {step});
         if os.name == "nt":
             settings_uri = f"ms-settings:{page}" if page != "main" else "ms-settings:"
             await self.command_runner.run(f'start {settings_uri}')
-            return {"response": f"Settings opened ({page}).", "action_taken": True}
+            await self._ensure_compact_window(("settings",), ("systemsettings.exe", "applicationframehost.exe"), delay=0.55)
+            label = f"Windows Settings ({page})" if page and page != "main" else "Windows Settings"
+            return {"response": f"Opened {label}, sir.", "spoken": f"opened {label}", "action_taken": True}
         
-        return {"response": "Settings opened.", "action_taken": True}
+        return {"response": "Opened Windows Settings, sir.", "action_taken": True}
 
     # ======================== NETWORK ========================
 
@@ -620,23 +2574,34 @@ $new = [math]::Max(0, $cur - {step});
 
     # ======================== OPEN/LAUNCH ========================
 
-    async def _handle_open(self, target: str) -> Dict[str, Any]:
+    async def _handle_open(self, target: str, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Handle 'open X' command with expanded app and website registry."""
-        target_lower = target.lower().strip()
+        target_lower = re.sub(r'^(?:the|my|a|an)\s+', '', target.lower().strip())
+        target_clean = re.sub(r'\s+\b(?:app|application|program|software)\b$', '', target_lower).strip() or target_lower
+        browser_names = {"chrome", "google chrome", "edge", "microsoft edge", "browser", "firefox", "brave", "opera"}
+
+        if exec_ctx is not None:
+            exec_ctx["opened_app"] = target_clean
+            exec_ctx["is_browser"] = target_clean if target_clean in browser_names else None
+            exec_ctx["opened_site"] = "youtube" if "youtube" in target_clean else None
+            exec_ctx["active_context"] = (
+                "site" if exec_ctx["opened_site"] else "browser" if exec_ctx["is_browser"] else "app"
+            )
+            exec_ctx["needs_window_settle"] = True
         
         # 1. Check if it's a known website name (e.g., "youtube" -> youtube.com)
-        website_url = match_website(target_lower)
+        website_url = match_website(target_clean)
         if website_url:
-            return await self._navigate(website_url)
+            return await self._navigate(website_url, exec_ctx=exec_ctx)
         
         # 2. Check if target is a URL (contains domain)
         if "." in target and not target.endswith(".exe"):
-            return await self._navigate(target)
+            return await self._navigate(target, exec_ctx=exec_ctx)
         
         # 3. Check if it's a known app from the comprehensive registry
-        app_path = match_app_name(target_lower)
+        app_path = match_app_name(target_clean)
         if app_path:
-            self.logger.info(f"Opening app from registry: {target_lower} -> {app_path}")
+            self.logger.info(f"Opening app from registry: {target_clean} -> {app_path}")
             try:
                 if app_path.startswith("ms-") or ":" in app_path and not app_path[1] == ":":
                     # URI scheme (ms-settings:, ms-teams:, etc.)
@@ -647,50 +2612,51 @@ $new = [math]::Max(0, $cur - {step});
                     await self.command_runner.run(f'explorer {app_path}')
                 else:
                     await self.command_runner.run([app_path])
+                await self._ensure_compact_window((target_clean,), delay=0.55)
                 return {
-                    "response": f"Opening {target_lower}",
+                    "response": f"Opened {target_clean}, sir.",
                     "action_taken": True,
                 }
             except Exception as e:
                 # Fallback to os_tools
                 try:
-                    result = await self.os_tools.launch_app(target_lower)
-                    return {"response": f"Opening {target_lower}", "action_taken": True, "tool_output": result}
+                    result = await self.os_tools.launch_app(target_clean)
+                    await self._ensure_compact_window((target_clean,), delay=0.55)
+                    return {"response": f"Opened {target_clean}, sir.", "action_taken": True, "tool_output": result}
                 except Exception as e2:
-                    return {"response": f"Failed to open {target_lower}: {e2}", "action_taken": False}
+                    return {"response": f"My apologies, sir. I failed to open {target_clean}: {e2}", "action_taken": False}
         
-        # 4. Fallback: try the original app name with os_tools
-        app_name = self._extract_app_name(target)
+        # 4. Fallback: try the cleaned app name with os_tools (preserves multi-word names & avoids articles like "the")
+        app_name = self._extract_app_name(target_clean)
         self.logger.info(f"Opening app (fallback): {app_name}")
         try:
             result = await self.os_tools.launch_app(app_name)
+            await self._ensure_compact_window((target_clean, app_name), delay=0.55)
             return {
-                "response": f"Opening {app_name}",
+                "response": f"Opened {app_name}, sir.",
                 "action_taken": True,
                 "tool_output": result
             }
         except Exception as e:
             self.logger.error(f"Failed to open {app_name}: {e}")
-            return {"response": f"Failed to open {app_name}: {e}", "action_taken": False}
+            return {"response": f"My apologies, sir. I failed to open {app_name}: {e}", "action_taken": False}
 
     def _extract_app_name(self, target: str) -> str:
-        """Extract the actual app name from a phrase."""
-        target = target.lower().strip()
-        
+        """Extract the actual app name from a phrase without truncating to filler articles."""
+        cleaned = re.sub(r'^(?:the|my|a|an)\s+', '', (target or "").lower().strip())
+        cleaned = re.sub(r'\s+\b(?:app|application|program|software)\b$', '', cleaned).strip() or cleaned
+
         # Check for known apps first (use the comprehensive registry)
         for app in sorted(APP_REGISTRY.keys(), key=lambda x: -len(x)):
-            if target.startswith(app):
+            if cleaned.startswith(app):
                 return app
-        
-        # Otherwise, take first word as app name
-        words = target.split()
-        if words:
-            return words[0]
-        return target
+
+        # Keep full cleaned name so Start Menu / multi-word / Store apps match reliably
+        return cleaned
 
     # ======================== NAVIGATION ========================
 
-    async def _navigate(self, url: str) -> Dict[str, Any]:
+    async def _navigate(self, url: str, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Navigate to a URL."""
         url_lower = url.lower().strip()
         
@@ -702,17 +2668,28 @@ $new = [math]::Max(0, $cur - {step});
                 url = "https://www." + url + ".com"
             else:
                 url = "https://" + url
+
+        if exec_ctx is not None:
+            exec_ctx["opened_app"] = None
+            exec_ctx["opened_site"] = "youtube" if "youtube.com" in url.lower() else None
+            exec_ctx["active_context"] = "site" if exec_ctx["opened_site"] else "browser"
+            exec_ctx["needs_window_settle"] = True
             
         self.logger.info(f"Navigating to: {url}")
         try:
-            webbrowser.open(url)
+            browser = exec_ctx.get("is_browser") if exec_ctx else None
+            if browser:
+                await self.os_tools.launch_app(browser, url)
+            else:
+                webbrowser.open(url)
+            await self._ensure_compact_window(("brave", "chrome", "edge", "firefox", "youtube"), delay=0.6)
             return {
-                "response": f"Opening {url}",
+                "response": f"Opened {url}, sir.",
                 "action_taken": True,
                 "tool_output": f"Navigated to {url}"
             }
         except Exception as e:
-            return {"response": f"Failed to navigate: {e}", "action_taken": False}
+            return {"response": f"My apologies, sir. I failed to navigate to {url}: {e}", "action_taken": False}
 
     # ======================== SEARCH ========================
 

@@ -56,12 +56,9 @@ except ImportError:
     ProsodyProcessor = None
 
 
-try:
-    from chatterbox import ChatterboxTTS
-    CHATTERBOX_AVAILABLE = True
-except ImportError:
-    CHATTERBOX_AVAILABLE = False
-    ChatterboxTTS = None
+# Chatterbox disabled for RAM/startup efficiency (Piper is primary local neural voice)
+CHATTERBOX_AVAILABLE = False
+ChatterboxTTS = None
 
 
 class TextToSpeech:
@@ -76,12 +73,15 @@ class TextToSpeech:
     """
     
     # Edge TTS Configuration
-    EDGE_VOICE = "en-US-EmmaNeural" # Alternatives: en-US-JennyNeural, en-US-GuyNeural
+    EDGE_VOICE = "en-GB-RyanNeural" # Consistent British male fallback if Piper is unavailable
+    DEFAULT_LENGTH_SCALE = 0.88     # Crisp, lively conversational cadence (faster than 1.05, unhurried vs 0.78)
     
-    def __init__(self, piper_path="piper/piper.exe", model_path="piper/en_US-ryan-high.onnx"):
+    def __init__(self, piper_path="piper/piper.exe", model_path="piper/en_GB-alan-medium.onnx", length_scale: float = None):
         self.logger = logging.getLogger("TTS")
         self.piper_path = piper_path
         self.model_path = model_path
+        self.length_scale = self.DEFAULT_LENGTH_SCALE if length_scale is None else float(length_scale)
+        self._stop_event = threading.Event()
         
         # State
         self.use_fallback_only = False
@@ -114,7 +114,8 @@ class TextToSpeech:
         if not EDGE_TTS_AVAILABLE:
             self.logger.warning("Edge TTS library not installed (pip install edge-tts).")
         
-        self.logger.info(f"TTS Engine Initialized. Primary: EdgeTTS ({self.EDGE_VOICE})")
+        primary_desc = f"Piper ({self.model_path})" if self.has_piper else f"EdgeTTS ({self.EDGE_VOICE})"
+        self.logger.info(f"TTS Engine Initialized. Primary: {primary_desc}")
         if PLAYSOUND_AVAILABLE:
             self.logger.info("Audio Playback: playsound (Native)")
         else:
@@ -150,7 +151,16 @@ class TextToSpeech:
         except Exception as e:
             self.logger.error(f"pyttsx3 init failed: {e}")
 
-    def speak(self, text: str, emotion: str = "neutral", wait: bool = True):
+    def stop(self):
+        """Stop active speech playback immediately."""
+        self._stop_event.set()
+        if sd:
+            try:
+                sd.stop()
+            except Exception:
+                pass
+
+    def speak(self, text: str, emotion: str = "neutral", wait: bool = True, on_level_callback=None):
         """
         Speak text with best available engine.
         
@@ -158,17 +168,19 @@ class TextToSpeech:
            text: Raw text.
            emotion: Emotional context key.
            wait: Block until finished (highly recommended).
+           on_level_callback: Optional callback(rms: float, spectrum: list[int]) during playback.
         """
         if not text:
             return
 
+        self._stop_event.clear()
         self.logger.info(f"🗣 Speaking ({emotion}): {text[:60]}")
 
-        # Clean text for TTS (remove emojis, markdown, etc.)
+        # Clean text for TTS (remove markdown symbols, turn dashes/semicolons into natural pauses)
         import re
-        # Remove markdown symbols
-        clean_text = re.sub(r'[*_#~`\[\]]', '', text)
-        # Remove emojis (basic unicode range for emojis)
+        clean_text = text.replace("—", ", ").replace(" – ", ", ").replace("; ", ". ").replace(": ", ", ")
+        clean_text = re.sub(r'[*_#~`\[\]]', '', clean_text)
+        # Keep natural pause/intonation punctuation (.,!?' "-)
         clean_text = re.sub(r'[^\w\s.,!?\'"-]', ' ', clean_text)
         # Fix multiple spaces
         clean_text = re.sub(r'\s+', ' ', clean_text).strip()
@@ -193,19 +205,15 @@ class TextToSpeech:
             processed_text = self.prosody.process(clean_text, settings)
         
         # 3. Try Engines in priority order
-        
-        # Priority 1: Edge TTS (Online)
-        if EDGE_TTS_AVAILABLE and not self.use_fallback_only:
+        # Priority 1: Piper (Local Neural - instant offline male Ryan voice, zero 403 failures)
+        if self.has_piper:
             try:
-                success = self._speak_edge(processed_text, settings)
-                if success:
-                    return
+                self._speak_piper(processed_text, settings, on_level_callback=on_level_callback)
+                return
             except Exception as e:
-                self.logger.error(f"Edge TTS failed: {e}")
-                # Don't disable permanently on one error (might be transient net issue)
-                # But could decrement a health counter.
-        
-        # Priority 1.5: Chatterbox (Local Neural)
+                self.logger.error(f"Piper failed: {e}")
+
+        # Priority 2: Chatterbox (Local Neural)
         if self.chatterbox and not self.use_fallback_only:
              try:
                 self._speak_chatterbox(processed_text, settings)
@@ -213,15 +221,16 @@ class TextToSpeech:
              except Exception as e:
                 self.logger.error(f"Chatterbox attempt failed: {e}")
 
-        # Priority 2: Piper (Local Neural)
-        if self.has_piper:
+        # Priority 3: Edge TTS (Online male voice fallback)
+        if EDGE_TTS_AVAILABLE and not self.use_fallback_only:
             try:
-                self._speak_piper(processed_text, settings)
-                return
+                success = self._speak_edge(processed_text, settings)
+                if success:
+                    return
             except Exception as e:
-                self.logger.error(f"Piper failed: {e}")
+                self.logger.error(f"Edge TTS failed: {e}")
         
-        # Priority 3: System (Robotic)
+        # Priority 4: System (Robotic)
         self._speak_system(text, settings)
 
     def _speak_edge(self, text: str, settings) -> bool:
@@ -230,15 +239,15 @@ class TextToSpeech:
         Returns True if successful.
         """
         try:
-            # Map settings to Edge parameters
-            rate = "+0%"
+            # Map settings to Edge parameters (~+15% base speed for brisk British cadence)
+            base_speed_pct = int(round((1.0 / self.length_scale - 1.0) * 100)) if self.length_scale > 0 else 15
+            speed_mod = settings.speed_modifier if settings else 1.0
+            speed_pct = base_speed_pct + int((speed_mod - 1.0) * 100)
+            rate = f"+{speed_pct}%" if speed_pct >= 0 else f"{speed_pct}%"
             volume = "+0%"
             pitch = "+0Hz"
             
             if settings:
-                speed_pct = int((settings.speed_modifier - 1.0) * 100)
-                rate = f"+{speed_pct}%" if speed_pct >= 0 else f"{speed_pct}%"
-                
                 vol_pct = int((settings.volume_modifier - 1.0) * 100)
                 volume = f"+{vol_pct}%" if vol_pct >= 0 else f"{vol_pct}%"
             
@@ -316,41 +325,136 @@ class TextToSpeech:
         except Exception as e:
             self.logger.error(f"PowerShell playback error: {e}")
 
-    def _speak_piper(self, text: str, settings):
-        """Execute Piper TTS."""
+    def synthesise_wav_bytes(self, text: str, length_scale: float = None) -> bytes:
+        """Synthesise text to WAV bytes using local Piper male voice."""
+        if not self.has_piper or not text or not text.strip():
+            return b""
+        effective_scale = self.length_scale if length_scale is None else float(length_scale)
+        fp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        temp_wav = fp.name
+        fp.close()
+        try:
+            cmd = [
+                self.piper_path,
+                "--model", self.model_path,
+                "--output_file", temp_wav,
+                "--length_scale", f"{effective_scale:.2f}",
+                "--noise_scale", "0.70",
+                "--noise_w", "0.86",
+                "--sentence_silence", "0.24",
+            ]
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            process = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                startupinfo=startupinfo,
+                encoding='utf-8',
+            )
+            process.communicate(input=text)
+            if process.returncode == 0 and os.path.exists(temp_wav):
+                with open(temp_wav, "rb") as f:
+                    return f.read()
+            return b""
+        finally:
+            try:
+                if os.path.exists(temp_wav):
+                    os.remove(temp_wav)
+            except Exception:
+                pass
+
+    def _speak_piper(self, text: str, settings, on_level_callback=None):
+        """Execute Piper TTS and stream live amplitude + 42-band spectrum while playing."""
         if not self.has_piper:
             raise Exception("Piper not configured")
-            
-        length_scale = 1.0
-        if settings:
-             base = 1.0
-             length_scale = base / settings.speed_modifier
-        
-        temp_wav = "temp_piper.wav"
-        
+
+        length_scale = self.length_scale
+        noise_scale = 0.68
+        noise_w = 0.84
+        sentence_silence = 0.24
+        if settings and settings.speed_modifier:
+            length_scale = max(0.83, min(1.02, self.length_scale / settings.speed_modifier))
+            if settings.speed_modifier > 1.0:
+                noise_scale = 0.74
+                noise_w = 0.90
+            elif settings.speed_modifier < 0.95:
+                noise_scale = 0.62
+                noise_w = 0.80
+                sentence_silence = 0.30
+
+        fp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        temp_wav = fp.name
+        fp.close()
+
         cmd = [
             self.piper_path,
             "--model", self.model_path,
             "--output_file", temp_wav,
-            "--length_scale", str(length_scale),
-            "--sentence_silence", "0.2"
+            "--length_scale", f"{length_scale:.2f}",
+            "--noise_scale", f"{noise_scale:.2f}",
+            "--noise_w", f"{noise_w:.2f}",
+            "--sentence_silence", f"{sentence_silence:.2f}",
         ]
-        
+
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        
+
         process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startupinfo, encoding='utf-8')
         process.communicate(input=text)
-        
+
         if process.returncode == 0 and os.path.exists(temp_wav):
-            if sd and sf:
-                data, fs = sf.read(temp_wav)
-                sd.play(data, fs)
-                sd.wait()
-            try: os.remove(temp_wav)
-            except: pass
+            try:
+                if sd and sf:
+                    import numpy as np
+                    data, fs = sf.read(temp_wav, dtype='float32')
+                    total_samples = len(data)
+                    duration_s = total_samples / float(fs) if fs > 0 else 0.0
+                    sd.play(data, fs)
+                    play_start = time.perf_counter()
+
+                    while True:
+                        if self._stop_event.is_set():
+                            sd.stop()
+                            break
+                        elapsed = time.perf_counter() - play_start
+                        if elapsed >= duration_s:
+                            break
+                        if on_level_callback and total_samples > 0:
+                            idx = int(elapsed * fs)
+                            win = max(256, min(2048, int(fs * 0.045)))
+                            chunk = data[idx:min(total_samples, idx + win)]
+                            if len(chunk) > 0:
+                                rms = float(np.sqrt(np.mean(np.square(chunk))))
+                                rms_norm = min(1.0, rms * 3.5)
+                                # Compute 42 spectral bins matching GlobeEngine bins 0..41
+                                padded = chunk if len(chunk) >= 256 else np.pad(chunk, (0, 256 - len(chunk)))
+                                mag = np.abs(np.fft.rfft(padded * np.hanning(len(padded))))
+                                # Map first 64 frequency buckets into 42 bins scaled 0..255
+                                n_use = min(len(mag), 64)
+                                bins = np.interp(np.linspace(0, max(1, n_use - 1), 42), np.arange(n_use), mag[:n_use])
+                                max_b = max(1e-5, float(np.max(bins)))
+                                scale = min(255.0, rms_norm * 255.0 * 1.35)
+                                spectrum = [int(min(255, max(0, (b / max_b) * scale))) for b in bins]
+                                try:
+                                    on_level_callback(rms_norm, spectrum)
+                                except Exception:
+                                    pass
+                        time.sleep(0.04)
+                    sd.wait()
+            finally:
+                try:
+                    os.remove(temp_wav)
+                except Exception:
+                    pass
         else:
-             raise Exception("Piper execution failed")
+            try:
+                if os.path.exists(temp_wav):
+                    os.remove(temp_wav)
+            except Exception:
+                pass
+            raise Exception("Piper execution failed")
 
     def _speak_chatterbox(self, text: str, settings):
         """Execute Chatterbox TTS (High Quality Local)."""

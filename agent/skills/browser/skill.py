@@ -1,6 +1,7 @@
 
 import logging
 import os
+import re
 import time
 import asyncio
 from typing import List, Dict, Any, Optional
@@ -20,7 +21,7 @@ class AdvancedBrowserSkill(BaseSkill):
     Stealth browsing, session persistence, and CAPTCHA handling.
     
     Key design decisions:
-    - Browser launches on startup but page is deferred until first use (no about:blank)
+    - Browser engine launches lazily on first browser action (never opens about:blank on server startup)
     - page.bring_to_front() is called before every navigation for visibility
     """
 
@@ -47,7 +48,7 @@ class AdvancedBrowserSkill(BaseSkill):
             name=self.name,
             version="1.0.0",
             description="Advanced web browsing with stealth capabilities.",
-            actions=["browse", "navigate", "go_to", "click", "type", "press_key", "extract", "scrape", "google_search", "consult_ai", "browser_chat_loop"],
+            actions=["browse", "navigate", "go_to", "click", "type", "press_key", "extract", "extract_article", "scrape", "google_search", "consult_ai", "browser_chat_loop", "youtube_search_and_play"],
             requires=["playwright"],
             permissions=["network"]
         )
@@ -59,47 +60,81 @@ class AdvancedBrowserSkill(BaseSkill):
         return 0.0
 
     async def on_start(self):
-        """Initialize Playwright browser engine (but defer page creation until first use)."""
+        """Verify Playwright availability without launching Chrome until first browser action."""
         if not async_playwright:
             self.logger.warning("Playwright not installed.")
             self._health = SkillHealth.UNAVAILABLE
             return
-            
+
+        self._health = SkillHealth.READY
+        self.logger.info(
+            f"Browser skill ready (headless={self.headless}). Chrome launch deferred until first browser task."
+        )
+        super().on_load()
+
+    async def _ensure_browser_started(self):
+        """Lazily initialize Playwright and Chromium browser context on first use."""
+        if self.context:
+            return
+        if not async_playwright:
+            self.logger.warning("Playwright not installed.")
+            self._health = SkillHealth.UNAVAILABLE
+            return
+
         try:
             import os
             if os.name == 'nt':
                 import asyncio as _asyncio
                 loop = _asyncio.get_running_loop()
                 self.logger.info(f"Current event loop type: {type(loop).__name__}")
-            
-            self.playwright = await async_playwright().start()
-            
-            # Launch browser engine
-            args = ["--start-maximized"]  # Start maximized for visibility
+
+            if not self.playwright:
+                self.playwright = await async_playwright().start()
+
+            # Launch browser engine in compact restored window (never fullscreen/maximized)
+            args = ["--window-size=1100,720", "--disable-notifications"]
             if self.stealth_mode:
                 args.extend(["--disable-blink-features=AutomationControlled"])
-                
-            self.browser = await self.playwright.chromium.launch(
-                headless=self.headless,
-                args=args
-            )
-            try:
-                self._browser_pid = self.browser.process.pid if getattr(self.browser, "process", None) else None
-            except Exception:
-                self._browser_pid = None
-            
-            # Create context but DON'T create a page yet (avoids about:blank on startup)
-            self.context = await self.browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                no_viewport=True  # Use full window size (no fixed viewport)
-            )
-            
+
+            use_persistent = bool(self.config.get("browser", {}).get("persistent_profile", True))
+            if use_persistent and not self.headless:
+                profile_dir = os.path.abspath(self.config.get("browser", {}).get("profile_dir") or os.path.join("agent_data", "browser_profile"))
+                try:
+                    os.makedirs(profile_dir, exist_ok=True)
+                    self.context = await self.playwright.chromium.launch_persistent_context(
+                        user_data_dir=profile_dir,
+                        headless=self.headless,
+                        args=args,
+                        no_viewport=True,
+                    )
+                    self.browser = None
+                    self._browser_pid = None
+                    self.logger.info(f"Browser using persistent profile: {profile_dir}")
+                except Exception as persist_err:
+                    self.logger.warning(f"Persistent browser profile unavailable ({persist_err}); using ephemeral context.")
+                    self.context = None
+
+            if self.context is None:
+                self.browser = await self.playwright.chromium.launch(
+                    headless=self.headless,
+                    args=args
+                )
+                try:
+                    self._browser_pid = self.browser.process.pid if getattr(self.browser, "process", None) else None
+                except Exception:
+                    self._browser_pid = None
+
+                # Create context using native Chromium User-Agent (avoids stale Chrome/120 YouTube shell blocks)
+                self.context = await self.browser.new_context(
+                    no_viewport=True  # Use full window size (no fixed viewport)
+                )
+
             # Additional stealth scripts
             if self.stealth_mode:
                 await self.context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
             self._health = SkillHealth.READY
-            self.logger.info(f"Browser initialized (headless={self.headless}). Page deferred until first use.")
+            self.logger.info(f"Browser started (headless={self.headless}).")
             super().on_load()
         except Exception as e:
             import traceback
@@ -134,7 +169,7 @@ class AdvancedBrowserSkill(BaseSkill):
             setattr(self, obj_name, None)
         # Re-init
         self._loaded = False
-        await self.on_start()
+        await self._ensure_browser_started()
         self.logger.info("Browser recovered successfully." if self.context else "Browser recovery FAILED.")
 
     async def _recycle_page(self):
@@ -161,17 +196,20 @@ class AdvancedBrowserSkill(BaseSkill):
 
         if self.context:
             try:
-                self.page = await self.context.new_page()
-                self.logger.info("Browser page created (first use).")
+                existing_pages = [p for p in (self.context.pages or []) if not p.is_closed()]
+                self.page = existing_pages[0] if existing_pages else await self.context.new_page()
+                self.logger.info("Browser page ready (first use).")
             except Exception:
                 # Context is also dead — full recovery
                 await self._recover_browser()
                 if self.context:
-                    self.page = await self.context.new_page()
+                    existing_pages = [p for p in (self.context.pages or []) if not p.is_closed()]
+                    self.page = existing_pages[0] if existing_pages else await self.context.new_page()
         else:
             await self._recover_browser()
             if self.context:
-                self.page = await self.context.new_page()
+                existing_pages = [p for p in (self.context.pages or []) if not p.is_closed()]
+                self.page = existing_pages[0] if existing_pages else await self.context.new_page()
 
     def _bring_browser_to_foreground(self):
         """Raise Chromium window to foreground so user can see it."""
@@ -243,12 +281,11 @@ class AdvancedBrowserSkill(BaseSkill):
             await self._recycle_page()
             return SkillResult(success=True, message="Page recycled.")
 
-        # Ensure browser is initialized
+        # Ensure browser is initialized lazily on first use
         if not self.context:
             if self.health() == SkillHealth.UNAVAILABLE:
                  return SkillResult(success=False, error="Browser not available.")
-            if not self._loaded:
-                 await self.on_start()
+            await self._ensure_browser_started()
             if not self.context:
                  return SkillResult(success=False, error="Failed to initialize browser.")
 
@@ -279,6 +316,101 @@ class AdvancedBrowserSkill(BaseSkill):
                 title = await self.page.title()
                 self.logger.info(f"Navigated to: {title} ({self.page.url})")
                 return SkillResult(success=True, data={"title": title, "url": self.page.url})
+
+            elif action == "youtube_search_and_play":
+                query = (params.get("query") or "").strip() or "songs"
+                progress_cb = params.get("_progress_cb")
+
+                async def _notify(step_idx: int, status: str):
+                    if progress_cb:
+                        try:
+                            res = progress_cb(step_idx, status)
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception:
+                            pass
+
+                await _notify(0, "in_progress")
+                await self.page.bring_to_front()
+                self._bring_browser_to_foreground()
+
+                # Step 1: Open YouTube homepage visibly and allow JS bundle to hydrate
+                await self.page.goto("https://www.youtube.com", wait_until="load", timeout=30000)
+                await asyncio.sleep(0.8)
+                await _notify(0, "done")
+
+                # Dismiss consent modal if present so search bar is clickable
+                await _notify(1, "in_progress")
+                search_selectors = (
+                    'input[name="search_query"]:visible, '
+                    'yt-searchbox input[role="combobox"]:visible, '
+                    'yt-searchbox input[type="text"]:visible, '
+                    'input#search:visible'
+                )
+                search_loc = self.page.locator(search_selectors).first
+                searched_via_url = False
+                try:
+                    await search_loc.wait_for(state="visible", timeout=15000)
+                except Exception:
+                    for consent_sel in [
+                        'button[aria-label*="Accept all"]',
+                        'button[aria-label*="Reject all"]',
+                        'button:has-text("Accept all")',
+                        'button:has-text("Reject all")',
+                    ]:
+                        try:
+                            btn = self.page.locator(consent_sel).first
+                            if await btn.is_visible(timeout=1200):
+                                await btn.click()
+                                break
+                        except Exception:
+                            pass
+                    try:
+                        await search_loc.wait_for(state="visible", timeout=10000)
+                    except Exception:
+                        # Fallback to visible YouTube search results page rather than skipping list
+                        import urllib.parse
+                        search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+                        await self.page.goto(search_url, wait_until="domcontentloaded", timeout=25000)
+                        searched_via_url = True
+
+                # Step 2: Type search query visibly and submit to show results list
+                if not searched_via_url:
+                    await self.page.bring_to_front()
+                    self._bring_browser_to_foreground()
+                    await search_loc.click()
+                    await search_loc.fill("")
+                    await search_loc.type(query, delay=45)
+                    await asyncio.sleep(0.3)
+                    await self.page.keyboard.press("Enter")
+
+                # Wait for organic search result list to render visibly
+                result_loc = self.page.locator(
+                    "ytd-video-renderer a#video-title:visible, "
+                    "ytd-video-renderer h3 a:visible, "
+                    "yt-lockup-view-model a[href*='/watch']:visible"
+                ).first
+                await result_loc.wait_for(state="visible", timeout=15000)
+                await _notify(1, "done")
+                await _notify(2, "in_progress")
+                await asyncio.sleep(1.1)  # Keep search results list clearly visible before clicking
+
+                video_title = ((await result_loc.get_attribute("title")) or (await result_loc.inner_text()) or query).strip()
+
+                # Step 3: Click the first result in the visible list
+                await result_loc.scroll_into_view_if_needed()
+                await result_loc.click()
+                try:
+                    await self.page.wait_for_url(re.compile(r"youtube\.com/(watch|shorts)"), timeout=8000)
+                except Exception:
+                    pass
+                await _notify(2, "done")
+
+                return SkillResult(
+                    success=True,
+                    message=f"Opened YouTube, searched for '{query}', and started playing '{video_title}', sir.",
+                    data={"query": query, "title": video_title, "url": self.page.url},
+                )
                 
             elif action == "click":
                 selector = params.get('selector') or params.get('text')
@@ -302,19 +434,58 @@ class AdvancedBrowserSkill(BaseSkill):
                 await self.page.keyboard.press(key)
                 return SkillResult(success=True, message=f"Pressed key: {key}")
                 
-            elif action in ("extract", "scrape"):
+            elif action in ("extract", "scrape", "extract_article"):
                 selector = params.get('selector', 'body')
-                # For scrape, try multiple selectors
-                if action == "scrape":
+                clean_mode = (action == "extract_article") or bool(params.get("clean", action == "scrape"))
+                if clean_mode:
+                    try:
+                        extracted = await self.page.evaluate(r"""() => {
+                            const badSel = [
+                                'nav', 'header', 'footer', 'aside', 'script', 'style', 'noscript', 'svg',
+                                'form', 'button', '[role="navigation"]', '[role="banner"]', '[role="contentinfo"]',
+                                '[role="complementary"]', '[aria-hidden="true"]',
+                                '.cookie', '#cookie', '[id*="cookie"]', '[class*="cookie"]',
+                                '[class*="newsletter"]', '[class*="subscribe"]', '[class*="promo"]',
+                                '[class*="sidebar"]', '[class*="footer"]', '[class*="header"]',
+                                '[class*="nav"]', '[class*="menu"]', '[class*="banner"]', '[class*="ad-"]'
+                            ].join(',');
+                            const root = document.querySelector('article, [role="main"], main, #mw-content-text, .article-body, .post-content') || document.body;
+                            if (!root) return {title: document.title || '', text: ''};
+                            const clone = root.cloneNode(true);
+                            clone.querySelectorAll(badSel).forEach(el => el.remove());
+                            const blocks = [];
+                            const seen = new Set();
+                            clone.querySelectorAll('h1, h2, h3, p, li, blockquote').forEach(el => {
+                                const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                                const minLen = el.tagName.startsWith('H') ? 6 : 35;
+                                if (txt.length >= minLen && !seen.has(txt)) {
+                                    seen.add(txt);
+                                    blocks.push(txt);
+                                }
+                            });
+                            let joined = blocks.join('\n\n');
+                            if (joined.length < 150) {
+                                joined = (clone.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+                            }
+                            return {title: document.title || '', text: joined.slice(0, 8000)};
+                        }""")
+                        text_out = (extracted.get("text") or "").strip() if isinstance(extracted, dict) else ""
+                        title_out = (extracted.get("title") or "").strip() if isinstance(extracted, dict) else ""
+                        if len(text_out) >= 80:
+                            return SkillResult(success=True, data={"content": text_out, "title": title_out, "url": self.page.url})
+                    except Exception:
+                        pass
+                # Fallback to standard selectors
+                if action in ("scrape", "extract_article"):
                     for sel in [selector, 'article', '.content', 'main', 'body']:
                         try:
                             content = await self.page.inner_text(sel)
                             if content and len(content.strip()) > 50:
-                                return SkillResult(success=True, data={"content": content[:5000]})
+                                return SkillResult(success=True, data={"content": content[:6000]})
                         except Exception:
                             continue
                 content = await self.page.inner_text('body')
-                return SkillResult(success=True, data={"content": content[:2000]})
+                return SkillResult(success=True, data={"content": content[:3000]})
             
             elif action == "google_search":
                 query = params.get('query', '')
@@ -329,15 +500,276 @@ class AdvancedBrowserSkill(BaseSkill):
                 return SkillResult(success=True, data={"title": title, "url": self.page.url, "query": query})
             
             elif action == "consult_ai":
-                # Navigate to an AI platform and type the query
-                query = params.get('query', '')
-                url = params.get('url', 'https://chatgpt.com')
+                # Navigate visibly to an external web AI platform, ask one research prompt, wait for completion, and read response.
+                query = (params.get('query') or '').strip()
+                url = (params.get('url') or 'https://chatgpt.com').strip()
+                provider = (params.get('provider') or '').strip()
+                timeout_s = float(params.get('timeout_s', 45))
+                if not query:
+                    return SkillResult(success=False, error="No research query provided for AI consultation.")
+
+                low_url = url.lower()
+                if not provider:
+                    if "gemini" in low_url:
+                        provider = "Gemini"
+                    elif "perplexity" in low_url:
+                        provider = "Perplexity"
+                    elif "claude" in low_url:
+                        provider = "Claude"
+                    elif "copilot" in low_url:
+                        provider = "Copilot"
+                    else:
+                        provider = "ChatGPT"
+
                 await self.page.bring_to_front()
                 self._bring_browser_to_foreground()
-                await self.page.goto(url, wait_until="domcontentloaded", timeout=15000)
-                title = await self.page.title()
-                self.logger.info(f"AI consult page loaded: {title}")
-                return SkillResult(success=True, data={"title": title, "url": self.page.url, "query": query})
+                await self.page.goto(url, wait_until="domcontentloaded", timeout=22000)
+                await asyncio.sleep(1.5)
+                title = (await self.page.title() or "").strip()
+                current_url = (self.page.url or url).lower()
+                self.logger.info(f"AI consult [{provider}] page loaded: {title} ({current_url})")
+
+                # Never attempt to solve or bypass anti-bot/CAPTCHA gates or forced login screens
+                try:
+                    gate_info = await self.page.evaluate(r"""() => {
+                        const bodyTxt = ((document.body && document.body.innerText) || '').slice(0, 2000).toLowerCase();
+                        const titleTxt = (document.title || '').toLowerCase();
+                        const hasCaptcha = Boolean(
+                            document.querySelector('iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #cf-turnstile, .cf-turnstile')
+                        ) || /verify you are human|just a moment|checking your browser|security check|unusual traffic/.test(bodyTxt + ' ' + titleTxt);
+                        return {hasCaptcha, bodyTxt, titleTxt};
+                    }""")
+                except Exception:
+                    gate_info = {"hasCaptcha": False, "bodyTxt": "", "titleTxt": ""}
+
+                if gate_info.get("hasCaptcha"):
+                    return SkillResult(
+                        success=False,
+                        error=f"{provider} presented a human-verification challenge (skipped).",
+                        data={"provider": provider, "url": self.page.url, "status": "verification_required"},
+                    )
+
+                if any(host in current_url for host in ("accounts.google.com", "auth0.com", "login.live.com", "/auth/login")):
+                    return SkillResult(
+                        success=False,
+                        error=f"{provider} requires user sign-in (skipped).",
+                        data={"provider": provider, "url": self.page.url, "status": "login_required"},
+                    )
+
+                # Dismiss benign promotional / cookie overlays only (never auth/captcha challenges)
+                for benign_sel in [
+                    "a:has-text('Stay logged out')",
+                    "button:has-text('Stay logged out')",
+                    "button:has-text('Got it')",
+                    "button:has-text('Accept all')",
+                    "button[aria-label='Close']",
+                ]:
+                    try:
+                        loc = self.page.locator(benign_sel).first
+                        if await loc.count() > 0 and await loc.is_visible(timeout=400):
+                            await loc.click(timeout=1500)
+                            await asyncio.sleep(0.4)
+                    except Exception:
+                        continue
+
+                # Find accessible chat composer box
+                composer_selectors = [
+                    "div#prompt-textarea[contenteditable='true']",
+                    "rich-textarea div[contenteditable='true']",
+                    "div[contenteditable='true'][role='textbox']",
+                    "textarea[placeholder*='Ask']:visible",
+                    "textarea[placeholder*='Message']:visible",
+                    "textarea[placeholder*='Enter a prompt']:visible",
+                    "textarea#prompt-textarea:visible",
+                    "div[contenteditable='true']:visible",
+                    "textarea:visible",
+                ]
+                composer = None
+                for sel in composer_selectors:
+                    try:
+                        loc = self.page.locator(sel).first
+                        if await loc.count() > 0 and await loc.is_visible(timeout=900):
+                            composer = loc
+                            break
+                    except Exception:
+                        continue
+
+                if composer is None:
+                    return SkillResult(
+                        success=False,
+                        error=f"{provider} chat input is not accessible without sign-in.",
+                        data={"provider": provider, "url": self.page.url, "status": "login_required"},
+                    )
+
+                # Strict provider-specific assistant response selectors (avoid matching user prompts or starter cards)
+                if "gemini" in low_url:
+                    response_selectors = [
+                        "model-response message-content",
+                        "model-response .model-response-text",
+                        "model-response .markdown",
+                        ".response-container-content message-content",
+                    ]
+                    streaming_selectors = [
+                        "button[aria-label*='Stop']",
+                        "mat-icon:has-text('stop')",
+                        "button.stop",
+                        "[data-is-streaming='true']",
+                    ]
+                elif "perplexity" in low_url:
+                    response_selectors = [
+                        "[data-testid='answer-text']",
+                        "[data-testid='thread-answer'] .prose",
+                        "main .prose",
+                    ]
+                    streaming_selectors = [
+                        "button[aria-label*='Stop']",
+                        "button[data-testid='stop-button']",
+                    ]
+                elif "chatgpt" in low_url or "openai" in low_url:
+                    response_selectors = [
+                        "[data-message-author-role='assistant'] .markdown",
+                        "[data-message-author-role='assistant']",
+                    ]
+                    streaming_selectors = [
+                        "button[data-testid='stop-button']",
+                        ".result-streaming",
+                    ]
+                else:
+                    response_selectors = [
+                        "[data-message-author-role='assistant'] .markdown",
+                        "model-response message-content",
+                        "[data-testid='answer-text']",
+                    ]
+                    streaming_selectors = [
+                        "button[data-testid='stop-button']",
+                        "button[aria-label*='Stop']",
+                    ]
+
+                pre_counts = {}
+                for rsel in response_selectors:
+                    try:
+                        pre_counts[rsel] = await self.page.locator(rsel).count()
+                    except Exception:
+                        pre_counts[rsel] = 0
+
+                # Enter query and send
+                await composer.click(timeout=3000)
+                await asyncio.sleep(0.2)
+                tag = await composer.evaluate("el => el.tagName.toLowerCase()")
+                if tag in ("textarea", "input"):
+                    await composer.fill(query, timeout=8000)
+                else:
+                    await composer.type(query, delay=10, timeout=15000)
+
+                sent = False
+                for sbtn in [
+                    "button[data-testid='send-button']:not([disabled])",
+                    "button[aria-label='Send prompt']:not([disabled])",
+                    "button[aria-label='Send message']:not([disabled])",
+                    "button[aria-label='Submit']:not([disabled])",
+                    "button.send-button:not([disabled])",
+                ]:
+                    try:
+                        btn = self.page.locator(sbtn).first
+                        if await btn.count() > 0 and await btn.is_visible(timeout=500):
+                            await btn.click(timeout=2000)
+                            sent = True
+                            break
+                    except Exception:
+                        continue
+                if not sent:
+                    await self.page.keyboard.press("Enter")
+
+                def _is_prompt_echo_or_starter(txt: str) -> bool:
+                    low_t = " ".join((txt or "").split()).lower()
+                    low_q = " ".join(query.split()).lower()
+                    if not low_t:
+                        return True
+                    if low_t.startswith("prompt:") or "compare [product a]" in low_t:
+                        return True
+                    if low_q[:45] in low_t and len(low_t) < len(low_q) + 90:
+                        return True
+                    return False
+
+                # Wait for streaming response to finish and text to stabilize
+                deadline = time.time() + timeout_s
+                last_txt = ""
+                stable_hits = 0
+                best_txt = ""
+                await asyncio.sleep(3.0)
+
+                while time.time() < deadline:
+                    try:
+                        blocked_now = await self.page.evaluate(r"""() => {
+                            const b = ((document.body && document.body.innerText) || '').slice(0, 1200).toLowerCase();
+                            return /log in to continue|sign in to continue|verify you are human|create an account to continue/.test(b);
+                        }""")
+                        if blocked_now and len(best_txt) < 80:
+                            return SkillResult(
+                                success=False,
+                                error=f"{provider} requested login or verification after submit.",
+                                data={"provider": provider, "url": self.page.url, "status": "login_required"},
+                            )
+                    except Exception:
+                        pass
+
+                    is_streaming = False
+                    for st_sel in streaming_selectors:
+                        try:
+                            sl = self.page.locator(st_sel).first
+                            if await sl.count() > 0 and await sl.is_visible(timeout=250):
+                                is_streaming = True
+                                break
+                        except Exception:
+                            continue
+
+                    candidate_txt = ""
+                    for rsel in response_selectors:
+                        try:
+                            loc = self.page.locator(rsel)
+                            cnt = await loc.count()
+                            if cnt > pre_counts.get(rsel, 0) and cnt > 0:
+                                txt = (await loc.nth(cnt - 1).inner_text() or "").strip()
+                                if txt and not _is_prompt_echo_or_starter(txt) and len(txt) > len(candidate_txt):
+                                    candidate_txt = txt
+                        except Exception:
+                            continue
+
+                    cleaned = " ".join(candidate_txt.split())
+                    if len(cleaned) >= 100:
+                        best_txt = candidate_txt
+                        if is_streaming:
+                            stable_hits = 0
+                            last_txt = cleaned
+                        elif cleaned == last_txt:
+                            stable_hits += 1
+                            if stable_hits >= 2:
+                                break
+                        else:
+                            last_txt = cleaned
+                            stable_hits = 0
+                    elif is_streaming:
+                        stable_hits = 0
+                    await asyncio.sleep(1.2)
+
+                if len(best_txt.strip()) < 80 or _is_prompt_echo_or_starter(best_txt):
+                    return SkillResult(
+                        success=False,
+                        error=f"{provider} did not produce a complete answer before timeout.",
+                        data={"provider": provider, "url": self.page.url, "status": "no_response"},
+                    )
+
+                return SkillResult(
+                    success=True,
+                    data={
+                        "provider": provider,
+                        "url": self.page.url,
+                        "query": query,
+                        "response": best_txt[:6000],
+                        "status": "completed",
+                    },
+                    message=f"Consulted {provider} on {query[:60]}",
+                )
 
             elif action == "browser_chat_loop":
                 # Sustained interaction loop

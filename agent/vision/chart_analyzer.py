@@ -94,7 +94,8 @@ class ChartAnalyzer:
                 "stream": False,
                 "options": {
                     "temperature": 0.1,  # Low temperature for strict analysis
-                    "num_predict": 1024
+                    "num_predict": 1024,
+                    "num_ctx": 2048
                 }
             }
             

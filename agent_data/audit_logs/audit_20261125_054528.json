@@ -1,0 +1,28 @@
+{
+  "goal": "You make a game and it is a storage and you really need to stop talking.  Have you been there yesterday?",
+  "log": [
+    {
+      "node": "supervisor",
+      "action": "route",
+      "phase": "planning",
+      "timestamp": "2026-11-25T05:42:45.172021+00:00",
+      "route": "planner",
+      "reason": "big_task"
+    },
+    {
+      "node": "planner",
+      "action": "plan_created",
+      "plan_length": 190,
+      "scan_rounds": 2,
+      "timestamp": "2026-11-25T05:44:36.275812+00:00"
+    },
+    {
+      "node": "supervisor",
+      "action": "route",
+      "phase": "awaiting_approval",
+      "timestamp": "2026-11-25T05:45:28.637517+00:00",
+      "route": "completion",
+      "reason": "awaiting_approval"
+    }
+  ]
+}

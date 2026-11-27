@@ -26,6 +26,12 @@ MAX_TOOL_ROUNDS = 4
 LLM_RETRY_ATTEMPTS = 2
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
+def get_active_workspace_root() -> str:
+    env_root = os.environ.get("ACTIVE_WORKSPACE_ROOT")
+    if env_root and os.path.exists(env_root):
+        return os.path.abspath(env_root)
+    return WORKSPACE_ROOT
+
 RESEARCHER_PROMPT = """\
 You are a Research Agent. Search for information, verify data, and synthesize findings.
 
@@ -142,7 +148,7 @@ async def researcher_node(state: AgentState, config: RunnableConfig) -> Dict[str
         user_content += f"\n\nCONTEXT:\n{memory_ctx[:500]}"
 
     messages = [
-        SystemMessage(content=RESEARCHER_PROMPT.format(workspace=WORKSPACE_ROOT)),
+        SystemMessage(content=RESEARCHER_PROMPT.format(workspace=get_active_workspace_root())),
         HumanMessage(content=user_content),
     ]
 
