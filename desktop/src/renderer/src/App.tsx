@@ -22,6 +22,8 @@ import { useSystemStats } from "./hooks/useSystemStats";
 import { useAudioLevels } from "./hooks/useAudioLevels";
 import { useAIState } from "./hooks/useAIState";
 import DebugOverlay from "./components/DebugOverlay";
+import { UnifiedSettingsModal } from "./components/Settings/UnifiedSettingsModal";
+import { fetchUnifiedLlmSettings, syncProviderSettingsToFrontend } from "./lib/llmSettings";
 import { safeSet, safeGet } from "./lib/safeStorage";
 
 // Types
@@ -181,6 +183,7 @@ function LiveFeedPanel({ mode, videoRef, onClose }: LiveFeedPanelProps) {
 /* ================= MAIN NEURAL APP ================= */
 export default function App() {
   const [activeAgent, setActiveAgent] = useState<AgentId>("general");
+  const [mountedAgents, setMountedAgents] = useState<Set<AgentId>>(() => new Set<AgentId>(["general"]));
   const [activeFeature, setActiveFeature] = useState<FeatureId | null>(null);
   const [liveFeedMode, setLiveFeedMode] = useState<"idle" | "camera" | "cctv">("idle");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
@@ -190,7 +193,16 @@ export default function App() {
 
   // Feature overlays
   const [showDashboard, setShowDashboard] = useState(false);
+  const [showGlobalSettings, setShowGlobalSettings] = useState(false);
   const [codeEditorProjectPath, setCodeEditorProjectPath] = useState<string | null>(null);
+
+  useEffect(() => {
+    void fetchUnifiedLlmSettings()
+      .then((unified) => {
+        syncProviderSettingsToFrontend(unified);
+      })
+      .catch(() => undefined);
+  }, []);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -299,16 +311,41 @@ export default function App() {
     return () => window.removeEventListener("resize", updateSize);
   }, []);
 
-  // Agent selection handler: recolors UI, triggers brief working spin, routes active view
+  const isGeneralProcessingRef = useRef(isProcessing);
+  isGeneralProcessingRef.current = isProcessing;
+  const aiStateRef = useRef(aiState);
+  aiStateRef.current = aiState;
+  const switchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Ensure every visited agent stays mounted across tab switches so active tasks continue running in the background
+  useEffect(() => {
+    setMountedAgents((prev) => {
+      if (prev.has(activeAgent)) return prev;
+      const next = new Set(prev);
+      next.add(activeAgent);
+      return next;
+    });
+  }, [activeAgent]);
+
+  // Agent selection handler: preserves Indra & background agents without aborting/resetting active work
   const handleSelectAgent = useCallback((id: AgentId) => {
     setActiveAgent(id);
     setActiveFeature(null);
+    if (switchTimerRef.current) {
+      clearTimeout(switchTimerRef.current);
+      switchTimerRef.current = null;
+    }
 
-    // Trigger short "working" spin per specification
-    setAiState("working");
-    setTimeout(() => {
-      setAiState("idle");
-    }, 700);
+    // Only pulse working spin when Indra is completely idle; never stomp active listening/thinking/speaking work
+    if (!isGeneralProcessingRef.current && aiStateRef.current === "idle") {
+      setAiState("working");
+      switchTimerRef.current = setTimeout(() => {
+        if (!isGeneralProcessingRef.current && aiStateRef.current === "working") {
+          setAiState("idle");
+        }
+        switchTimerRef.current = null;
+      }, 700);
+    }
   }, [setAiState]);
 
   // Global helper bindings for Electron menus
@@ -419,6 +456,7 @@ export default function App() {
         stats={stats}
         accentRgb={currentAccent}
         activeAgent={activeAgent}
+        onOpenSettings={() => setShowGlobalSettings(true)}
       />
 
       {/* Main Content Area */}
@@ -446,6 +484,7 @@ export default function App() {
           onCloseMobile={() => setIsMobileSidebarOpen(false)}
           isCollapsed={isSidebarCollapsed}
           onToggleCollapse={toggleSidebarCollapse}
+          onOpenSettings={() => setShowGlobalSettings(true)}
           aiState={aiState}
           liveFeedMode={liveFeedMode}
           showDashboard={showDashboard}
@@ -571,43 +610,60 @@ export default function App() {
         onUseSimulated={(sim) => setForceSimulated(sim)}
       />
 
-      {/* Specialized Agent Views (Rendered alongside persistent Sidebar) */}
-      {activeAgent === "coding" && (
-        <CodeEditorView
-          onClose={handleCloseToGeneral}
-          initialProjectPath={codeEditorProjectPath}
-          isSidebarCollapsed={isSidebarCollapsed}
-        />
+      {/* Specialized Agent Views (Kept mounted once opened so running tasks & streams persist across switches) */}
+      {mountedAgents.has("coding") && (
+        <div className={activeAgent === "coding" ? "" : "hidden"} aria-hidden={activeAgent !== "coding"}>
+          <CodeEditorView
+            onClose={handleCloseToGeneral}
+            initialProjectPath={codeEditorProjectPath}
+            isSidebarCollapsed={isSidebarCollapsed}
+            isActive={activeAgent === "coding"}
+          />
+        </div>
       )}
-      {activeAgent === "trading" && (
-        <TradingTerminal
-          onClose={() => handleSelectAgent("general")}
-          isSidebarCollapsed={isSidebarCollapsed}
-        />
+      {mountedAgents.has("trading") && (
+        <div className={activeAgent === "trading" ? "" : "hidden"} aria-hidden={activeAgent !== "trading"}>
+          <TradingTerminal
+            onClose={() => handleSelectAgent("general")}
+            isSidebarCollapsed={isSidebarCollapsed}
+            isActive={activeAgent === "trading"}
+          />
+        </div>
       )}
-      {activeAgent === "hacking" && (
-        <CyberSecurityView
-          onClose={() => handleSelectAgent("general")}
-          isSidebarCollapsed={isSidebarCollapsed}
-        />
+      {mountedAgents.has("hacking") && (
+        <div className={activeAgent === "hacking" ? "" : "hidden"} aria-hidden={activeAgent !== "hacking"}>
+          <CyberSecurityView
+            onClose={() => handleSelectAgent("general")}
+            isSidebarCollapsed={isSidebarCollapsed}
+            isActive={activeAgent === "hacking"}
+          />
+        </div>
       )}
-      {activeAgent === "computer_control" && (
-        <ComputerControlView
-          onClose={() => handleSelectAgent("general")}
-          isSidebarCollapsed={isSidebarCollapsed}
-        />
+      {mountedAgents.has("computer_control") && (
+        <div className={activeAgent === "computer_control" ? "" : "hidden"} aria-hidden={activeAgent !== "computer_control"}>
+          <ComputerControlView
+            onClose={() => handleSelectAgent("general")}
+            isSidebarCollapsed={isSidebarCollapsed}
+          />
+        </div>
       )}
-      {activeAgent === "workflow" && (
-        <WorkflowBuilderView
-          onClose={() => handleSelectAgent("general")}
-          isSidebarCollapsed={isSidebarCollapsed}
-        />
+      {mountedAgents.has("workflow") && (
+        <div className={activeAgent === "workflow" ? "" : "hidden"} aria-hidden={activeAgent !== "workflow"}>
+          <WorkflowBuilderView
+            onClose={() => handleSelectAgent("general")}
+            isSidebarCollapsed={isSidebarCollapsed}
+            isActive={activeAgent === "workflow"}
+          />
+        </div>
       )}
-      {activeAgent === "content_creator" && (
-        <ContentCreatorView
-          onClose={() => handleSelectAgent("general")}
-          isSidebarCollapsed={isSidebarCollapsed}
-        />
+      {mountedAgents.has("content_creator") && (
+        <div className={activeAgent === "content_creator" ? "" : "hidden"} aria-hidden={activeAgent !== "content_creator"}>
+          <ContentCreatorView
+            onClose={() => handleSelectAgent("general")}
+            isSidebarCollapsed={isSidebarCollapsed}
+            isActive={activeAgent === "content_creator"}
+          />
+        </div>
       )}
       <Dashboard
         isOpen={showDashboard}
@@ -617,6 +673,11 @@ export default function App() {
             setActiveFeature(null);
           }
         }}
+      />
+      <UnifiedSettingsModal
+        open={showGlobalSettings}
+        onClose={() => setShowGlobalSettings(false)}
+        initialTab="routing"
       />
     </div>
   );

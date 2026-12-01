@@ -1,4 +1,49 @@
 export type AgentStatus = 'idle' | 'planning' | 'coding' | 'done' | 'error'
+export type AgentEngineMode = 'auto' | 'opencode' | 'classic' | `acp:${string}`
+export type AgentPlanningMode = 'fast' | 'plan'
+
+export interface CustomProviderEntry {
+    id: string
+    name: string
+    kind: 'local' | 'cloud'
+    driver: string
+    enabled: boolean
+    baseUrl: string
+    apiKey: string
+    models: string[]
+}
+
+export interface ProviderSettingsConfig {
+    ollamaUrl: string
+    customServerUrl: string
+    customServerKey: string
+    customModels: string
+    anthropicKey: string
+    openaiKey: string
+    geminiKey: string
+    openrouterKey: string
+    deepseekKey: string
+    groqKey: string
+    huggingfaceKey?: string
+    huggingfaceModels?: string
+    customProviders?: CustomProviderEntry[]
+}
+
+export const DEFAULT_PROVIDER_SETTINGS: ProviderSettingsConfig = {
+    ollamaUrl: 'http://127.0.0.1:11434',
+    customServerUrl: '',
+    customServerKey: '',
+    customModels: '',
+    anthropicKey: '',
+    openaiKey: '',
+    geminiKey: '',
+    openrouterKey: '',
+    deepseekKey: '',
+    groqKey: '',
+    huggingfaceKey: '',
+    huggingfaceModels: 'Qwen/Qwen2.5-Coder-32B-Instruct, meta-llama/Llama-3.3-70B-Instruct, deepseek-ai/DeepSeek-R1',
+    customProviders: [],
+}
 
 export interface ModelOption {
     id: string
@@ -9,6 +54,9 @@ export interface ModelOption {
     available?: boolean
     heavy?: boolean
     visionOnly?: boolean
+    sizeGb?: number | null
+    params?: string
+    thinking?: boolean
     unavailableReason?: string
     vision?: boolean
     tools?: boolean
@@ -20,20 +68,20 @@ export interface ModelOption {
 
 export const AVAILABLE_MODELS: ModelOption[] = [
     { id: 'auto', name: 'Auto (Smart Route)', tag: 'local', provider: 'auto', capacity: 'Best fit' },
-    { id: 'qwen3-coder:480b-cloud', name: 'Qwen 3 Coder 480B Cloud', tag: 'cloud', provider: 'ollama', tools: true, capacity: '480B Cloud Coder' },
-    { id: 'kimi-k2.5:cloud', name: 'Kimi K2.5 Cloud', tag: 'cloud', provider: 'ollama', vision: true, tools: true, capacity: 'Multimodal Cloud' },
-    { id: 'qwen3-vl:235b-instruct-cloud', name: 'Qwen 3 VL 235B Cloud', tag: 'cloud', provider: 'ollama', vision: true, tools: true, capacity: '235B Vision' },
-    { id: 'glm-5:cloud', name: 'GLM 5 Cloud', tag: 'cloud', provider: 'ollama', tools: true, capacity: 'Cloud' },
-    { id: 'minimax-m2:cloud', name: 'MiniMax M2 Cloud', tag: 'cloud', provider: 'ollama', tools: true, capacity: '230B MoE Cloud' },
-    { id: 'gpt-oss:120b-cloud', name: 'GPT-OSS 120B Cloud', tag: 'cloud', provider: 'ollama', tools: true, capacity: '120B Cloud' },
-    { id: 'gpt-oss:20b-cloud', name: 'GPT-OSS 20B Cloud', tag: 'cloud', provider: 'ollama', tools: true, capacity: '20B Cloud' },
-    { id: 'qwen2.5-coder:7b', name: 'Qwen 2.5 Coder 7B', tag: 'local', provider: 'ollama', tools: true, capacity: '7B Precision Coder' },
-    { id: 'deepseek-coder:6.7b', name: 'DeepSeek Coder 6.7B', tag: 'local', provider: 'ollama', capacity: '7B Fast Local' },
-    { id: 'phi3:mini', name: 'Phi-3 Mini 3.8B', tag: 'local', provider: 'ollama', capacity: '3.8B Compact' },
-    { id: 'qwen2.5:1.5b', name: 'Qwen 2.5 1.5B', tag: 'local', provider: 'ollama', capacity: '1.5B Ultra-Light' },
-    { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4', tag: 'cloud', provider: 'anthropic', vision: true, tools: true, capacity: 'Anthropic API' },
+    { id: 'qwen3-coder:480b-cloud', name: 'Qwen 3 Coder', tag: 'cloud', provider: 'ollama', params: '480B', tools: true, thinking: true, capacity: 'Cloud Coder' },
+    { id: 'kimi-k2.5:cloud', name: 'Kimi K2.5', tag: 'cloud', provider: 'ollama', params: 'MoE', vision: true, tools: true, thinking: true, capacity: 'Multimodal Cloud' },
+    { id: 'qwen3-vl:235b-instruct-cloud', name: 'Qwen 3 VL', tag: 'cloud', provider: 'ollama', params: '235B', vision: true, tools: true, thinking: true, capacity: 'Vision Coder' },
+    { id: 'glm-5:cloud', name: 'GLM 5', tag: 'cloud', provider: 'ollama', tools: true, thinking: true, capacity: 'Reasoning Cloud' },
+    { id: 'minimax-m2:cloud', name: 'MiniMax M2', tag: 'cloud', provider: 'ollama', params: '230B MoE', tools: true, thinking: true, capacity: 'Reasoning Cloud' },
+    { id: 'gpt-oss:120b-cloud', name: 'GPT-OSS 120B', tag: 'cloud', provider: 'ollama', params: '120B', tools: true, thinking: true, capacity: 'Cloud' },
+    { id: 'gpt-oss:20b-cloud', name: 'GPT-OSS 20B', tag: 'cloud', provider: 'ollama', params: '20B', tools: true, thinking: true, capacity: 'Fast Cloud' },
+    { id: 'qwen2.5-coder:7b', name: 'Qwen 2.5 Coder', tag: 'local', provider: 'ollama', params: '7B', tools: true, capacity: 'Precision Coder' },
+    { id: 'deepseek-coder:6.7b', name: 'DeepSeek Coder', tag: 'local', provider: 'ollama', params: '6.7B', capacity: 'Code Instruct' },
+    { id: 'phi3:mini', name: 'Phi-3 Mini', tag: 'local', provider: 'ollama', params: '3.8B', capacity: 'Compact Fast' },
+    { id: 'qwen2.5:1.5b', name: 'Qwen 2.5', tag: 'local', provider: 'ollama', params: '1.5B', capacity: 'Ultra-Light' },
+    { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4', tag: 'cloud', provider: 'anthropic', vision: true, tools: true, thinking: true, capacity: 'Anthropic API' },
     { id: 'gpt-4o', name: 'GPT-4o', tag: 'cloud', provider: 'openai', vision: true, tools: true, capacity: 'OpenAI API' },
-    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', tag: 'cloud', provider: 'gemini', vision: true, tools: true, capacity: 'Google AI API' },
+    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', tag: 'cloud', provider: 'gemini', vision: true, tools: true, thinking: true, capacity: 'Google AI API' },
 ]
 
 export interface ImageAttachment {
@@ -130,6 +178,8 @@ export interface TimelineEntry {
         requestId?: string
     }
     filesChanged?: string[]
+    planArtifactId?: string
+    artifactIds?: string[]
 }
 
 export interface PendingCommandApproval {

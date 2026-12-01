@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Check, FolderOpen, ChevronRight, ChevronDown, FileText, Folder, Send, Sparkles, Code2, Wand2, Plus, FilePlus, Save, Copy, Scissors, Clipboard, RotateCcw, RotateCw, Eye, EyeOff, Terminal, Settings, GitBranch } from 'lucide-react';
+import { X, Check, FolderOpen, ChevronRight, ChevronDown, FileText, Folder, Send, Sparkles, Code2, Wand2, Plus, FilePlus, Save, Copy, Scissors, Clipboard, RotateCcw, RotateCw, Eye, EyeOff, Terminal, Settings, GitBranch, Play, Square, Pause, ArrowDown, ArrowUp, CornerDownRight } from 'lucide-react';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 import TerminalPanel from './TerminalPanel';
 import { DiffPreview } from './DiffPreview';
@@ -13,6 +13,7 @@ import { EditorStateManager } from './editor-core/editorStateManager';
 import type { EditorStage, ImplementationPlan, PatchEntry } from './editor-core/types';
 import { applyUnifiedDiff, extractChangedLineNumbers, UnifiedDiffApplyError } from './editor-core/unifiedDiff';
 import { computeDiffHunks, applyHunkAcceptance, applyHunkRejection, computeChangedLinesFromHunks, type DiffHunk } from './editor-core/hunkDiff';
+import { parseMergeConflicts, resolveMergeConflictBlock, resolveAllMergeConflicts, type MergeConflictBlock, type MergeConflictResolution } from './editor-core/mergeConflict';
 
 import { CustomTitleBar } from './CustomTitleBar';
 import { ActivityRail } from './ActivityRail';
@@ -21,21 +22,34 @@ import { AgentPanel, type SendMessageAttachments } from './AgentPanel';
 import { StatusBar } from './StatusBar';
 import { SearchSidebar } from './SearchSidebar';
 import { SourceControlSidebar } from './SourceControlSidebar';
+import { DebugSidebar } from './DebugSidebar';
+import { TestingSidebar } from './TestingSidebar';
 import { GitGraphTab } from './GitGraphTab';
 import { SettingsModal } from './SettingsModal';
+import type { SettingsTabId } from '../Settings/UnifiedSettingsModal';
 import { QuickOpenModal, QuickFileItem, PaletteCommand } from './QuickOpenModal';
 import { UnsavedChangesModal } from './UnsavedChangesModal';
 import { LanguageSelectorModal } from './LanguageSelectorModal';
 import { TaskRunnerModal } from './TaskRunnerModal';
 import { WorkspaceDiagnosticsModal } from './WorkspaceDiagnosticsModal';
-import type { ProblemItem, OutputLogItem } from './TerminalPanel';
-import type { DetectedTask } from '../../types/electron';
+import type { ProblemItem, OutputLogItem, DebugConsoleEntry } from './TerminalPanel';
+import type { DetectedTask, DebugLaunchConfig, DebugStackFrame, DiscoveredTestSuite, DiscoveredTestCase, TestRunResult, AcpAgentEntry, ContextSkillItem, ArtifactRecord, BrowserStateSnapshot } from '../../types/electron';
+import { ArtifactViewerModal } from './ArtifactViewerModal';
+import { AgentManagerModal, type ManagedAgentRun } from './AgentManagerModal';
+import { BrowserPane } from './BrowserPane';
+import { extractPlanBlock, buildApprovedPlanPrompt } from './artifactHelpers';
 import { openTab, closeTab, closeOtherTabs, closeTabsToRight, reorderTabs, markTabModified } from './tabManager';
 import { registerMonacoThemes } from '../../theme/monacoThemes';
 import type { ThemeMode } from '../../theme/tokens';
-import type { AgentStatus, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
-import { AVAILABLE_MODELS } from './codeAgentTypes';
+import type { AgentStatus, AgentEngineMode, AgentPlanningMode, ProviderSettingsConfig, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
+import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS } from './codeAgentTypes';
 import { api } from '../../lib/api';
+import {
+    LLM_SETTINGS_UPDATED_EVENT,
+    fetchUnifiedLlmSettings,
+    toOpencodeProviderSettings,
+    type UnifiedLlmSettings,
+} from '../../lib/llmSettings';
 import { safeCopyToClipboard } from '../../lib/clipboard';
 import { setActiveHtml5DragItem } from './workspaceDrag';
 import { safeSet, safeGet, safeRemove } from '../../lib/safeStorage';
@@ -44,6 +58,13 @@ import { ProjectPagesTabBar, CodeProjectPage } from './ProjectPagesTabBar';
 import { NewProjectModal, NewProjectConfig } from './NewProjectModal';
 import { NewFileModal } from './NewFileModal';
 import { registerLanguageCompletions } from './languages/registerLanguageCompletions';
+import { registerLspBridge, lspDidOpen, lspDidChange, lspDidClose } from './languages/registerLspBridge';
+
+import { InlineEditWidget, type InlineEditStatus } from './InlineEditWidget';
+import { NextEditPanel } from './NextEditPanel';
+import { computeNextEditSuggestions, NextEditNavigator, type NextEditSuggestion, type DiagnosticInfo } from './nextEditSuggestions';
+import { resolveComposerPrompt, getAllSlashCommands, loadSavedPrompts, parseMentionTokens } from './mentionSlashTypes';
+import type { Checkpoint } from './CheckpointUI';
 
 import './obsidian-pro.css';
 
@@ -53,11 +74,20 @@ function isSamePath(a?: string | null, b?: string | null): boolean {
     return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
 }
 
-function isFileInProject(filePath?: string | null, projectPath?: string | null): boolean {
+function isFileInProject(
+    filePath?: string | null,
+    projectPath?: string | string[] | null,
+    extraRoots?: string[]
+): boolean {
     if (!filePath) return false;
     // Scratch tabs or untitled tabs created in memory
     if (filePath.startsWith('untitled') || filePath.startsWith('scratch:') || filePath.startsWith('unsaved/')) return true;
-    if (!projectPath) {
+    const roots = [
+        ...(Array.isArray(projectPath) ? projectPath : (projectPath ? [projectPath] : [])),
+        ...(extraRoots || []),
+    ].filter((r): r is string => Boolean(r && r.trim()));
+
+    if (roots.length === 0) {
         // In a scratch workspace, in-memory files and relative paths belong here, but absolute disk files from foreign projects don't
         const norm = filePath.replace(/\\/g, '/');
         if (/^[a-zA-Z]:\//.test(norm) || norm.startsWith('/')) {
@@ -70,10 +100,126 @@ function isFileInProject(filePath?: string | null, projectPath?: string | null):
         ? filePath.slice('diff://'.length).split('?')[0]
         : filePath;
     const normFile = rawTarget.replace(/\\/g, '/').toLowerCase();
-    const normProj = projectPath.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
 
-    // Must be strictly inside project folder
-    return normFile.startsWith(normProj + '/');
+    // Must be inside at least one workspace root folder
+    return roots.some((rp) => {
+        const normProj = rp.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+        return normFile === normProj || normFile.startsWith(normProj + '/');
+    });
+}
+
+function resolveRootForFile(
+    filePath?: string | null,
+    roots?: string[],
+    fallbackRoot?: string | null
+): string | null {
+    const validRoots = (roots || []).filter((r): r is string => Boolean(r && r.trim()));
+    if (filePath) {
+        const normFile = filePath.replace(/\\/g, '/').toLowerCase();
+        // Prefer the longest (deepest) matching workspace root for nested multi-root setups
+        let bestRoot: string | null = null;
+        let bestLen = -1;
+        for (const r of validRoots) {
+            const normR = r.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+            if ((normFile === normR || normFile.startsWith(normR + '/')) && normR.length > bestLen) {
+                bestRoot = r;
+                bestLen = normR.length;
+            }
+        }
+        if (bestRoot) return bestRoot;
+    }
+    return fallbackRoot || validRoots[0] || null;
+}
+
+function haltTurnProgress(
+    turn: TimelineEntry,
+    opts?: { outcome?: 'failed' | 'stopped'; summary?: string }
+): TimelineEntry {
+    const outcome = opts?.outcome || 'failed';
+    const now = Date.now();
+    const steps = turn.steps || [];
+    let markedStep = false;
+    let nextSteps = steps.map((st) => {
+        if (st.status === 'in_progress') {
+            markedStep = true;
+            return { ...st, status: outcome === 'failed' ? ('failed' as const) : ('pending' as const) };
+        }
+        return st;
+    });
+    if (outcome === 'failed' && !markedStep && nextSteps.some((st) => st.status === 'pending')) {
+        let applied = false;
+        nextSteps = nextSteps.map((st) => {
+            if (!applied && st.status === 'pending') {
+                applied = true;
+                return { ...st, status: 'failed' as const };
+            }
+            return st;
+        });
+    }
+    const nextTools = (turn.tools || []).map((tl) =>
+        tl.status === 'running'
+            ? {
+                  ...tl,
+                  status: 'error' as const,
+                  durationMs: tl.startedAt ? Math.max(1, now - tl.startedAt) : tl.durationMs,
+              }
+            : tl
+    );
+    return {
+        ...turn,
+        isWorking: false,
+        currentActivity: undefined,
+        steps: nextSteps,
+        tools: nextTools,
+        thinkingMs:
+            typeof turn.thinkingMs === 'number'
+                ? turn.thinkingMs
+                : turn.startedAt
+                ? Math.max(1, now - turn.startedAt)
+                : 1,
+        ...(opts?.summary !== undefined ? { summary: opts.summary } : {}),
+    };
+}
+
+function pickFallbackSuggestion(
+    models: ModelOption[],
+    failedModelId: string,
+    errMessage: string,
+    backendSuggested?: string
+): string {
+    const failedLow = (failedModelId || '').trim().toLowerCase();
+    const availMatch = (errMessage || '').match(/available\s*\(\s*([\d.]+)\s*GiB/i);
+    const availGib = availMatch ? parseFloat(availMatch[1]) : null;
+    const fitsAvail = (modelId: string, m?: ModelOption): boolean => {
+        if (m?.tag === 'cloud') return true;
+        if (availGib != null && availGib > 0) {
+            if (typeof m?.sizeGb === 'number' && m.sizeGb > 0) {
+                return m.sizeGb <= availGib * 0.95;
+            }
+            if (availGib < 1.9 && /phi3/i.test(modelId)) return false;
+        }
+        return !m?.heavy;
+    };
+
+    if (backendSuggested && backendSuggested.trim().toLowerCase() !== failedLow) {
+        const matched = models.find((m) => m.id.toLowerCase() === backendSuggested.trim().toLowerCase());
+        if (fitsAvail(backendSuggested, matched)) return backendSuggested;
+    }
+
+    const cleanPool = models.filter(
+        (m) =>
+            m.id !== 'auto' &&
+            m.installed !== false &&
+            m.available !== false &&
+            !m.retired &&
+            !m.visionOnly &&
+            m.id.toLowerCase() !== failedLow
+    );
+    const fitting = cleanPool.filter((m) => fitsAvail(m.id, m));
+    const pool = fitting.length > 0 ? fitting : cleanPool;
+    const preferred = pool.find((m) => /qwen2\.5|phi3|cloud/i.test(m.id)) || pool[0];
+    if (preferred) return preferred.id;
+    return failedLow.includes('phi3') || (availGib != null && availGib < 2.0) ? 'qwen2.5:1.5b' : 'phi3:mini';
 }
 
 interface FileNode {
@@ -83,6 +229,7 @@ interface FileNode {
     children?: FileNode[];
     expanded?: boolean;
     handle?: FileSystemHandle;
+    isWorkspaceRoot?: boolean;
     isIgnored?: boolean;
     isHidden?: boolean;
     isLoaded?: boolean;
@@ -128,12 +275,11 @@ function buildVirtualFileTree(files: Array<{ name: string; path: string }>): Fil
 function mergePendingFilesIntoTree(
     baseNodes: FileNode[],
     extraPaths: string[],
-    projectRoot?: string | null
+    projectRoot?: string | string[] | null
 ): FileNode[] {
-    if (!projectRoot || extraPaths.length === 0) return baseNodes;
-    const sep = projectRoot.includes('\\') || /^[a-zA-Z]:/.test(projectRoot) ? '\\' : '/';
-    const normRoot = projectRoot.replace(/[\\/]+$/, '');
-    const normRootSlash = normRoot.replace(/\\/g, '/').toLowerCase();
+    const roots = (Array.isArray(projectRoot) ? projectRoot : (projectRoot ? [projectRoot] : []))
+        .filter((r): r is string => Boolean(r && r.trim()));
+    if (roots.length === 0 || extraPaths.length === 0) return baseNodes;
 
     const sortLevel = (nodes: FileNode[]): FileNode[] =>
         [...nodes].sort((a, b) => {
@@ -142,7 +288,7 @@ function mergePendingFilesIntoTree(
         });
 
     let mutated = false;
-    const insertSegs = (nodes: FileNode[], segs: string[], parentPath: string): FileNode[] => {
+    const insertSegs = (nodes: FileNode[], segs: string[], parentPath: string, sep: string): FileNode[] => {
         if (segs.length === 0) return nodes;
         const [cur, ...rest] = segs;
         const curPath = `${parentPath}${sep}${cur}`;
@@ -156,7 +302,7 @@ function mergePendingFilesIntoTree(
         const existingIdx = nodes.findIndex((n) => n.type === 'folder' && n.name.toLowerCase() === cur.toLowerCase());
         if (existingIdx >= 0) {
             const existing = nodes[existingIdx];
-            const nextChildren = insertSegs(existing.children || [], rest, existing.path || curPath);
+            const nextChildren = insertSegs(existing.children || [], rest, existing.path || curPath, sep);
             if (nextChildren === (existing.children || []) && existing.expanded) {
                 return nodes;
             }
@@ -174,28 +320,48 @@ function mergePendingFilesIntoTree(
             type: 'folder',
             expanded: true,
             isLoaded: true,
-            children: insertSegs([], rest, curPath),
+            children: insertSegs([], rest, curPath, sep),
         };
         return sortLevel([...nodes, folderNode]);
     };
 
+    const isMultiRootTree = roots.length > 1 || baseNodes.some((n) => n.isWorkspaceRoot);
     let result = baseNodes;
     for (const raw of extraPaths) {
         if (!raw || raw.startsWith('diff://') || raw.startsWith('untitled') || raw.startsWith('scratch:') || raw.startsWith('unsaved/')) {
             continue;
         }
         const slash = raw.replace(/\\/g, '/');
+        let matchedRoot: string | null = null;
         let rel = '';
-        if (slash.toLowerCase().startsWith(normRootSlash + '/')) {
-            rel = slash.slice(normRootSlash.length + 1);
-        } else if (!/^[a-zA-Z]:\//.test(slash) && !slash.startsWith('/')) {
-            rel = slash;
-        } else {
-            continue;
+        for (const candidateRoot of roots) {
+            const normCand = candidateRoot.replace(/[\\/]+$/, '');
+            const normCandSlash = normCand.replace(/\\/g, '/').toLowerCase();
+            if (slash.toLowerCase().startsWith(normCandSlash + '/')) {
+                matchedRoot = normCand;
+                rel = slash.slice(normCandSlash.length + 1);
+                break;
+            }
         }
+        if (!matchedRoot && !/^[a-zA-Z]:\//.test(slash) && !slash.startsWith('/')) {
+            matchedRoot = roots[0].replace(/[\\/]+$/, '');
+            rel = slash;
+        }
+        if (!matchedRoot) continue;
         const segs = rel.split('/').filter(Boolean);
         if (segs.length === 0) continue;
-        result = insertSegs(result, segs, normRoot);
+        const sep = matchedRoot.includes('\\') || /^[a-zA-Z]:/.test(matchedRoot) ? '\\' : '/';
+        if (!isMultiRootTree) {
+            result = insertSegs(result, segs, matchedRoot, sep);
+        } else {
+            result = result.map((rootNode) => {
+                if (!rootNode.isWorkspaceRoot || !isSamePath(rootNode.path, matchedRoot)) return rootNode;
+                const nextChildren = insertSegs(rootNode.children || [], segs, matchedRoot!, sep);
+                return nextChildren === (rootNode.children || [])
+                    ? rootNode
+                    : { ...rootNode, expanded: true, children: nextChildren };
+            });
+        }
     }
     return mutated ? result : baseNodes;
 }
@@ -217,6 +383,7 @@ interface CodeEditorViewProps {
     onClose: () => void;
     initialProjectPath?: string | null;
     isSidebarCollapsed?: boolean;
+    isActive?: boolean;
 }
 
 interface MenuItem {
@@ -522,7 +689,7 @@ function saveProjectChatSessions(
     }
 }
 
-function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarCollapsed = false }: CodeEditorViewProps) {
+function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarCollapsed = false, isActive = true }: CodeEditorViewProps) {
     const [projectPages, setProjectPages] = useState<CodeProjectPage[]>(() => {
         try {
             const saved = safeGet('neural_code_project_pages');
@@ -531,12 +698,13 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 if (Array.isArray(parsed) && parsed.length > 0) {
                     // Sanitize: ensure each project page only has files that belong to it
                     return parsed.map(page => {
-                        const validFiles = (page.openFiles || []).filter(f => isFileInProject(f.path, page.path));
-                        const validActive = page.activeFile && isFileInProject(page.activeFile, page.path)
+                        const validFiles = (page.openFiles || []).filter(f => isFileInProject(f.path, page.path, page.extraRoots));
+                        const validActive = page.activeFile && isFileInProject(page.activeFile, page.path, page.extraRoots)
                             ? page.activeFile
                             : (validFiles.length > 0 ? validFiles[0].path : null);
                         return {
                             ...page,
+                            extraRoots: Array.isArray(page.extraRoots) ? page.extraRoots.filter(Boolean) : undefined,
                             openFiles: validFiles,
                             activeFile: validActive,
                             sidebarWidth: typeof page.sidebarWidth === 'number' ? Math.max(160, Math.min(600, page.sidebarWidth)) : 260,
@@ -558,13 +726,15 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 const sess = JSON.parse(rawSession);
                 if (sess?.rootPath) {
                     const name = sess.rootPath.split(/[\\/]/).pop() || 'Workspace';
-                    const validFiles = (sess.openFiles || []).filter((f: any) => isFileInProject(f?.path, sess.rootPath));
+                    const sessExtra: string[] | undefined = Array.isArray(sess.extraRoots) ? sess.extraRoots.filter(Boolean) : undefined;
+                    const validFiles = (sess.openFiles || []).filter((f: any) => isFileInProject(f?.path, sess.rootPath, sessExtra));
                     return [{
                         id: 'proj-1',
                         name,
                         path: sess.rootPath,
+                        extraRoots: sessExtra,
                         openFiles: validFiles,
-                        activeFile: sess.activeFile && isFileInProject(sess.activeFile, sess.rootPath) ? sess.activeFile : null,
+                        activeFile: sess.activeFile && isFileInProject(sess.activeFile, sess.rootPath, sessExtra) ? sess.activeFile : null,
                         sidebarWidth: 260,
                         agentWidth: 320,
                         terminalHeight: 320,
@@ -601,6 +771,20 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const initialActivePage = (projectPages.find(p => p.id === activeProjectPageId) || projectPages[0]) as CodeProjectPage | undefined;
 
     const [rootPath, setRootPath] = useState<string | null>(null);
+    const [extraRoots, setExtraRoots] = useState<string[]>([]);
+    const workspaceRoots = React.useMemo(() => {
+        const raw = [rootPath, ...extraRoots].filter((r): r is string => Boolean(r && r.trim()));
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const r of raw) {
+            const key = normalizePathKey(r);
+            if (!seen.has(key)) {
+                seen.add(key);
+                out.push(r);
+            }
+        }
+        return out;
+    }, [rootPath, extraRoots]);
     const [fileTree, setFileTree] = useState<FileNode[]>([]);
     const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
     const [activeFile, setActiveFile] = useState<string | null>(null);
@@ -666,45 +850,70 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const [changedFiles, setChangedFiles] = useState<Set<string>>(new Set());
     const [aiChangedLinesByFile, setAiChangedLinesByFile] = useState<Record<string, number[]>>({});
     const rootPathRef = useRef<string | null>(rootPath);
+    const extraRootsRef = useRef<string[]>(extraRoots);
+    const workspaceRootsRef = useRef<string[]>(workspaceRoots);
+    const activeFileRef = useRef<string | null>(activeFile);
+    useEffect(() => { activeFileRef.current = activeFile; }, [activeFile]);
     const openFilesRef = useRef<OpenFile[]>(openFiles);
     const pendingPatchesRef = useRef<PatchEntry[]>(pendingPatches);
     const changedFilesRef = useRef<Set<string>>(changedFiles);
+    const lspChangeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const onGoToFileRef = useRef<((filePath: string, line: number, column?: number) => Promise<void>) | null>(null);
+    const executeAgentPromptRef = useRef<((promptText: string, options?: any) => Promise<void>) | null>(null);
     useEffect(() => { rootPathRef.current = rootPath; }, [rootPath]);
+    useEffect(() => { extraRootsRef.current = extraRoots; }, [extraRoots]);
+    useEffect(() => { workspaceRootsRef.current = workspaceRoots; }, [workspaceRoots]);
     useEffect(() => { openFilesRef.current = openFiles; }, [openFiles]);
     useEffect(() => { pendingPatchesRef.current = pendingPatches; }, [pendingPatches]);
     useEffect(() => { changedFilesRef.current = changedFiles; }, [changedFiles]);
 
     // Ensure open or staged AI files always appear in the active disk WORKSPACE tree
     useEffect(() => {
-        if (!rootPath) return;
+        if (workspaceRoots.length === 0) return;
         const extraPaths = [
-            ...openFiles.filter((f) => !f.isDiff && isFileInProject(f.path, rootPath)).map((f) => f.path),
-            ...pendingPatches.filter((p) => isFileInProject(p.filePath, rootPath)).map((p) => p.filePath),
+            ...openFiles.filter((f) => !f.isDiff && isFileInProject(f.path, workspaceRoots)).map((f) => f.path),
+            ...pendingPatches.filter((p) => isFileInProject(p.filePath, workspaceRoots)).map((p) => p.filePath),
         ];
         if (extraPaths.length === 0) return;
-        setFileTree((prev) => mergePendingFilesIntoTree(prev, extraPaths, rootPath));
-    }, [rootPath, openFiles, pendingPatches]);
+        setFileTree((prev) => mergePendingFilesIntoTree(prev, extraPaths, workspaceRoots));
+    }, [workspaceRoots, openFiles, pendingPatches]);
     const decorationsRef = useRef<string[]>([]);
     const hunkViewZoneIdsRef = useRef<string[]>([]);
     const hunkZoneNodesRef = useRef<Map<string, HTMLElement>>(new Map());
     const syncHunkPositionsRef = useRef<() => void>(() => {});
     const [hunkWidgetPositions, setHunkWidgetPositions] = useState<Array<{ hunk: DiffHunk; top: number; left: number; editorHeight: number }>>([]);
+    const conflictViewZoneIdsRef = useRef<string[]>([]);
+    const conflictZoneNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+    const conflictDecorationsRef = useRef<string[]>([]);
+    const syncConflictPositionsRef = useRef<() => void>(() => {});
+    const [conflictWidgetPositions, setConflictWidgetPositions] = useState<Array<{ block: MergeConflictBlock; top: number; left: number; editorHeight: number }>>([]);
+    const [activeConflictIndex, setActiveConflictIndex] = useState<number>(0);
     const [editorMountedSeq, setEditorMountedSeq] = useState(0);
     const inlineProviderDisposableRef = useRef<monaco.IDisposable | null>(null);
     const markerDisposableRef = useRef<monaco.IDisposable | null>(null);
     const monacoApiRef = useRef<typeof monaco>(monaco);
     const abortControllerRef = useRef<AbortController | null>(null);
 
+    const isActiveRef = useRef<boolean>(isActive);
+    isActiveRef.current = isActive;
+
+    // Re-layout Monaco editor and Terminal cleanly whenever switching back from another agent
+    useEffect(() => {
+        if (!isActive) return;
+        const raf = window.requestAnimationFrame(() => {
+            editorRef.current?.layout();
+            window.dispatchEvent(new Event('resize'));
+        });
+        return () => window.cancelAnimationFrame(raf);
+    }, [isActive]);
+
     // Emit agent working state so sidebar dot displays only when actually doing work
     useEffect(() => {
         const isRunning = isLoading || editorStage === 'planning' || editorStage === 'generating_patch' || editorStage === 'validating';
         window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'coding', isWorking: isRunning } }));
-        return () => {
-            window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'coding', isWorking: false } }));
-        };
     }, [isLoading, editorStage]);
 
-    const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'search' | 'git' | 'extensions'>('explorer');
+    const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'search' | 'git' | 'debug' | 'testing' | 'extensions'>('explorer');
     const [installedExtensions, setInstalledExtensions] = useState<any[]>([]);
 
     const refreshExtensions = useCallback(async () => {
@@ -742,7 +951,70 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const [minimap, setMinimap] = useState<boolean>(() => {
         return localStorage.getItem('neural_code_minimap_v2') !== 'false';
     });
+    const [agentEngine, setAgentEngine] = useState<AgentEngineMode>(() => {
+        const saved = localStorage.getItem('codeAgent_engine');
+        if (saved === 'opencode' || saved === 'classic' || saved === 'auto' || saved?.startsWith('acp:')) {
+            return saved as AgentEngineMode;
+        }
+        return 'auto';
+    });
+    const [providerSettings, setProviderSettings] = useState<ProviderSettingsConfig>(() => {
+        try {
+            const raw = localStorage.getItem('codeAgent_provider_settings');
+            if (raw) {
+                return { ...DEFAULT_PROVIDER_SETTINGS, ...JSON.parse(raw) };
+            }
+        } catch {
+            // ignore storage parse error
+        }
+        return { ...DEFAULT_PROVIDER_SETTINGS };
+    });
+    const agentEngineRef = useRef<AgentEngineMode>(agentEngine);
+    const providerSettingsRef = useRef<ProviderSettingsConfig>(providerSettings);
+    const activeEngineInRunRef = useRef<'opencode' | 'classic' | 'acp'>('classic');
+    const activeOpencodeRunIdRef = useRef<string | null>(null);
+    const activeAcpRunIdRef = useRef<string | null>(null);
     const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+    const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('routing');
+    const [acpAgents, setAcpAgents] = useState<AcpAgentEntry[]>([]);
+    const [contextSkills, setContextSkills] = useState<ContextSkillItem[]>([]);
+    const [planningMode, setPlanningMode] = useState<AgentPlanningMode>(() =>
+        localStorage.getItem('codeAgent_planning_mode') === 'plan' ? 'plan' : 'fast'
+    );
+    const planningModeRef = useRef<AgentPlanningMode>(planningMode);
+    useEffect(() => {
+        planningModeRef.current = planningMode;
+        safeSet('codeAgent_planning_mode', planningMode);
+    }, [planningMode]);
+    const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([]);
+    const [showArtifactViewer, setShowArtifactViewer] = useState<boolean>(false);
+    const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
+    const [showAgentManager, setShowAgentManager] = useState<boolean>(false);
+    const [managedAgents, setManagedAgents] = useState<ManagedAgentRun[]>([]);
+    const [managerBanner, setManagerBanner] = useState<{ runId: string; text: string; needsApproval?: boolean } | null>(null);
+    const [schedulerAlert, setSchedulerAlert] = useState<{ taskId: string; text: string } | null>(null);
+    const [browserState, setBrowserState] = useState<BrowserStateSnapshot>({
+        isOpen: false,
+        backendMode: 'embedded',
+        controlMode: 'idle',
+        agentControlling: false,
+        currentUrl: 'about:blank',
+        pageTitle: 'Shilpi Browser',
+        canGoBack: false,
+        canGoForward: false,
+        isLoading: false,
+        recording: false,
+        recordingFramesCount: 0,
+        consoleLogs: [],
+        cdpAvailable: false,
+        guestAttached: false,
+    });
+    const workerCancelMapRef = useRef<Map<string, () => void>>(new Map());
+    const lastRecordedTestRunRef = useRef<string>('');
+    const openSettingsTab = useCallback((tab: SettingsTabId = 'routing') => {
+        setSettingsInitialTab(tab);
+        setShowSettingsModal(true);
+    }, []);
     const [showTaskRunnerModal, setShowTaskRunnerModal] = useState<boolean>(false);
     const [showDiagnosticsModal, setShowDiagnosticsModal] = useState<boolean>(false);
     const [showNewProjectModal, setShowNewProjectModal] = useState<boolean>(false);
@@ -754,6 +1026,45 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const [problems, setProblems] = useState<ProblemItem[]>([]);
     const [outputLogs, setOutputLogs] = useState<OutputLogItem[]>([]);
     const [breakpoints, setBreakpoints] = useState<Array<{ filePath: string; line: number; enabled: boolean }>>([]);
+    const [debugStatus, setDebugStatus] = useState<'idle' | 'starting' | 'running' | 'paused' | 'stopped'>('idle');
+    const [debugConfigs, setDebugConfigs] = useState<DebugLaunchConfig[]>([]);
+    const [selectedDebugConfigId, setSelectedDebugConfigId] = useState<string>('');
+    const [debugStackFrames, setDebugStackFrames] = useState<DebugStackFrame[]>([]);
+    const [activeDebugFrameId, setActiveDebugFrameId] = useState<number | null>(null);
+    const [debugStoppedLoc, setDebugStoppedLoc] = useState<{ filePath: string; line: number } | null>(null);
+    const [debugConsoleLogs, setDebugConsoleLogs] = useState<DebugConsoleEntry[]>([]);
+    const [requestedTerminalView, setRequestedTerminalView] = useState<{ view: 'problems' | 'output' | 'agent' | 'terminal' | 'ports' | 'debug'; nonce: number } | null>(null);
+
+    // ─── Phase B: Inline Edit ────────────────────────────────────────
+    const [inlineEditVisible, setInlineEditVisible] = useState(false);
+    const [inlineEditStatus, setInlineEditStatus] = useState<InlineEditStatus>('input');
+    const [inlineEditData, setInlineEditData] = useState<{
+        filePath: string;
+        selectedCode: string;
+        newCode: string;
+        explanation?: string;
+        initialInstruction?: string;
+        range: { startLine: number; startCol: number; endLine: number; endCol: number };
+        anchorPos?: { top: number; left: number };
+        errorMessage?: string;
+    } | null>(null);
+    const inlineEditAbortRef = useRef<AbortController | null>(null);
+    const handleInlineEditOpenRef = useRef<((initialInstruction?: string) => void) | null>(null);
+
+    // ─── Phase B: Next-Edit Suggestions ──────────────────────────────
+    const [nextEditSuggestions, setNextEditSuggestions] = useState<NextEditSuggestion[]>([]);
+    const [nextEditActiveIndex, setNextEditActiveIndex] = useState<number>(-1);
+    const [showNextEditPanel, setShowNextEditPanel] = useState(false);
+    const nextEditNavRef = useRef(new NextEditNavigator());
+    const lastSuggestedTurnIdRef = useRef<string | null>(null);
+
+    // ─── Phase B: Workspace files & context (for @mentions) ─────────
+    const [workspaceFileList, setWorkspaceFileList] = useState<string[]>([]);
+    const [workspaceFolderList, setWorkspaceFolderList] = useState<string[]>([]);
+    const [terminalLastOutput, setTerminalLastOutput] = useState('');
+    const [editorSelectionText, setEditorSelectionText] = useState('');
+    const [editorSelectionRange, setEditorSelectionRange] = useState<{ start: number; end: number } | undefined>(undefined);
+    const [gitDiffFiles, setGitDiffFiles] = useState<string[]>([]);
 
     const [isDraggingSidebar, setIsDraggingSidebar] = useState<boolean>(false);
     const [isDraggingAgent, setIsDraggingAgent] = useState<boolean>(false);
@@ -974,34 +1285,92 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const [discoveredModels, setDiscoveredModels] = useState<ModelOption[]>([autoOnlyModel]);
     const [modelsLoading, setModelsLoading] = useState<boolean>(false);
 
-    const refreshCodingModels = useCallback(async (): Promise<boolean> => {
+    const refreshCodingModels = useCallback(async (settingsOverride?: ProviderSettingsConfig): Promise<boolean> => {
+        const cfg = settingsOverride || providerSettingsRef.current;
         setModelsLoading(true);
         try {
-            const r = await fetch('http://localhost:8000/api/coding/models');
-            if (!r.ok) return false;
-            const data = await r.json();
-            if (!data || !Array.isArray(data.models)) return false;
+            const ocBridge = window.electronAPI?.opencode || window.api?.opencode;
+            const [pyRes, ocRes] = await Promise.allSettled([
+                fetch('http://localhost:8000/api/coding/models').then(async (r) => (r.ok ? await r.json() : null)),
+                ocBridge?.models ? ocBridge.models(cfg) : Promise.resolve(null),
+            ]);
+
+            const pyData = pyRes.status === 'fulfilled' ? pyRes.value : null;
+            const ocData = ocRes.status === 'fulfilled' ? ocRes.value : null;
+            const hasPyModels = Boolean(pyData && Array.isArray(pyData.models));
+            const hasOcModels = Boolean(ocData && ocData.ok && Array.isArray(ocData.models));
 
             const byId = new Map<string, ModelOption>();
             byId.set('auto', autoOnlyModel);
             const knownMeta = new Map(AVAILABLE_MODELS.map((m) => [m.id, m]));
-            for (const m of data.models) {
-                if (!m?.id || m.installed === false || m.available === false || m.retired || m.visionOnly) continue;
-                const existing = knownMeta.get(m.id);
-                byId.set(m.id, {
-                    id: m.id,
-                    name: existing?.name || m.name || m.id,
-                    tag: m.tag === 'cloud' ? 'cloud' : 'local',
-                    provider: m.provider || existing?.provider,
-                    vision: typeof m.vision === 'boolean' ? m.vision : existing?.vision,
-                    tools: typeof m.tools === 'boolean' ? m.tools : existing?.tools,
-                    installed: true,
-                    available: true,
-                    heavy: Boolean(m.heavy),
-                    visionOnly: Boolean(m.visionOnly),
-                    capacity: m.capacity || existing?.capacity,
-                });
+
+            const blockedPyIds = new Set<string>();
+            if (hasPyModels) {
+                for (const m of pyData.models) {
+                    if (!m?.id) continue;
+                    if (m.installed === false || m.available === false || m.retired || m.visionOnly) {
+                        blockedPyIds.add(String(m.id));
+                        continue;
+                    }
+                    const existing = knownMeta.get(m.id);
+                    byId.set(m.id, {
+                        id: m.id,
+                        name: existing?.name || m.name || m.id,
+                        tag: m.tag === 'cloud' ? 'cloud' : 'local',
+                        provider: m.provider || existing?.provider,
+                        vision: typeof m.vision === 'boolean' ? m.vision : existing?.vision,
+                        tools: typeof m.tools === 'boolean' ? m.tools : existing?.tools,
+                        thinking: typeof m.thinking === 'boolean' ? m.thinking : existing?.thinking,
+                        params: m.params || existing?.params,
+                        sizeGb: typeof m.sizeGb === 'number' ? m.sizeGb : existing?.sizeGb,
+                        installed: true,
+                        available: true,
+                        heavy: Boolean(m.heavy),
+                        visionOnly: Boolean(m.visionOnly),
+                        capacity: m.capacity || existing?.capacity,
+                    });
+                }
             }
+
+            if (hasOcModels) {
+                for (const om of ocData!.models) {
+                    if (!om?.id) continue;
+                    const bareId = om.id.startsWith('ollama:') ? om.id.slice('ollama:'.length) : om.id;
+                    if (om.provider === 'ollama' && (byId.has(bareId) || blockedPyIds.has(bareId))) {
+                        continue;
+                    }
+                    if (om.provider === 'local_custom') {
+                        const bareCustom = om.id.replace(/^(local_custom|lm_studio)[/:]/i, '');
+                        if (byId.has(`lm_studio:${bareCustom}`)) {
+                            continue;
+                        }
+                    }
+                    const isCloudOllama = /(:cloud|-cloud)$/i.test(bareId);
+                    if (!byId.has(om.id)) {
+                        const effectiveTag = isCloudOllama || om.tag === 'cloud' ? 'cloud' : 'local';
+                        const lowId = om.id.toLowerCase();
+                        const paramMatch = lowId.match(/(\d+(?:\.\d+)?b)(?=$|[^a-z0-9])/i);
+                        byId.set(om.id, {
+                            id: om.id,
+                            name: (om.name || om.id).replace(/\s*\([^)]+\)\s*$/, ''),
+                            tag: effectiveTag,
+                            provider: om.provider,
+                            params: paramMatch ? paramMatch[1].toUpperCase() : undefined,
+                            thinking: /(r1|reasoner|o1|o3|o4|sonnet-4|opus-4|gemini-2\.5|qwen3|gpt-oss|kimi-k2|glm-5|minimax-m2)/i.test(lowId),
+                            vision: /(gpt-4o|gpt-4\.1|claude|gemini|vl|llava|kimi-k2)/i.test(lowId),
+                            tools: true,
+                            installed: true,
+                            available: true,
+                            capacity: om.provider === 'local_custom' ? 'Local Server' : effectiveTag === 'cloud' ? 'Cloud API' : 'Local',
+                        });
+                    }
+                }
+            }
+
+            if (!hasPyModels && !hasOcModels) {
+                return false;
+            }
+
             setDiscoveredModels(Array.from(byId.values()));
             setSelectedLlmModel((prev) => {
                 if (!prev || prev === 'auto') {
@@ -1042,6 +1411,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         void pollUntilReady();
 
         const handleFocus = () => {
+            if (!isActiveRef.current) return;
             void refreshCodingModels();
         };
         window.addEventListener('focus', handleFocus);
@@ -1061,6 +1431,69 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         selectedLlmModelRef.current = selectedLlmModel;
         safeSetLocalStorage('codeAgent_llm_model', selectedLlmModel);
     }, [selectedLlmModel]);
+
+    useEffect(() => {
+        agentEngineRef.current = agentEngine;
+        safeSetLocalStorage('codeAgent_engine', agentEngine);
+    }, [agentEngine]);
+
+    useEffect(() => {
+        providerSettingsRef.current = providerSettings;
+        const secBridge = (window.electronAPI || window.api)?.security;
+        const toStore: ProviderSettingsConfig = secBridge?.setSecret
+            ? {
+                  ...providerSettings,
+                  anthropicKey: '',
+                  openaiKey: '',
+                  geminiKey: '',
+                  openrouterKey: '',
+                  deepseekKey: '',
+                  groqKey: '',
+                  huggingfaceKey: '',
+                  customServerKey: '',
+                  customProviders: (providerSettings.customProviders || []).map((cp) => ({
+                      ...cp,
+                      apiKey: '',
+                  })),
+              }
+            : providerSettings;
+        safeSetLocalStorage('codeAgent_provider_settings', JSON.stringify(toStore));
+        const ocBridge = window.electronAPI?.opencode || window.api?.opencode;
+        if (ocBridge?.setConfig) {
+            void ocBridge.setConfig(providerSettings);
+        }
+        const timer = setTimeout(() => {
+            void refreshCodingModels(providerSettings);
+        }, 300);
+        return () => clearTimeout(timer);
+    }, [providerSettings, refreshCodingModels]);
+
+    // Stay synced with global Settings changes (Ollama, Hugging Face, Custom providers, APIs)
+    useEffect(() => {
+        let cancelled = false;
+        void fetchUnifiedLlmSettings().then((unified) => {
+            if (cancelled) return;
+            const converted = { ...DEFAULT_PROVIDER_SETTINGS, ...toOpencodeProviderSettings(unified) };
+            setProviderSettings((prev) =>
+                JSON.stringify(prev) === JSON.stringify(converted) ? prev : converted
+            );
+        });
+        const onUpdated = (ev: Event) => {
+            const detail = (ev as CustomEvent<{ unified?: UnifiedLlmSettings; opencode?: ProviderSettingsConfig }>)?.detail;
+            const nextCfg = detail?.opencode || (detail?.unified ? toOpencodeProviderSettings(detail.unified) : null);
+            if (!nextCfg) return;
+            const merged = { ...DEFAULT_PROVIDER_SETTINGS, ...nextCfg };
+            setProviderSettings((prev) =>
+                JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged
+            );
+            void refreshCodingModels(merged);
+        };
+        window.addEventListener(LLM_SETTINGS_UPDATED_EVENT, onUpdated);
+        return () => {
+            cancelled = true;
+            window.removeEventListener(LLM_SETTINGS_UPDATED_EVENT, onUpdated);
+        };
+    }, [refreshCodingModels]);
 
     useEffect(() => {
         safeSetLocalStorage('obsidian_sidebar_width', String(sidebarWidth));
@@ -1302,6 +1735,12 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         registerMonacoThemes(m);
         registerMonacoThemes(monaco);
         registerLanguageCompletions(m);
+        registerLspBridge(m, {
+            getWorkspaceRoot: (filePath) => resolveRootForFile(filePath, workspaceRootsRef.current, rootPathRef.current),
+            onGoToFile: (filePath, line, column) => {
+                void onGoToFileRef.current?.(filePath, line, column);
+            },
+        });
         m.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
         markerDisposableRef.current?.dispose();
         markerDisposableRef.current = m.editor.onDidChangeMarkers(() => {
@@ -1329,9 +1768,11 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         });
         editor.onDidScrollChange(() => {
             syncHunkPositionsRef.current();
+            syncConflictPositionsRef.current();
         });
         editor.onDidLayoutChange(() => {
             syncHunkPositionsRef.current();
+            syncConflictPositionsRef.current();
         });
         setEditorMountedSeq((n) => n + 1);
 
@@ -1346,7 +1787,13 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setQuickOpenState({ isOpen: true, mode: 'files' });
         });
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, () => {
-            setQuickOpenState({ isOpen: true, mode: 'commands' });
+            // Phase B: If there's a selection, open inline edit; otherwise command palette
+            const sel = editor.getSelection();
+            if (sel && !sel.isEmpty()) {
+                handleInlineEditOpenRef.current?.();
+            } else {
+                setQuickOpenState({ isOpen: true, mode: 'commands' });
+            }
         });
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyP, () => {
             setQuickOpenState({ isOpen: true, mode: 'commands' });
@@ -1360,21 +1807,34 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setShowTaskRunnerModal(true);
         });
 
+        // Phase B: Context-menu action for Inline Edit (Ctrl+K)
+        editor.addAction({
+            id: 'shilpi.inlineEdit',
+            label: 'Shilpi: Inline Edit (Ctrl+K)',
+            contextMenuGroupId: 'navigation',
+            contextMenuOrder: 1.5,
+            run: () => {
+                handleInlineEditOpenRef.current?.();
+            },
+        });
+
         // Gutter Breakpoint Toggle
         editor.onMouseDown((e) => {
             if (e.target.type === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) {
                 const line = e.target.position?.lineNumber;
-                if (line && activeFile) {
-                    handleToggleBreakpoint(activeFile, line);
+                const targetPath = activeFileRef.current;
+                if (line && targetPath) {
+                    handleToggleBreakpoint(targetPath, line);
                 }
             }
         });
     };
 
     const breakpointDecorationsRef = useRef<string[]>([]);
+    const debugLineDecorationsRef = useRef<string[]>([]);
     useEffect(() => {
         if (!editorRef.current || !activeFile) return;
-        const fileBps = breakpoints.filter(b => b.filePath === activeFile && b.enabled);
+        const fileBps = breakpoints.filter(b => isSamePath(b.filePath, activeFile) && b.enabled);
         const newDecorations = fileBps.map(b => ({
             range: new monaco.Range(b.line, 1, b.line, 1),
             options: {
@@ -1389,16 +1849,592 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         );
     }, [breakpoints, activeFile]);
 
+    useEffect(() => {
+        if (!editorRef.current) return;
+        if (!debugStoppedLoc || !activeFile || !isSamePath(debugStoppedLoc.filePath, activeFile)) {
+            debugLineDecorationsRef.current = editorRef.current.deltaDecorations(debugLineDecorationsRef.current, []);
+            return;
+        }
+        debugLineDecorationsRef.current = editorRef.current.deltaDecorations(debugLineDecorationsRef.current, [
+            {
+                range: new monaco.Range(debugStoppedLoc.line, 1, debugStoppedLoc.line, 1),
+                options: {
+                    isWholeLine: true,
+                    className: 'neural-debug-current-line',
+                    glyphMarginClassName: 'neural-debug-current-glyph',
+                },
+            },
+        ]);
+    }, [debugStoppedLoc, activeFile]);
+
     const handleToggleBreakpoint = (filePath: string, line: number) => {
         setBreakpoints(prev => {
-            const exists = prev.find(b => b.filePath === filePath && b.line === line);
-            if (exists) {
-                return prev.filter(b => !(b.filePath === filePath && b.line === line));
-            } else {
-                return [...prev, { filePath, line, enabled: true }];
-            }
+            const exists = prev.find(b => isSamePath(b.filePath, filePath) && b.line === line);
+            const next = exists
+                ? prev.filter(b => !(isSamePath(b.filePath, filePath) && b.line === line))
+                : [...prev, { filePath, line, enabled: true }];
+            const linesForFile = next.filter(b => isSamePath(b.filePath, filePath) && b.enabled).map(b => b.line);
+            void api.debug?.setBreakpoints?.({ filePath, lines: linesForFile });
+            return next;
         });
     };
+
+    const handleToggleBreakpointEnabled = (filePath: string, line: number) => {
+        setBreakpoints(prev => {
+            const next = prev.map(b =>
+                isSamePath(b.filePath, filePath) && b.line === line ? { ...b, enabled: !b.enabled } : b
+            );
+            const linesForFile = next.filter(b => isSamePath(b.filePath, filePath) && b.enabled).map(b => b.line);
+            void api.debug?.setBreakpoints?.({ filePath, lines: linesForFile });
+            return next;
+        });
+    };
+
+    const handleRemoveBreakpoint = (filePath: string, line: number) => {
+        setBreakpoints(prev => {
+            const next = prev.filter(b => !(isSamePath(b.filePath, filePath) && b.line === line));
+            const linesForFile = next.filter(b => isSamePath(b.filePath, filePath) && b.enabled).map(b => b.line);
+            void api.debug?.setBreakpoints?.({ filePath, lines: linesForFile });
+            return next;
+        });
+    };
+
+    const handleClearBreakpoints = () => {
+        setBreakpoints(prev => {
+            const files = Array.from(new Set(prev.map(b => b.filePath)));
+            files.forEach(fp => {
+                void api.debug?.setBreakpoints?.({ filePath: fp, lines: [] });
+            });
+            return [];
+        });
+    };
+
+    const appendDebugLog = useCallback((category: string, text: string) => {
+        setDebugConsoleLogs(prev => [
+            ...prev.slice(-400),
+            { id: `dbg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, category, text, timestamp: Date.now() },
+        ]);
+    }, []);
+
+    const refreshDebugConfigs = useCallback(async () => {
+        if (!api.debug?.detectConfigs) return;
+        const roots = workspaceRoots;
+        try {
+            const detected = await api.debug.detectConfigs({ roots, activeFile });
+            setDebugConfigs(detected);
+            setSelectedDebugConfigId(prev => (prev && detected.some(c => c.id === prev) ? prev : (detected[0]?.id || '')));
+        } catch {
+            // ignore
+        }
+    }, [workspaceRoots, activeFile]);
+
+    useEffect(() => {
+        void refreshDebugConfigs();
+    }, [refreshDebugConfigs]);
+
+    useEffect(() => {
+        if (!api.debug?.onEvent) return;
+        const unsub = api.debug.onEvent((ev: any) => {
+            if (!ev) return;
+            if (ev.type === 'started') {
+                setDebugStatus('starting');
+                setDebugStoppedLoc(null);
+                setDebugStackFrames([]);
+                setActiveDebugFrameId(null);
+                appendDebugLog('console', `Started debug session: ${ev.config?.name || 'program'}`);
+            } else if (ev.type === 'output') {
+                if (ev.output) appendDebugLog(ev.category || 'stdout', String(ev.output));
+            } else if (ev.type === 'stopped') {
+                setDebugStatus('paused');
+                const frames: DebugStackFrame[] = Array.isArray(ev.frames) ? ev.frames : [];
+                setDebugStackFrames(frames);
+                if (frames.length > 0) {
+                    const top = frames[0];
+                    setActiveDebugFrameId(top.id);
+                    if (top.filePath) {
+                        setDebugStoppedLoc({ filePath: top.filePath, line: top.line });
+                        void onGoToFileRef.current?.(top.filePath, top.line, top.column);
+                    }
+                }
+            } else if (ev.type === 'continued') {
+                setDebugStatus('running');
+                setDebugStoppedLoc(null);
+            } else if (ev.type === 'exited') {
+                appendDebugLog('console', `Process exited with code ${ev.exitCode ?? 0}`);
+            } else if (ev.type === 'terminated') {
+                setDebugStatus('idle');
+                setDebugStoppedLoc(null);
+                setDebugStackFrames([]);
+                setActiveDebugFrameId(null);
+                appendDebugLog('console', 'Debug session terminated.');
+            }
+        });
+        return () => unsub();
+    }, [appendDebugLog]);
+
+    const buildGroupedBreakpoints = useCallback(() => {
+        const grouped = new Map<string, number[]>();
+        for (const bp of breakpoints) {
+            if (!bp.enabled) continue;
+            const list = grouped.get(bp.filePath) || [];
+            list.push(bp.line);
+            grouped.set(bp.filePath, list);
+        }
+        return Array.from(grouped.entries()).map(([filePath, lines]) => ({ filePath, lines }));
+    }, [breakpoints]);
+
+    const handleStartDebug = useCallback(async (configOverride?: DebugLaunchConfig) => {
+        if (!api.debug?.start) return;
+        const currentOpen = activeFile ? openFilesRef.current.find(f => isSamePath(f.path, activeFile)) : undefined;
+        if (currentOpen?.modified && currentOpen.path && !currentOpen.path.startsWith('unsaved/')) {
+            await window.electronAPI?.fs?.writeFile?.(currentOpen.path, currentOpen.content).catch(() => {});
+        }
+        const cfg = configOverride || debugConfigs.find(c => c.id === selectedDebugConfigId) || debugConfigs[0];
+        if (!cfg) {
+            appendDebugLog('error', 'No runnable Python or Node.js launch configuration found.');
+            setTerminalOpen(true);
+            setRequestedTerminalView({ view: 'debug', nonce: Date.now() });
+            return;
+        }
+        setDebugConsoleLogs([]);
+        setTerminalOpen(true);
+        setRequestedTerminalView({ view: 'debug', nonce: Date.now() });
+        setShowSidebar(true);
+        setActiveSidebarTab('debug');
+        const res = await api.debug.start({ config: cfg, breakpoints: buildGroupedBreakpoints() });
+        if (!res.ok && res.error) {
+            appendDebugLog('error', res.error);
+        }
+    }, [activeFile, debugConfigs, selectedDebugConfigId, buildGroupedBreakpoints, appendDebugLog]);
+
+    const handleStopDebug = useCallback(async () => {
+        await api.debug?.stop?.();
+    }, []);
+
+    const handleRestartDebug = useCallback(async () => {
+        await api.debug?.restart?.(buildGroupedBreakpoints());
+    }, [buildGroupedBreakpoints]);
+
+    const handleContinueDebug = useCallback(async () => {
+        await api.debug?.continue?.();
+    }, []);
+
+    const handlePauseDebug = useCallback(async () => {
+        await api.debug?.pause?.();
+    }, []);
+
+    const handleStepOver = useCallback(async () => {
+        await api.debug?.next?.();
+    }, []);
+
+    const handleStepInto = useCallback(async () => {
+        await api.debug?.stepIn?.();
+    }, []);
+
+    const handleStepOut = useCallback(async () => {
+        await api.debug?.stepOut?.();
+    }, []);
+
+    const handleSelectDebugFrame = useCallback((frame: DebugStackFrame) => {
+        setActiveDebugFrameId(frame.id);
+        if (frame.filePath) {
+            setDebugStoppedLoc({ filePath: frame.filePath, line: frame.line });
+            void onGoToFileRef.current?.(frame.filePath, frame.line, frame.column);
+        }
+    }, []);
+
+    const handleDebugEvaluate = useCallback(async (expression: string) => {
+        appendDebugLog('input', expression);
+        if (!api.debug?.evaluate) return;
+        try {
+            const res = await api.debug.evaluate({
+                expression,
+                frameId: activeDebugFrameId ?? undefined,
+                context: 'repl',
+            });
+            appendDebugLog('result', res.result);
+        } catch (err: any) {
+            appendDebugLog('error', err?.message || 'Evaluation failed');
+        }
+    }, [activeDebugFrameId, appendDebugLog]);
+
+    const handleOpenLaunchJson = useCallback(async () => {
+        const targetRoot = resolveRootForFile(activeFile, workspaceRoots, rootPath);
+        if (!targetRoot || !window.electronAPI?.fs) return;
+        const sep = targetRoot.includes('\\') ? '\\' : '/';
+        const vsDir = `${targetRoot}${sep}.vscode`;
+        const launchFile = `${vsDir}${sep}launch.json`;
+        try {
+            const exists = await window.electronAPI.fs.exists(launchFile);
+            if (!exists) {
+                await window.electronAPI.fs.createFolder(vsDir).catch(() => {});
+                const template = JSON.stringify({
+                    version: '0.2.0',
+                    configurations: [
+                        {
+                            name: 'Python: Current File',
+                            type: 'python',
+                            request: 'launch',
+                            program: '${file}',
+                            cwd: '${workspaceFolder}',
+                        },
+                        {
+                            name: 'Node.js: Current File',
+                            type: 'node',
+                            request: 'launch',
+                            program: '${file}',
+                            cwd: '${workspaceFolder}',
+                        },
+                    ],
+                }, null, 4);
+                await window.electronAPI.fs.createFile(launchFile, template);
+            }
+            await handleOpenFile({ name: 'launch.json', path: launchFile, type: 'file' });
+            void refreshDebugConfigs();
+        } catch (err) {
+            console.warn('Failed to open launch.json:', err);
+        }
+    }, [activeFile, workspaceRoots, rootPath, refreshDebugConfigs]);
+
+    useEffect(() => {
+        const onDebugKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'F5' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                if (debugStatus === 'paused') {
+                    e.preventDefault();
+                    void handleContinueDebug();
+                } else if (debugStatus === 'idle' || debugStatus === 'stopped') {
+                    if (debugConfigs.length > 0) {
+                        e.preventDefault();
+                        void handleStartDebug();
+                    }
+                }
+            } else if (e.key === 'F5' && e.shiftKey) {
+                if (debugStatus !== 'idle' && debugStatus !== 'stopped') {
+                    e.preventDefault();
+                    void handleStopDebug();
+                }
+            } else if (e.key === 'F9' && !e.shiftKey && !e.ctrlKey) {
+                const line = editorRef.current?.getPosition()?.lineNumber;
+                if (line && activeFile) {
+                    e.preventDefault();
+                    handleToggleBreakpoint(activeFile, line);
+                }
+            } else if (e.key === 'F10' && debugStatus === 'paused') {
+                e.preventDefault();
+                void handleStepOver();
+            } else if (e.key === 'F11' && !e.shiftKey && debugStatus === 'paused') {
+                e.preventDefault();
+                void handleStepInto();
+            } else if (e.key === 'F11' && e.shiftKey && debugStatus === 'paused') {
+                e.preventDefault();
+                void handleStepOut();
+            }
+        };
+        window.addEventListener('keydown', onDebugKeyDown);
+        return () => window.removeEventListener('keydown', onDebugKeyDown);
+    }, [debugStatus, debugConfigs.length, activeFile, handleContinueDebug, handleStartDebug, handleStopDebug, handleStepOver, handleStepInto, handleStepOut]);
+
+    // Testing Explorer & Runner State
+    const [testSuites, setTestSuites] = useState<DiscoveredTestSuite[]>([]);
+    const [testResultsById, setTestResultsById] = useState<Record<string, TestRunResult>>({});
+    const [testRunning, setTestRunning] = useState<boolean>(false);
+    const [testDiscovering, setTestDiscovering] = useState<boolean>(false);
+    const [testOutputLogs, setTestOutputLogs] = useState<string[]>([]);
+    const [testRunSummary, setTestRunSummary] = useState<{
+        passed: number;
+        failed: number;
+        skipped: number;
+        durationMs: number;
+    } | null>(null);
+    const activeTestRunIdRef = useRef<string | null>(null);
+    const pendingTestQueueRef = useRef<Array<{
+        rootPath: string;
+        framework?: DiscoveredTestSuite['framework'];
+        testIds?: string[];
+    }>>([]);
+    const testRunTotalBatchesRef = useRef<number>(1);
+
+    const discoverTests = useCallback(async (rootsOverride?: string[]) => {
+        const roots = rootsOverride ?? workspaceRoots;
+        if (!api.testing?.discover || roots.length === 0) {
+            setTestSuites([]);
+            return;
+        }
+        setTestDiscovering(true);
+        try {
+            const res = await api.testing.discover(roots);
+            setTestSuites(Array.isArray(res?.suites) ? res.suites : []);
+        } catch (err) {
+            console.warn('[testing] Discovery failed:', err);
+        } finally {
+            setTestDiscovering(false);
+        }
+    }, [workspaceRoots]);
+
+    useEffect(() => {
+        void discoverTests();
+    }, [discoverTests]);
+
+    useEffect(() => {
+        if (!api.testing?.onEvent) return;
+        const unsub = api.testing.onEvent((ev: any) => {
+            if (!ev) return;
+            if (ev.type === 'run-started') {
+                activeTestRunIdRef.current = ev.runId || null;
+                setTestRunning(true);
+                if (Array.isArray(ev.testIds) && ev.testIds.length > 0) {
+                    setTestResultsById(prev => {
+                        const next = { ...prev };
+                        for (const id of ev.testIds) {
+                            next[id] = {
+                                ...(next[id] || { filePath: ev.filePath || '', name: '' }),
+                                testId: id,
+                                status: 'running',
+                                message: undefined,
+                            };
+                        }
+                        return next;
+                    });
+                }
+            } else if (ev.type === 'test-result' && ev.result) {
+                const res: TestRunResult = ev.result;
+                setTestResultsById(prev => ({
+                    ...prev,
+                    [res.testId]: res,
+                }));
+            } else if (ev.type === 'output' && ev.text) {
+                setTestOutputLogs(prev => [...prev.slice(-800), String(ev.text)]);
+            } else if (ev.type === 'run-finished') {
+                const summary = ev.summary;
+                if (summary) {
+                    const isBatch = testRunTotalBatchesRef.current > 1;
+                    setTestRunSummary(prev => (isBatch && prev) ? {
+                        passed: prev.passed + (summary.passed || 0),
+                        failed: prev.failed + (summary.failed || 0),
+                        skipped: prev.skipped + (summary.skipped || 0),
+                        durationMs: prev.durationMs + (summary.durationMs || 0),
+                    } : {
+                        passed: summary.passed || 0,
+                        failed: summary.failed || 0,
+                        skipped: summary.skipped || 0,
+                        durationMs: summary.durationMs || 0,
+                    });
+                }
+
+                // Mark any still-running tests from unexpected exits as idle/error cleanly
+                setTestResultsById(prev => {
+                    let changed = false;
+                    const next = { ...prev };
+                    for (const [id, r] of Object.entries(next)) {
+                        if (r.status === 'running' && (!ev.testIds || ev.testIds.includes(id))) {
+                            next[id] = { ...r, status: summary?.error ? 'error' : 'idle', ...(summary?.error ? { message: summary.error } : {}) };
+                            changed = true;
+                        }
+                    }
+                    return changed ? next : prev;
+                });
+
+                if (pendingTestQueueRef.current.length > 0 && api.testing?.run) {
+                    const nextJob = pendingTestQueueRef.current.shift()!;
+                    void api.testing.run(nextJob).then((r) => {
+                        if (!r?.ok) {
+                            pendingTestQueueRef.current = [];
+                            activeTestRunIdRef.current = null;
+                            setTestRunning(false);
+                        }
+                    }).catch(() => {
+                        pendingTestQueueRef.current = [];
+                        activeTestRunIdRef.current = null;
+                        setTestRunning(false);
+                    });
+                } else {
+                    activeTestRunIdRef.current = null;
+                    setTestRunning(false);
+                }
+            }
+        });
+        return () => unsub();
+    }, []);
+
+    const markTestsRunning = useCallback((tests: DiscoveredTestCase[]) => {
+        if (tests.length === 0) return;
+        setTestResultsById(prev => {
+            const next = { ...prev };
+            for (const t of tests) {
+                next[t.id] = {
+                    testId: t.id,
+                    filePath: t.filePath,
+                    line: t.line,
+                    name: t.name,
+                    fullName: t.fullName,
+                    status: 'running',
+                };
+            }
+            return next;
+        });
+    }, []);
+
+    const handleRunAllTests = useCallback(async (targetRoot?: string) => {
+        if (!api.testing?.run) return;
+        const roots = targetRoot ? [targetRoot] : workspaceRoots;
+        if (roots.length === 0) return;
+
+        // Build per-(rootPath, framework) run batches so mixed-language & multi-root workspaces run completely
+        const batchMap = new Map<string, { rootPath: string; framework?: DiscoveredTestSuite['framework']; testIds: string[] }>();
+        const matchingSuites = testSuites.filter(s => roots.some(r => isSamePath(r, s.rootPath)));
+        for (const s of matchingSuites) {
+            const key = `${normalizePathKey(s.rootPath)}::${s.framework}`;
+            const existing = batchMap.get(key) || { rootPath: s.rootPath, framework: s.framework, testIds: [] };
+            for (const t of s.tests) existing.testIds.push(t.id);
+            batchMap.set(key, existing);
+        }
+        const batches = batchMap.size > 0
+            ? Array.from(batchMap.values())
+            : roots.map(r => ({ rootPath: r, framework: undefined, testIds: [] as string[] }));
+
+        setTestOutputLogs([]);
+        setTestRunSummary(null);
+        markTestsRunning(matchingSuites.flatMap(s => s.tests));
+
+        testRunTotalBatchesRef.current = batches.length;
+        pendingTestQueueRef.current = batches.slice(1);
+        setTestRunning(true);
+        const res = await api.testing.run(batches[0]);
+        if (!res?.ok) {
+            pendingTestQueueRef.current = [];
+            setTestRunning(false);
+        }
+    }, [workspaceRoots, testSuites, markTestsRunning]);
+
+    const handleRunTestSuite = useCallback(async (suite: DiscoveredTestSuite) => {
+        if (!api.testing?.run) return;
+        setTestOutputLogs([]);
+        setTestRunSummary(null);
+        markTestsRunning(suite.tests);
+        testRunTotalBatchesRef.current = 1;
+        pendingTestQueueRef.current = [];
+        setTestRunning(true);
+        const res = await api.testing.run({
+            rootPath: suite.rootPath,
+            framework: suite.framework,
+            filePath: suite.filePath,
+            testIds: suite.tests.map(t => t.id),
+        });
+        if (!res?.ok) setTestRunning(false);
+    }, [markTestsRunning]);
+
+    const handleRunSingleTest = useCallback(async (test: DiscoveredTestCase) => {
+        if (!api.testing?.run) return;
+        setTestOutputLogs([]);
+        setTestRunSummary(null);
+        markTestsRunning([test]);
+        testRunTotalBatchesRef.current = 1;
+        pendingTestQueueRef.current = [];
+        setTestRunning(true);
+        const res = await api.testing.run({
+            rootPath: test.rootPath,
+            framework: test.framework,
+            filePath: test.filePath,
+            testName: test.name,
+            fullName: test.fullName,
+            testIds: [test.id],
+        });
+        if (!res?.ok) setTestRunning(false);
+    }, [markTestsRunning]);
+
+    const handleStopTests = useCallback(async () => {
+        pendingTestQueueRef.current = [];
+        const rid = activeTestRunIdRef.current || undefined;
+        await api.testing?.stop?.(rid);
+        activeTestRunIdRef.current = null;
+        setTestRunning(false);
+        setTestResultsById(prev => {
+            let changed = false;
+            const next = { ...prev };
+            for (const [id, r] of Object.entries(next)) {
+                if (r.status === 'running') {
+                    next[id] = { ...r, status: 'idle' };
+                    changed = true;
+                }
+            }
+            return changed ? next : prev;
+        });
+    }, []);
+
+    const handleDebugTest = useCallback(async (test: DiscoveredTestCase) => {
+        if (test.framework === 'pytest') {
+            await handleStartDebug({
+                id: `debug-test:${test.id}`,
+                name: `Debug: ${test.name}`,
+                type: 'python',
+                request: 'launch',
+                program: '',
+                module: 'pytest',
+                args: [`${test.filePath}::${test.fullName}`, '-s'],
+                cwd: test.rootPath,
+                justMyCode: true,
+                source: 'auto',
+            });
+            return;
+        }
+
+        if (test.framework === 'vitest' || test.framework === 'jest') {
+            const relCandidates = test.framework === 'vitest'
+                ? ['node_modules/vitest/vitest.mjs']
+                : ['node_modules/jest/bin/jest.js', 'node_modules/jest-cli/bin/jest.js'];
+            let resolvedRunner: string | null = null;
+            let probeDir = test.rootPath;
+            for (let depth = 0; depth < 4 && probeDir && !resolvedRunner; depth++) {
+                const sep = probeDir.includes('\\') ? '\\' : '/';
+                for (const rel of relCandidates) {
+                    const candidate = `${probeDir.replace(/[\\/]+$/, '')}${sep}${rel.replace(/\//g, sep)}`;
+                    if (await window.electronAPI?.fs?.exists?.(candidate).catch(() => false)) {
+                        resolvedRunner = candidate;
+                        break;
+                    }
+                }
+                const lastSep = Math.max(probeDir.lastIndexOf('\\'), probeDir.lastIndexOf('/'));
+                if (lastSep <= 2) break;
+                probeDir = probeDir.slice(0, lastSep);
+            }
+            if (!resolvedRunner) {
+                appendDebugLog('error', `Could not locate local ${test.framework} binary in node_modules to attach Node debugger.`);
+                setTerminalOpen(true);
+                setRequestedTerminalView({ view: 'debug', nonce: Date.now() });
+                return;
+            }
+            await handleStartDebug({
+                id: `debug-test:${test.id}`,
+                name: `Debug: ${test.name}`,
+                type: 'node',
+                request: 'launch',
+                program: resolvedRunner,
+                args: test.framework === 'vitest'
+                    ? ['run', test.filePath, '-t', test.fullName || test.name]
+                    : [test.filePath, '-t', test.fullName || test.name],
+                cwd: test.rootPath,
+                source: 'auto',
+            });
+        }
+    }, [handleStartDebug, appendDebugLog]);
+
+    const handleAskAgentToFixTest = useCallback((test: DiscoveredTestCase, errorMessage: string) => {
+        setShowAgent(true);
+        void onGoToFileRef.current?.(test.filePath, test.line, 1);
+        const prompt = [
+            `Fix the failing ${test.framework} test \`${test.fullName}\` in \`${test.filePath}:${test.line}\`.`,
+            errorMessage ? `\nFailure output:\n\`\`\`\n${errorMessage.slice(0, 3000)}\n\`\`\`` : '',
+        ].filter(Boolean).join('\n');
+        void executeAgentPromptRef.current?.(prompt);
+    }, []);
+
+    const testFailCount = React.useMemo(() => {
+        let count = 0;
+        for (const res of Object.values(testResultsById)) {
+            if (res.status === 'failed' || res.status === 'error') count++;
+        }
+        return count;
+    }, [testResultsById]);
 
     useEffect(() => {
         try {
@@ -1546,8 +2582,9 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         }
 
         if (activePage && activePage.path) {
+            const pageRoots = [activePage.path, ...(activePage.extraRoots || [])].filter(Boolean);
             const restoredSessData = loadProjectChatSessions(activePage.id, activePage.path, activePage.name);
-            const validFiles = (activePage.openFiles || []).filter(f => isFileInProject(f.path, activePage.path));
+            const validFiles = (activePage.openFiles || []).filter(f => isFileInProject(f.path, pageRoots));
             const hydrated = hydrateFilesAndPendingPatches(
                 validFiles as OpenFile[],
                 restoredSessData.sessions,
@@ -1564,12 +2601,13 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                     isNew: !!p.isNewFile,
                 });
             });
-            const validActive = activePage.activeFile && isFileInProject(activePage.activeFile, activePage.path)
+            const validActive = activePage.activeFile && isFileInProject(activePage.activeFile, pageRoots)
                 ? activePage.activeFile
                 : (hydrated.files.length > 0 ? hydrated.files[0].path : null);
-            openProjectFolder(activePage.path, hydrated.files, validActive);
+            openProjectFolder(activePage.path, hydrated.files, validActive, activePage.extraRoots);
         } else if (activePage) {
             setRootPath('');
+            setExtraRoots([]);
             const restoredSessData = loadProjectChatSessions(activePage.id, activePage.path, activePage.name);
             const validFiles = ((activePage.openFiles as OpenFile[]) || []).map((f) => ({
                 ...f,
@@ -1624,9 +2662,9 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
 
                 const currentRoot = rootPath !== null ? rootPath : p.path;
 
-                // Strictly filter only files that belong to this project
-                const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot));
-                const validActive = activeFile && isFileInProject(activeFile, currentRoot) ? activeFile : null;
+                // Strictly filter only files that belong to this project (including extraRoots)
+                const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot, extraRoots));
+                const validActive = activeFile && isFileInProject(activeFile, currentRoot, extraRoots) ? activeFile : null;
 
                 const isGenericName = !p.name || p.name === 'Project' || /^Workspace \d+$/i.test(p.name);
                 const resolvedName = currentRoot
@@ -1636,6 +2674,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 return {
                     ...p,
                     path: currentRoot,
+                    extraRoots: extraRoots.length > 0 ? extraRoots : undefined,
                     name: resolvedName,
                     openFiles: validFiles.map(f => serializeOpenFileForStorage(f, currentRoot)),
                     activeFile: validActive,
@@ -1652,7 +2691,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             }
             return p;
         }));
-    }, [openFiles, activeFile, rootPath, agentMessages, activeProjectPageId, sidebarWidth, agentWidth, terminalHeight, showSidebar, showAgent, terminalOpen, isDraggingSidebar, isDraggingAgent, isDraggingTerminal, chatSessions, activeSessionId]);
+    }, [openFiles, activeFile, rootPath, extraRoots, agentMessages, activeProjectPageId, sidebarWidth, agentWidth, terminalHeight, showSidebar, showAgent, terminalOpen, isDraggingSidebar, isDraggingAgent, isDraggingTerminal, chatSessions, activeSessionId]);
 
     const persistProjectPagesNow = useCallback((pagesToSave: CodeProjectPage[], activeIdOverride?: string) => {
         try {
@@ -1661,10 +2700,11 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                     id: p.id,
                     name: p.name,
                     path: p.path,
-                    openFiles: (p.openFiles || []).filter(f => isFileInProject(f.path, p.path)).map(f =>
+                    ...(p.extraRoots && p.extraRoots.length > 0 ? { extraRoots: p.extraRoots } : {}),
+                    openFiles: (p.openFiles || []).filter(f => isFileInProject(f.path, p.path, p.extraRoots)).map(f =>
                         serializeOpenFileForStorage(f, p.path)
                     ),
-                    activeFile: p.activeFile && isFileInProject(p.activeFile, p.path) ? p.activeFile : null,
+                    activeFile: p.activeFile && isFileInProject(p.activeFile, p.path, p.extraRoots) ? p.activeFile : null,
                     createdAt: p.createdAt,
                     sidebarWidth: p.sidebarWidth,
                     agentWidth: p.agentWidth,
@@ -1726,8 +2766,8 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     // Legacy session persistence for compatibility
     useEffect(() => {
         try {
-            const validFiles = openFiles.filter(f => isFileInProject(f.path, rootPath));
-            const validActive = activeFile && isFileInProject(activeFile, rootPath) ? activeFile : null;
+            const validFiles = openFiles.filter(f => isFileInProject(f.path, rootPath, extraRoots));
+            const validActive = activeFile && isFileInProject(activeFile, rootPath, extraRoots) ? activeFile : null;
             const session = {
                 openFiles: validFiles.map(f => ({
                     name: f.name,
@@ -1735,7 +2775,8 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                     language: f.language
                 })),
                 activeFile: validActive,
-                rootPath
+                rootPath,
+                ...(extraRoots.length > 0 ? { extraRoots } : {})
             };
             safeSetLocalStorage('codeEditorSession', JSON.stringify(session));
 
@@ -1747,14 +2788,169 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         } catch (e) {
             console.warn('[session] Failed to persist codeEditorSession:', e);
         }
-    }, [openFiles, activeFile, rootPath, agentMessages, activeProjectPageId]);
+    }, [openFiles, activeFile, rootPath, extraRoots, agentMessages, activeProjectPageId]);
 
     useEffect(() => {
         messagesScrollRef.current?.scrollIntoView({ behavior: 'smooth' });
     }, [agentMessages, isLoading]);
 
-    // Helper to open a project folder given a path
-    const openProjectFolder = async (folderPath: string, initialFiles?: OpenFile[], initialActiveFile?: string | null) => {
+    // Shared helper to load and refresh single-root or multi-root workspace trees
+    const loadWorkspaceTreeAndFiles = async (
+        rootsInput: string[],
+        options?: { retries?: number; preserveExpanded?: boolean; stagedFiles?: string[] }
+    ) => {
+        const roots = Array.from(new Set(rootsInput.filter((r): r is string => Boolean(r && r.trim()))));
+        if (roots.length === 0) {
+            setFileTree([]);
+            setWorkspaceFiles([]);
+            return;
+        }
+
+        const mapDirEntries = (entries: any[]): FileNode[] => {
+            const items: FileNode[] = entries.map((entry: any) => ({
+                name: entry.name,
+                path: entry.path,
+                type: entry.type === 'directory' ? 'folder' : 'file',
+                isIgnored: entry.isIgnored,
+                isHidden: entry.isHidden,
+                isLoaded: false,
+                children: entry.type === 'directory' ? [] : undefined,
+                error: entry.error,
+                expanded: false,
+            }));
+            items.sort((a, b) => {
+                if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
+                return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+            });
+            return items;
+        };
+
+        const preserveExpanded = (freshNodes: FileNode[], prevNodes: FileNode[]): FileNode[] => {
+            const expandedByPath = new Map<string, FileNode>();
+            const walk = (list: FileNode[]) => {
+                for (const item of list) {
+                    if (item.type === 'folder' && item.expanded) {
+                        expandedByPath.set(normalizePathKey(item.path), item);
+                        if (item.children) walk(item.children);
+                    }
+                }
+            };
+            walk(prevNodes);
+            if (expandedByPath.size === 0) return freshNodes;
+            return freshNodes.map((n) => {
+                if (n.type !== 'folder') return n;
+                const old = expandedByPath.get(normalizePathKey(n.path));
+                if (!old) return n;
+                const mergedChildren = n.isWorkspaceRoot && old.children && n.children
+                    ? preserveExpanded(n.children, old.children)
+                    : (old.children || n.children);
+                return { ...n, expanded: true, isLoaded: old.isLoaded ?? n.isLoaded, children: mergedChildren };
+            });
+        };
+
+        const stagedPaths = options?.stagedFiles ?? [
+            ...openFilesRef.current.filter((f) => !f.isDiff && isFileInProject(f.path, roots)).map((f) => f.path),
+            ...pendingPatchesRef.current.filter((p) => isFileInProject(p.filePath, roots)).map((p) => p.filePath),
+        ];
+
+        if (window.electronAPI?.fs) {
+            const maxAttempts = options?.retries ?? 1;
+            let lastError: any = null;
+
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                try {
+                    let nodes: FileNode[];
+                    if (roots.length === 1) {
+                        const entries = await window.electronAPI.fs.listDir(roots[0]);
+                        nodes = mapDirEntries(entries);
+                    } else {
+                        nodes = await Promise.all(roots.map(async (rp) => {
+                            let children: FileNode[] = [];
+                            let errMsg: string | undefined;
+                            try {
+                                children = mapDirEntries(await window.electronAPI.fs.listDir(rp));
+                            } catch (err: any) {
+                                errMsg = err?.message || 'Failed to load folder';
+                            }
+                            return {
+                                name: rp.split(/[\\/]/).filter(Boolean).pop() || rp,
+                                path: rp,
+                                type: 'folder' as const,
+                                isWorkspaceRoot: true,
+                                expanded: true,
+                                isLoaded: true,
+                                error: errMsg,
+                                children,
+                            };
+                        }));
+                    }
+
+                    setFileTree((prev) => {
+                        const base = options?.preserveExpanded ? preserveExpanded(nodes, prev) : nodes;
+                        return mergePendingFilesIntoTree(base, stagedPaths, roots);
+                    });
+
+                    if (window.electronAPI?.fs?.listFilesRecursive) {
+                        Promise.all(roots.map(async (rp) => {
+                            try {
+                                const all = await window.electronAPI.fs.listFilesRecursive(rp);
+                                const rootLabel = rp.split(/[\\/]/).filter(Boolean).pop() || rp;
+                                return all
+                                    .filter((f) => !f.isDirectory)
+                                    .map((f) => ({
+                                        ...f,
+                                        relativePath: roots.length > 1 ? `${rootLabel}/${f.relativePath}` : f.relativePath,
+                                    }));
+                            } catch {
+                                return [];
+                            }
+                        })).then((batches) => {
+                            setWorkspaceFiles(batches.flat());
+                        }).catch((err) => console.warn('Failed to load recursive files:', err));
+                    }
+                    return;
+                } catch (error) {
+                    lastError = error;
+                    if (attempt + 1 < maxAttempts) {
+                        await new Promise(resolve => setTimeout(resolve, 300));
+                    }
+                }
+            }
+            console.warn('Electron listDir failed after retries, trying backend fallback:', lastError);
+        }
+
+        const primaryRoot = roots[0];
+        const response = await fetch(`http://localhost:8000/api/list-files?directory=${encodeURIComponent(primaryRoot)}`);
+        if (response.ok) {
+            const data = await response.json();
+            const nodes: FileNode[] = (data.files || []).map((f: any) => ({
+                name: f.name,
+                path: `${primaryRoot}\\${f.name}`,
+                type: f.isDirectory ? 'folder' : 'file',
+                children: f.isDirectory ? [] : undefined,
+                expanded: false,
+            }));
+
+            nodes.sort((a, b) => {
+                if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
+                return a.name.localeCompare(b.name);
+            });
+
+            setFileTree((prev) => {
+                const base = options?.preserveExpanded ? preserveExpanded(nodes, prev) : nodes;
+                return mergePendingFilesIntoTree(base, stagedPaths, roots);
+            });
+            console.log('✅ Loaded', nodes.length, 'items from backend fallback for', primaryRoot);
+        }
+    };
+
+    // Helper to open a project folder (single or multi-root) given a primary path
+    const openProjectFolder = async (
+        folderPath: string,
+        initialFiles?: OpenFile[],
+        initialActiveFile?: string | null,
+        initialExtraRoots?: string[]
+    ) => {
         try {
             // Save current project history before switching
             if (rootPath) {
@@ -1763,18 +2959,27 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 saveProjectHistory(activeProjectPageId, agentMessages);
             }
 
+            const nextExtra = (initialExtraRoots || []).filter((r) => r && !isSamePath(r, folderPath));
+            const allRoots = [folderPath, ...nextExtra];
+
             // Step D: Reset stale workspace state immediately!
             setFileTree([]);
             setRootPath(folderPath);
+            rootPathRef.current = folderPath;
+            setExtraRoots(nextExtra);
+            extraRootsRef.current = nextExtra;
             setGitBranch('');
-            api.workspace?.setActiveRoot?.(folderPath);
+            setTestResultsById({});
+            setTestOutputLogs([]);
+            setTestRunSummary(null);
+            api.workspace?.setActiveRoot?.(allRoots);
 
             // Notify backend of active root
             try {
                 fetch('http://localhost:8000/api/workspace/set-root', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ root: folderPath })
+                    body: JSON.stringify({ root: folderPath, roots: allRoots })
                 }).catch(() => {});
             } catch {}
 
@@ -1810,7 +3015,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 if (gitRes.isRepo) {
                     setGitBranch(gitRes.branch || 'main');
                     setGitSyncCounts({ ahead: gitRes.ahead || 0, behind: gitRes.behind || 0 });
-                    const totalChanges = (gitRes.staged?.length || 0) + (gitRes.unstaged?.length || 0) + (gitRes.untracked?.length || 0);
+                    const totalChanges = (gitRes.staged?.length || 0) + (gitRes.unstaged?.length || 0) + (gitRes.untracked?.length || 0) + (gitRes.conflicts?.length || 0);
                     setGitChangeCount(totalChanges);
                     setIsGitDirty(totalChanges > 0);
                 } else {
@@ -1826,9 +3031,9 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 setIsGitDirty(false);
             }
 
-            // Strictly filter initialFiles to ONLY those that belong to folderPath!
-            const validFiles = (initialFiles || []).filter(f => isFileInProject(f.path, folderPath));
-            const validActive = initialActiveFile && isFileInProject(initialActiveFile, folderPath)
+            // Strictly filter initialFiles to ONLY those that belong to allRoots!
+            const validFiles = (initialFiles || []).filter(f => isFileInProject(f.path, allRoots));
+            const validActive = initialActiveFile && isFileInProject(initialActiveFile, allRoots)
                 ? initialActiveFile
                 : (validFiles.length > 0 ? validFiles[0].path : null);
 
@@ -1848,77 +3053,18 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             } else {
                 setOpenFiles([]);
                 setActiveFile(null);
-                restoreSavedTabs(folderPath);
+                restoreSavedTabs(folderPath, nextExtra);
             }
 
-            if (window.electronAPI?.fs) {
-                let lastError: any = null;
-
-                for (let attempt = 0; attempt < 5; attempt++) {
-                    try {
-                        const entries = await window.electronAPI.fs.listDir(folderPath);
-                        const items: FileNode[] = entries.map((entry: any) => ({
-                            name: entry.name,
-                            path: entry.path,
-                            type: entry.type === 'directory' ? 'folder' : 'file',
-                            isIgnored: entry.isIgnored,
-                            isHidden: entry.isHidden,
-                            isLoaded: false,
-                            children: entry.type === 'directory' ? [] : undefined,
-                            expanded: false,
-                        }));
-
-                        items.sort((a, b) => {
-                            if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
-                            return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-                        });
-
-                        const stagedForFolder = [
-                            ...validFiles.filter(f => !f.isDiff).map(f => f.path),
-                            ...pendingPatchesRef.current.filter(p => isFileInProject(p.filePath, folderPath)).map(p => p.filePath),
-                        ];
-                        setFileTree(mergePendingFilesIntoTree(items, stagedForFolder, folderPath));
-                        console.log('✅ Loaded', items.length, 'items from', folderPath);
-
-                        // Load recursive files for quick open (Ctrl+P)
-                        if (window.electronAPI?.fs?.listFilesRecursive) {
-                            window.electronAPI.fs.listFilesRecursive(folderPath).then(files => {
-                                setWorkspaceFiles(files.filter(f => !f.isDirectory));
-                            }).catch(err => console.warn('Failed to load recursive files:', err));
-                        }
-                        return;
-                    } catch (error) {
-                        lastError = error;
-                        await new Promise(resolve => setTimeout(resolve, 300));
-                    }
-                }
-
-                console.warn('Electron listDir failed after retries, trying backend fallback:', lastError);
-            }
-
-            const response = await fetch(`http://localhost:8000/api/list-files?directory=${encodeURIComponent(folderPath)}`);
-            if (response.ok) {
-                const data = await response.json();
-                const nodes: FileNode[] = (data.files || []).map((f: any) => ({
-                    name: f.name,
-                    path: `${folderPath}\\${f.name}`,
-                    type: f.isDirectory ? 'folder' : 'file',
-                    children: f.isDirectory ? [] : undefined,
-                    expanded: false,
-                }));
-
-                nodes.sort((a, b) => {
-                    if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
-                    return a.name.localeCompare(b.name);
-                });
-
-                const stagedFallback = [
-                    ...validFiles.filter(f => !f.isDiff).map(f => f.path),
-                    ...pendingPatchesRef.current.filter(p => isFileInProject(p.filePath, folderPath)).map(p => p.filePath),
-                ];
-                setFileTree(mergePendingFilesIntoTree(nodes, stagedFallback, folderPath));
-                console.log('✅ Loaded', nodes.length, 'items from backend fallback for', folderPath);
-            }
+            const stagedForFolder = [
+                ...validFiles.filter(f => !f.isDiff).map(f => f.path),
+                ...pendingPatchesRef.current.filter(p => isFileInProject(p.filePath, allRoots)).map(p => p.filePath),
+            ];
+            await loadWorkspaceTreeAndFiles(allRoots, {
+                retries: 5,
+                preserveExpanded: false,
+                stagedFiles: stagedForFolder,
+            });
         } catch (err) {
             console.error('Failed to open folder:', err);
             setFileTree([]);
@@ -1945,11 +3091,12 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 setProjectPages(prev => prev.map(p => {
                     if (p.id === activeProjectPageId) {
                         const currentRoot = rootPath !== null ? rootPath : p.path;
-                        const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot));
-                        const validActive = activeFile && isFileInProject(activeFile, currentRoot) ? activeFile : null;
+                        const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot, extraRoots));
+                        const validActive = activeFile && isFileInProject(activeFile, currentRoot, extraRoots) ? activeFile : null;
                         return {
                             ...p,
                             path: currentRoot,
+                            extraRoots: extraRoots.length > 0 ? extraRoots : undefined,
                             name: currentRoot ? (currentRoot.split(/[\\/]/).pop() || p.name) : p.name,
                             openFiles: validFiles.map(f => ({
                                 name: f.name,
@@ -2038,9 +3185,10 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setGitChangeCount(0);
             setIsGitDirty(false);
 
-            // Filter target page's files to ONLY those that belong to targetPage.path
+            // Filter target page's files to ONLY those that belong to targetPage.path (+ extraRoots)
+            const targetRoots = [targetPage.path, ...(targetPage.extraRoots || [])].filter(Boolean);
             const targetValidFiles = (targetPage.openFiles || [])
-                .filter(f => isFileInProject(f.path, targetPage.path))
+                .filter(f => isFileInProject(f.path, targetRoots))
                 .map(f => ({ ...f, content: typeof f.content === 'string' ? f.content : '' })) as OpenFile[];
             const hydrated = hydrateFilesAndPendingPatches(
                 targetValidFiles,
@@ -2049,7 +3197,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 pageId,
                 targetPage.path || null
             );
-            const targetActive = targetPage.activeFile && isFileInProject(targetPage.activeFile, targetPage.path)
+            const targetActive = targetPage.activeFile && isFileInProject(targetPage.activeFile, targetRoots)
                 ? targetPage.activeFile
                 : (hydrated.files.length > 0 ? hydrated.files[0].path : null);
 
@@ -2071,9 +3219,12 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             });
 
             if (targetPage.path) {
-                await openProjectFolder(targetPage.path, hydrated.files, targetActive);
+                await openProjectFolder(targetPage.path, hydrated.files, targetActive, targetPage.extraRoots);
             } else {
                 setRootPath('');
+                setExtraRoots([]);
+                extraRootsRef.current = [];
+                api.workspace?.setActiveRoot?.(null);
                 // Populate fileTree preserving nested virtual folders (e.g. lib/index.js)
                 setFileTree(buildVirtualFileTree(hydrated.files));
             }
@@ -2084,9 +3235,21 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         }
     };
 
-    const handleOpenOrCreateProject = async (folderPath: string) => {
+    const handleOpenOrCreateProject = async (folderPath: string, initialExtraRoots?: string[], customName?: string) => {
+        const cleanExtras = (initialExtraRoots || []).filter((r) => r && !isSamePath(r, folderPath));
         const existingPage = projectPages.find(p => isSamePath(p.path, folderPath));
         if (existingPage) {
+            if (cleanExtras.length > 0) {
+                setProjectPages(prev => prev.map(p =>
+                    p.id === existingPage.id
+                        ? { ...p, extraRoots: cleanExtras, name: customName || p.name }
+                        : p
+                ));
+            }
+            if (existingPage.id === activeProjectPageId) {
+                await openProjectFolder(folderPath, openFilesRef.current, activeFileRef.current, cleanExtras);
+                return;
+            }
             await handleSelectProjectPage(existingPage.id);
             return;
         }
@@ -2097,11 +3260,12 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setProjectPages(prev => prev.map(p => {
                 if (p.id === activeProjectPageId) {
                     const currentRoot = rootPath !== null ? rootPath : p.path;
-                    const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot));
-                    const validActive = activeFile && isFileInProject(activeFile, currentRoot) ? activeFile : null;
+                    const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot, extraRoots));
+                    const validActive = activeFile && isFileInProject(activeFile, currentRoot, extraRoots) ? activeFile : null;
                     return {
                         ...p,
                         path: currentRoot,
+                        extraRoots: extraRoots.length > 0 ? extraRoots : undefined,
                         name: currentRoot ? (currentRoot.split(/[\\/]/).pop() || p.name) : p.name,
                         openFiles: validFiles.map(f => serializeOpenFileForStorage(f, currentRoot)),
                         activeFile: validActive,
@@ -2131,12 +3295,14 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         setActiveFile(null);
         setFileTree([]);
         setRootPath(folderPath);
+        setExtraRoots(cleanExtras);
+        extraRootsRef.current = cleanExtras;
         setGitBranch('');
         setGitSyncCounts({ ahead: 0, behind: 0 });
         setGitChangeCount(0);
         setIsGitDirty(false);
 
-        const folderName = folderPath.split(/[\\/]/).pop() || 'Project';
+        const folderName = customName || folderPath.split(/[\\/]/).pop() || 'Project';
         const newPageId = `proj-${Date.now()}`;
         const restored = loadProjectChatSessions(newPageId, folderPath, folderName);
         const activeSess = restored.sessions.find(s => s.id === restored.activeSessionId) || restored.sessions[0];
@@ -2145,6 +3311,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             id: newPageId,
             name: folderName,
             path: folderPath,
+            ...(cleanExtras.length > 0 ? { extraRoots: cleanExtras } : {}),
             openFiles: [],
             activeFile: null,
             createdAt: Date.now(),
@@ -2182,7 +3349,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             return updated;
         });
         setActiveProjectPageId(newPageId);
-        await openProjectFolder(folderPath, [], null);
+        await openProjectFolder(folderPath, [], null, cleanExtras);
     };
 
     const handleCreatePageFromFolder = async () => {
@@ -2211,12 +3378,13 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setProjectPages(prev => prev.map(p => {
                 if (p.id === activeProjectPageId) {
                     const currentRoot = rootPath !== null ? rootPath : p.path;
-                    const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot));
-                    const validActive = activeFile && isFileInProject(activeFile, currentRoot) ? activeFile : null;
+                    const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot, extraRoots));
+                    const validActive = activeFile && isFileInProject(activeFile, currentRoot, extraRoots) ? activeFile : null;
                     const isGenericName = !p.name || p.name === 'Project' || /^Workspace \d+$/i.test(p.name);
                     return {
                         ...p,
                         path: currentRoot,
+                        extraRoots: extraRoots.length > 0 ? extraRoots : undefined,
                         name: currentRoot ? (isGenericName ? (currentRoot.split(/[\\/]/).pop() || p.name) : p.name) : p.name,
                         openFiles: validFiles.map(f => serializeOpenFileForStorage(f, currentRoot)),
                         activeFile: validActive,
@@ -2244,6 +3412,9 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         setOpenFiles([]);
         setActiveFile(null);
         setRootPath('');
+        setExtraRoots([]);
+        extraRootsRef.current = [];
+        api.workspace?.setActiveRoot?.(null);
         setFileTree([]);
         setGitBranch('');
         setGitSyncCounts({ ahead: 0, behind: 0 });
@@ -2366,13 +3537,13 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         });
     };
 
-    const restoreSavedTabs = async (folderPath: string) => {
+    const restoreSavedTabs = async (folderPath: string, extraRootsList?: string[]) => {
         try {
             const saved = localStorage.getItem(`neural_code_tabs_${folderPath}`);
             if (saved) {
                 const paths: string[] = JSON.parse(saved);
                 for (const p of paths) {
-                    if (!isFileInProject(p, folderPath)) continue;
+                    if (!isFileInProject(p, folderPath, extraRootsList)) continue;
                     if (window.electronAPI?.fs) {
                         const exists = await window.electronAPI.fs.exists(p);
                         if (exists) {
@@ -2448,44 +3619,121 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         }
     };
 
-    const refreshWorkspaceFiles = async () => {
-        const activeRoot = rootPathRef.current || rootPath;
-        if (!activeRoot) return;
+    const refreshWorkspaceFiles = async (rootsOverride?: string[]) => {
+        const roots = rootsOverride ?? (
+            workspaceRootsRef.current.length > 0
+                ? workspaceRootsRef.current
+                : (rootPathRef.current ? [rootPathRef.current] : [])
+        );
+        if (roots.length === 0) return;
         try {
-            if (window.electronAPI?.fs) {
-                const entries = await window.electronAPI.fs.listDir(activeRoot);
-                const items: FileNode[] = entries.map((entry: any) => ({
-                    name: entry.name,
-                    path: entry.path,
-                    type: entry.type === 'directory' ? 'folder' : 'file',
-                    isIgnored: entry.isIgnored,
-                    isHidden: entry.isHidden,
-                    isLoaded: false,
-                    children: entry.type === 'directory' ? [] : undefined,
-                    expanded: false,
-                }));
-                items.sort((a, b) => {
-                    if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
-                    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-                });
-                const stagedPaths = [
-                    ...openFilesRef.current
-                        .filter((f) => !f.isDiff && isFileInProject(f.path, activeRoot))
-                        .map((f) => f.path),
-                    ...pendingPatchesRef.current
-                        .filter((p) => isFileInProject(p.filePath, activeRoot))
-                        .map((p) => p.filePath),
-                ];
-                setFileTree(mergePendingFilesIntoTree(items, stagedPaths, activeRoot));
-
-                if (window.electronAPI?.fs?.listFilesRecursive) {
-                    const all = await window.electronAPI.fs.listFilesRecursive(activeRoot);
-                    setWorkspaceFiles(all.filter(f => !f.isDirectory));
-                }
-            }
+            await loadWorkspaceTreeAndFiles(roots, { preserveExpanded: true });
         } catch (e) {
             console.warn('Failed to refresh workspace files:', e);
         }
+    };
+
+    const handleAddWorkspaceFolder = async () => {
+        try {
+            if (!window.electronAPI?.fs?.openFolder) return;
+            const folderPath = await window.electronAPI.fs.openFolder();
+            if (!folderPath) return;
+
+            if (!rootPathRef.current) {
+                await handleOpenOrCreateProject(folderPath);
+                return;
+            }
+
+            const currentRoots = workspaceRootsRef.current;
+            if (currentRoots.some(r => isSamePath(r, folderPath))) {
+                setShowSidebar(true);
+                setActiveSidebarTab('explorer');
+                return;
+            }
+
+            const nextExtra = [...extraRootsRef.current, folderPath];
+            const nextAll = [rootPathRef.current, ...nextExtra];
+            setExtraRoots(nextExtra);
+            extraRootsRef.current = nextExtra;
+            if (activeProjectPageId) {
+                setProjectPages(prev => prev.map(p =>
+                    p.id === activeProjectPageId ? { ...p, extraRoots: nextExtra } : p
+                ));
+            }
+            api.workspace?.setActiveRoot?.(nextAll);
+            setShowSidebar(true);
+            setActiveSidebarTab('explorer');
+            await refreshWorkspaceFiles(nextAll);
+        } catch (err) {
+            console.error('Failed to add folder to workspace:', err);
+        }
+    };
+
+    const handleRemoveWorkspaceFolder = async (targetRoot: string) => {
+        const currentRoots = workspaceRootsRef.current;
+        if (currentRoots.length <= 1) return;
+        const remaining = currentRoots.filter(r => !isSamePath(r, targetRoot));
+        if (remaining.length === 0 || remaining.length === currentRoots.length) return;
+
+        const nextPrimary = remaining[0];
+        const nextExtra = remaining.slice(1);
+        setRootPath(nextPrimary);
+        rootPathRef.current = nextPrimary;
+        setExtraRoots(nextExtra);
+        extraRootsRef.current = nextExtra;
+
+        if (activeProjectPageId) {
+            setProjectPages(prev => prev.map(p =>
+                p.id === activeProjectPageId
+                    ? { ...p, path: nextPrimary, extraRoots: nextExtra.length > 0 ? nextExtra : undefined }
+                    : p
+            ));
+        }
+
+        // Close unmodified tabs that belonged exclusively to the removed folder
+        setOpenFiles(prev => {
+            const next = prev.filter(f =>
+                f.modified ||
+                pendingPatchesRef.current.some(p => isSamePath(p.filePath, f.path)) ||
+                isFileInProject(f.path, remaining)
+            );
+            openFilesRef.current = next;
+            if (activeFileRef.current && !next.some(f => isSamePath(f.path, activeFileRef.current))) {
+                setActiveFile(next.length > 0 ? next[0].path : null);
+            }
+            return next;
+        });
+
+        api.workspace?.setActiveRoot?.(remaining);
+        await refreshWorkspaceFiles(remaining);
+    };
+
+    const handleOpenWorkspaceFile = async () => {
+        if (!api.workspace?.openWorkspaceFile) return;
+        const res = await api.workspace.openWorkspaceFile();
+        if (!res) return;
+        if (res.error) {
+            alert(`Failed to open workspace file: ${res.error}`);
+            return;
+        }
+        if (!res.roots || res.roots.length === 0) {
+            alert('No valid workspace folders found in the selected .code-workspace file.');
+            return;
+        }
+        const [firstRoot, ...restRoots] = res.roots;
+        await handleOpenOrCreateProject(firstRoot, restRoots, res.name);
+    };
+
+    const handleSaveWorkspaceFile = async () => {
+        const roots = workspaceRootsRef.current;
+        if (roots.length === 0) {
+            alert('Open at least one workspace folder before saving a .code-workspace file.');
+            return;
+        }
+        const activeName = projectPages.find(p => p.id === activeProjectPageId)?.name
+            || roots[0].split(/[\\/]/).filter(Boolean).pop()
+            || 'workspace';
+        await api.workspace?.saveWorkspaceFile?.({ roots, name: activeName });
     };
 
     const handleOpenFile = async (node: { name: string; path: string; type?: 'file' | 'folder' }) => {
@@ -2543,6 +3791,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 modified: false,
             }]);
             setActiveFile(node.path);
+            lspDidOpen(node.path, getLanguage(node.name), content, resolveRootForFile(node.path, workspaceRootsRef.current, rootPathRef.current));
         } catch (err) {
             console.error('Failed to read file:', err);
         }
@@ -2599,11 +3848,12 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setProjectPages(prev => prev.map(p => {
                 if (p.id === activeProjectPageId) {
                     const currentRoot = rootPath !== null ? rootPath : p.path;
-                    const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot));
-                    const validActive = activeFile && isFileInProject(activeFile, currentRoot) ? activeFile : null;
+                    const validFiles = openFiles.filter(f => isFileInProject(f.path, currentRoot, extraRoots));
+                    const validActive = activeFile && isFileInProject(activeFile, currentRoot, extraRoots) ? activeFile : null;
                     return {
                         ...p,
                         path: currentRoot,
+                        extraRoots: extraRoots.length > 0 ? extraRoots : undefined,
                         name: currentRoot ? (currentRoot.split(/[\\/]/).pop() || p.name) : p.name,
                         openFiles: validFiles.map(f => serializeOpenFileForStorage(f, currentRoot)),
                         activeFile: validActive,
@@ -2632,6 +3882,9 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setOpenFiles([]);
             setActiveFile(null);
             setRootPath('');
+            setExtraRoots([]);
+            extraRootsRef.current = [];
+            api.workspace?.setActiveRoot?.(null);
             setFileTree([]);
             setGitBranch('');
             setGitSyncCounts({ ahead: 0, behind: 0 });
@@ -2857,6 +4110,406 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         await saveFileToBackend(current.path, current.content, current.name);
     };
 
+    // ─── Phase B: Inline Edit Handlers ───────────────────────────────
+    const handleInlineEditOpen = useCallback((initialInstruction?: string, opts?: { allowEmptySelection?: boolean }) => {
+        const editor = editorRef.current;
+        const targetFile = activeFileRef.current;
+        if (!editor || !targetFile) return;
+        const sel = editor.getSelection();
+        if (!sel || (sel.isEmpty() && !opts?.allowEmptySelection)) {
+            setQuickOpenState({ isOpen: true, mode: 'commands' });
+            return;
+        }
+        const model = editor.getModel();
+        if (!model) return;
+        const selectedText = sel.isEmpty() ? '' : model.getValueInRange(sel);
+        const visPos = editor.getScrolledVisiblePosition({
+            lineNumber: sel.startLineNumber,
+            column: sel.startColumn,
+        });
+        const layout = editor.getLayoutInfo();
+        const anchorTop = visPos ? Math.min(Math.max(12, visPos.top + visPos.height + 6), Math.max(40, layout.height - 260)) : 24;
+        const anchorLeft = visPos ? Math.min(Math.max(24, visPos.left), Math.max(24, layout.width - 490)) : undefined;
+
+        inlineEditAbortRef.current?.abort();
+        setInlineEditData({
+            filePath: targetFile,
+            selectedCode: selectedText,
+            newCode: '',
+            explanation: undefined,
+            initialInstruction,
+            range: {
+                startLine: sel.startLineNumber,
+                startCol: sel.startColumn,
+                endLine: sel.endLineNumber,
+                endCol: sel.endColumn,
+            },
+            anchorPos: anchorLeft !== undefined ? { top: anchorTop, left: anchorLeft } : { top: anchorTop, left: 48 },
+        });
+        setInlineEditStatus('input');
+        setInlineEditVisible(true);
+    }, []);
+    handleInlineEditOpenRef.current = (initialInstruction?: string) => handleInlineEditOpen(initialInstruction, { allowEmptySelection: true });
+
+    const handleInlineEditSubmit = useCallback(async (instruction: string) => {
+        if (!inlineEditData) return;
+        const targetFile = inlineEditData.filePath;
+        setInlineEditStatus('generating');
+        setInlineEditData(prev => prev ? { ...prev, newCode: '', explanation: undefined, errorMessage: undefined } : prev);
+        const abortCtrl = new AbortController();
+        inlineEditAbortRef.current = abortCtrl;
+
+        let terminalState: 'preview' | 'error' | null = null;
+        try {
+            const fileContent = openFilesRef.current.find(f => isSamePath(f.path, targetFile))?.content || '';
+            const lang = getLanguageForFile(targetFile);
+            const resp = await fetch('http://localhost:8000/api/copilot/inline-edit', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    file_path: targetFile,
+                    file_content: fileContent,
+                    original_code: inlineEditData.selectedCode,
+                    instruction,
+                    language: lang,
+                    selection_start_line: inlineEditData.range.startLine,
+                    selection_end_line: inlineEditData.range.endLine,
+                    model_name: selectedLlmModelRef.current || selectedLlmModel,
+                }),
+                signal: abortCtrl.signal,
+            });
+            if (!resp.ok) {
+                const errText = await resp.text().catch(() => '');
+                throw new Error(errText || `HTTP ${resp.status}`);
+            }
+
+            const reader = resp.body?.getReader();
+            if (!reader) throw new Error('No response body');
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let accumulated = '';
+
+            setInlineEditStatus('streaming');
+
+            const handleLine = (rawLine: string) => {
+                const trimmed = rawLine.trim();
+                if (!trimmed) return;
+                try {
+                    const evt = JSON.parse(trimmed);
+                    if (evt.type === 'chunk') {
+                        accumulated += evt.text || '';
+                        setInlineEditData(prev => prev ? { ...prev, newCode: accumulated } : prev);
+                    } else if (evt.type === 'done') {
+                        const finalCode = typeof evt.newCode === 'string' ? evt.newCode : accumulated;
+                        terminalState = 'preview';
+                        setInlineEditData(prev => prev ? { ...prev, newCode: finalCode, explanation: evt.explanation } : prev);
+                        setInlineEditStatus('preview');
+                    } else if (evt.type === 'error') {
+                        terminalState = 'error';
+                        setInlineEditData(prev => prev ? { ...prev, errorMessage: evt.message || 'Inline edit failed' } : prev);
+                        setInlineEditStatus('error');
+                    }
+                } catch {
+                    // Ignore partial NDJSON line
+                }
+            };
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const parts = buffer.split('\n');
+                buffer = parts.pop() || '';
+                for (const line of parts) handleLine(line);
+            }
+            if (buffer.trim()) handleLine(buffer);
+
+            if (!terminalState) {
+                if (accumulated.trim()) {
+                    setInlineEditStatus('preview');
+                } else {
+                    setInlineEditData(prev => prev ? { ...prev, errorMessage: 'No edit produced by model.' } : prev);
+                    setInlineEditStatus('error');
+                }
+            }
+        } catch (err: any) {
+            if (err?.name === 'AbortError') return;
+            setInlineEditData(prev => prev ? { ...prev, errorMessage: err?.message || 'Inline edit failed' } : prev);
+            setInlineEditStatus('error');
+        } finally {
+            if (inlineEditAbortRef.current === abortCtrl) {
+                inlineEditAbortRef.current = null;
+            }
+        }
+    }, [inlineEditData, selectedLlmModel]);
+
+    const handleInlineEditAccept = useCallback(() => {
+        if (!inlineEditData) return;
+        const { filePath: targetFile, range, newCode } = inlineEditData;
+        const editor = editorRef.current;
+        const model = editor?.getModel();
+        if (editor && model && isSamePath(activeFileRef.current, targetFile)) {
+            const monacoRange = new monaco.Range(
+                range.startLine,
+                range.startCol,
+                range.endLine,
+                range.endCol
+            );
+            model.pushEditOperations([], [{ range: monacoRange, text: newCode }], () => null);
+            const updatedValue = model.getValue();
+            setOpenFiles((prev) => {
+                const next = prev.map((f) => (isSamePath(f.path, targetFile) ? { ...f, content: updatedValue, modified: true } : f));
+                openFilesRef.current = next;
+                return next;
+            });
+            lspDidChange(targetFile, updatedValue, resolveRootForFile(targetFile, workspaceRootsRef.current, rootPathRef.current));
+        } else {
+            // Fallback line-based replacement if user switched tabs
+            setOpenFiles((prev) => {
+                const next = prev.map((f) => {
+                    if (!isSamePath(f.path, targetFile)) return f;
+                    const lines = f.content.split('\n');
+                    const sIdx = Math.max(0, range.startLine - 1);
+                    const eIdx = Math.max(sIdx, range.endLine - 1);
+                    const prefix = (lines[sIdx] || '').slice(0, Math.max(0, range.startCol - 1));
+                    const suffix = (lines[eIdx] || '').slice(Math.max(0, range.endCol - 1));
+                    const updated = [
+                        ...lines.slice(0, sIdx),
+                        prefix + newCode + suffix,
+                        ...lines.slice(eIdx + 1),
+                    ].join('\n');
+                    lspDidChange(targetFile, updated, resolveRootForFile(targetFile, workspaceRootsRef.current, rootPathRef.current));
+                    return { ...f, content: updated, modified: true };
+                });
+                openFilesRef.current = next;
+                return next;
+            });
+        }
+        setInlineEditVisible(false);
+        setInlineEditData(null);
+        setInlineEditStatus('input');
+    }, [inlineEditData]);
+
+    const handleInlineEditReject = useCallback(() => {
+        inlineEditAbortRef.current?.abort();
+        inlineEditAbortRef.current = null;
+        setInlineEditVisible(false);
+        setInlineEditData(null);
+        setInlineEditStatus('input');
+    }, []);
+
+    // ─── Shared Rollback Helper (used by Checkpoint Restore & Redo) ──
+    const revertSnapshotsMap = async (
+        rollbackMap: Map<string, { path: string; content: string; isNew: boolean }>,
+        baseOpenFiles: OpenFile[]
+    ): Promise<OpenFile[]> => {
+        let updatedOpenFiles = [...baseOpenFiles];
+        const curRoot = rootPathRef.current;
+
+        for (const snap of rollbackMap.values()) {
+            const fp = snap.path;
+            const isVirtual = fp.startsWith('unsaved/') || fp.startsWith('untitled') || fp.startsWith('scratch:');
+            updatedOpenFiles = updatedOpenFiles.filter((f) => f.path !== `diff://${fp}?agent=1`);
+
+            if (snap.isNew) {
+                updatedOpenFiles = updatedOpenFiles.filter((f) => !isSamePath(f.path, fp));
+                if (!isVirtual && curRoot) {
+                    try {
+                        if (window.electronAPI?.fs?.delete) {
+                            await window.electronAPI.fs.delete(fp);
+                        } else {
+                            await saveFileToBackend(fp, '');
+                        }
+                    } catch {}
+                }
+            } else {
+                const alreadyOpen = updatedOpenFiles.some((f) => isSamePath(f.path, fp));
+                if (alreadyOpen) {
+                    updatedOpenFiles = updatedOpenFiles.map((f) =>
+                        isSamePath(f.path, fp) ? { ...f, content: snap.content, modified: false } : f
+                    );
+                }
+                if (!isVirtual && curRoot) {
+                    try {
+                        await saveFileToBackend(fp, snap.content);
+                    } catch {}
+                }
+            }
+
+            Array.from(preEditSnapshotsRef.current.keys()).forEach((k) => {
+                if (isSamePath(k, fp)) preEditSnapshotsRef.current.delete(k);
+            });
+        }
+
+        openFilesRef.current = updatedOpenFiles;
+        setOpenFiles(updatedOpenFiles);
+        setPendingPatches((prev) => {
+            const next = prev.filter((p) => !rollbackMap.has(p.filePath.replace(/\\/g, '/').toLowerCase()));
+            pendingPatchesRef.current = next;
+            return next;
+        });
+        setChangedFiles((prev) => {
+            const next = new Set<string>();
+            prev.forEach((p) => {
+                if (!rollbackMap.has(p.replace(/\\/g, '/').toLowerCase())) next.add(p);
+            });
+            changedFilesRef.current = next;
+            return next;
+        });
+        setAiChangedLinesByFile((prev) => {
+            const next: Record<string, number[]> = {};
+            for (const [k, v] of Object.entries(prev)) {
+                if (!rollbackMap.has(k.replace(/\\/g, '/').toLowerCase())) next[k] = v;
+            }
+            return next;
+        });
+        clearAIDecorations();
+        setDiffPreviewOpen(false);
+        if (curRoot) refreshFileTree();
+        return updatedOpenFiles;
+    };
+
+    // ─── Phase B: Checkpoint Restore ─────────────────────────────────
+    const handleRestoreCheckpoint = async (checkpoint: Checkpoint) => {
+        const rollbackMap = new Map<string, { path: string; content: string; isNew: boolean }>();
+        const turnsToRollback = timeline
+            .slice(Math.max(0, checkpoint.turnIndex))
+            .filter((t) => t.role === 'turn');
+
+        for (let i = turnsToRollback.length - 1; i >= 0; i--) {
+            const turn = turnsToRollback[i];
+            const snaps =
+                turn.preTurnFiles && turn.preTurnFiles.length > 0
+                    ? turn.preTurnFiles
+                    : (turn.fileChanges || []).map((fc) => ({
+                          path: fc.filePath,
+                          content: fc.originalContent || '',
+                          isNew: !!fc.isNew,
+                      }));
+            for (const snap of snaps) {
+                const key = snap.path.replace(/\\/g, '/').toLowerCase();
+                rollbackMap.set(key, {
+                    path: snap.path,
+                    content: snap.content || '',
+                    isNew: !!snap.isNew,
+                });
+            }
+        }
+
+        for (const snap of checkpoint.filesSnapshot) {
+            const key = snap.path.replace(/\\/g, '/').toLowerCase();
+            if (!rollbackMap.has(key)) {
+                rollbackMap.set(key, {
+                    path: snap.path,
+                    content: snap.content || '',
+                    isNew: !!snap.isNew,
+                });
+            }
+        }
+
+        await revertSnapshotsMap(rollbackMap, openFilesRef.current);
+        setTimeline((prev) =>
+            prev.map((entry, idx) =>
+                idx >= checkpoint.turnIndex && entry.role === 'turn' && entry.fileChanges
+                    ? { ...entry, fileChanges: entry.fileChanges.map((fc) => ({ ...fc, status: 'rejected' as const })) }
+                    : entry
+            )
+        );
+        setNextEditSuggestions([]);
+        setNextEditActiveIndex(-1);
+        setShowNextEditPanel(false);
+        nextEditNavRef.current.clear();
+        void refreshGitStatus();
+    };
+
+    // ─── Phase B: Auto-compute Next-Edit Suggestions on Turn Completion ──
+    useEffect(() => {
+        const completedTurns = timeline.filter((t) => t.role === 'turn' && !t.isWorking);
+        if (completedTurns.length === 0) return;
+        const latestTurn = completedTurns[completedTurns.length - 1];
+        if (latestTurn.id === lastSuggestedTurnIdRef.current) return;
+        lastSuggestedTurnIdRef.current = latestTurn.id;
+
+        const fileChanges = (latestTurn.fileChanges || []).filter((fc) => fc.status !== 'rejected');
+        if (fileChanges.length === 0) return;
+
+        const changedFiles = fileChanges.map((fc) => ({
+            filePath: fc.filePath,
+            content: fc.newContent,
+            changedLines: fc.changedLines || [],
+        }));
+        const allFileContents: Record<string, string> = {};
+        for (const of_ of openFiles) {
+            if (!of_.isDiff && !of_.isBinary) {
+                allFileContents[of_.path] = of_.content;
+            }
+        }
+        const diagnostics: DiagnosticInfo[] = problems.map((p) => ({
+            filePath: p.filePath,
+            line: p.startLineNumber,
+            message: p.message,
+            severity: p.severity === 'error' ? 'error' : p.severity === 'warning' ? 'warning' : 'info',
+        }));
+        const allFiles = Array.from(new Set([...openFiles.map((f) => f.path), ...workspaceFileList]));
+        const suggestions = computeNextEditSuggestions({
+            changedFiles,
+            allFiles,
+            allFileContents,
+            diagnostics,
+        });
+        setNextEditSuggestions(suggestions);
+        setNextEditActiveIndex(-1);
+        nextEditNavRef.current.update(suggestions);
+        setShowNextEditPanel(suggestions.length > 0);
+    }, [timeline, openFiles, workspaceFileList, problems]);
+
+    // ─── Phase B: Workspace files & folders for @mentions ────────────
+    useEffect(() => {
+        if (!rootPath) {
+            setWorkspaceFileList([]);
+            setWorkspaceFolderList([]);
+            return;
+        }
+        let cancelled = false;
+        const bridge = window.electronAPI || window.api;
+        bridge?.fs?.listFilesRecursive?.(rootPath, 3)
+            .then((entries) => {
+                if (cancelled || !Array.isArray(entries)) return;
+                const files: string[] = [];
+                const folders: string[] = [];
+                for (const ent of entries) {
+                    if (ent.isDirectory) folders.push(ent.absolutePath);
+                    else files.push(ent.absolutePath);
+                }
+                setWorkspaceFileList(files);
+                setWorkspaceFolderList(folders);
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [rootPath, timeline.length]);
+
+    // Track editor selection text & line range
+    useEffect(() => {
+        const editor = editorRef.current;
+        if (!editor) return;
+        const syncSel = () => {
+            const model = editor.getModel();
+            const sel = editor.getSelection();
+            if (!model || !sel || sel.isEmpty()) {
+                setEditorSelectionText('');
+                setEditorSelectionRange(undefined);
+            } else {
+                setEditorSelectionText(model.getValueInRange(sel));
+                setEditorSelectionRange({ start: sel.startLineNumber, end: sel.endLineNumber });
+            }
+        };
+        syncSel();
+        const disp = editor.onDidChangeCursorSelection(syncSel);
+        return () => disp.dispose();
+    }, [editorMountedSeq, activeFile]);
+
     const handleRequestCloseTab = (path: string) => {
         const file = openFiles.find(f => f.path === path);
         if (!file) return;
@@ -2920,7 +4573,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     };
 
     const handleOpenSearchMatch = async (filePath: string, line: number, column?: number) => {
-        let target = openFiles.find(f => f.path === filePath);
+        let target = openFilesRef.current.find(f => isSamePath(f.path, filePath));
         if (!target) {
             await handleOpenFile({
                 name: filePath.split(/[\\/]/).pop() || '',
@@ -2928,7 +4581,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 type: 'file'
             });
         } else {
-            setActiveFile(filePath);
+            setActiveFile(target.path);
         }
 
         setTimeout(() => {
@@ -2939,6 +4592,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             }
         }, 60);
     };
+    onGoToFileRef.current = handleOpenSearchMatch;
 
     useEffect(() => {
         if (!initialProjectPath) return;
@@ -2954,6 +4608,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setGitChangeCount(0);
             setIsGitDirty(false);
             setGitFileStatuses({});
+            setGitDiffFiles([]);
             return;
         }
         try {
@@ -2964,6 +4619,11 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 const totalChanges = (res.staged?.length || 0) + (res.unstaged?.length || 0) + (res.untracked?.length || 0);
                 setGitChangeCount(totalChanges);
                 setIsGitDirty(totalChanges > 0);
+                const diffList = Array.from(new Set([
+                    ...(res.staged || []).map((f) => f.path),
+                    ...(res.unstaged || []).map((f) => f.path),
+                ].filter(Boolean)));
+                setGitDiffFiles(diffList);
 
                 const baseKey = pathToCheck.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
                 const mapKey = (rel: string) => {
@@ -2987,6 +4647,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 setGitChangeCount(0);
                 setIsGitDirty(false);
                 setGitFileStatuses({});
+                setGitDiffFiles([]);
             }
         } catch (err) {
             console.error('Failed to update git status in CodeEditorView:', err);
@@ -2995,6 +4656,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setGitChangeCount(0);
             setIsGitDirty(false);
             setGitFileStatuses({});
+            setGitDiffFiles([]);
         }
     }, [rootPath]);
 
@@ -3025,11 +4687,16 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         refreshGitStatus();
     }, [refreshGitStatus]);
 
-    const handleOpenDiff = async (filePath: string, staged: boolean) => {
-        if (!rootPath || !api?.git?.diff) return;
+    const handleOpenDiff = async (filePath: string, staged: boolean, repoRoot?: string) => {
+        const effectiveRoot = repoRoot || rootPath;
+        if (!effectiveRoot || !api?.git?.diff) return;
         try {
-            const diffData = await api.git.diff({ rootPath, filePath, staged });
-            const diffTabPath = `diff://${filePath}?staged=${staged}`;
+            const diffData = await api.git.diff({ rootPath: effectiveRoot, filePath, staged });
+            const sep = effectiveRoot.includes('\\') ? '\\' : '/';
+            const absPath = (/^[a-zA-Z]:[\\/]/.test(filePath) || filePath.startsWith('/'))
+                ? filePath
+                : `${effectiveRoot.replace(/[\\/]+$/, '')}${sep}${filePath.replace(/\\/g, sep).replace(/^[\\/]+/, '')}`;
+            const diffTabPath = `diff://${absPath}?staged=${staged}`;
             const name = `Diff: ${filePath.split(/[\\/]/).pop()}${staged ? ' (staged)' : ''}`;
 
             setOpenFiles(prev => {
@@ -3057,6 +4724,15 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         } catch (err) {
             console.error('Failed to open git diff:', err);
         }
+    };
+
+    const handleOpenSourceControlFile = async (filePath: string, repoRoot?: string) => {
+        const effectiveRoot = repoRoot || rootPath;
+        const isAbs = /^[a-zA-Z]:[\\/]/.test(filePath) || filePath.startsWith('/');
+        const resolvedPath = isAbs || !effectiveRoot
+            ? filePath
+            : `${effectiveRoot.replace(/[\\/]+$/, '')}${effectiveRoot.includes('\\') ? '\\' : '/'}${filePath.replace(/\//g, effectiveRoot.includes('\\') ? '\\' : '/').replace(/^[\\/]+/, '')}`;
+        await handleOpenSearchMatch(resolvedPath, 1);
     };
 
     const refreshTasks = React.useCallback(async () => {
@@ -3171,11 +4847,11 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     useEffect(() => {
         if (rootPath) {
             const validPaths = openFiles
-                .filter(f => isFileInProject(f.path, rootPath))
+                .filter(f => isFileInProject(f.path, rootPath, extraRoots))
                 .map(f => f.path);
             safeSetLocalStorage(`neural_code_tabs_${rootPath}`, JSON.stringify(validPaths));
         }
-    }, [openFiles, rootPath]);
+    }, [openFiles, rootPath, extraRoots]);
 
     useEffect(() => {
         safeSetLocalStorage('neural_code_word_wrap', wordWrap);
@@ -3324,7 +5000,97 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             title: 'Open Settings',
             category: 'Preferences',
             shortcut: 'Ctrl+,',
-            action: () => setShowSettingsModal(true)
+            action: () => openSettingsTab('routing')
+        },
+        {
+            id: 'preferences:protocols',
+            title: 'Shilpi: Configure MCP & ACP Protocols',
+            category: 'Preferences',
+            action: () => openSettingsTab('protocols')
+        },
+        {
+            id: 'preferences:context',
+            title: 'Shilpi: Manage Rules, Skills & Knowledge',
+            category: 'Preferences',
+            action: () => openSettingsTab('context')
+        },
+        {
+            id: 'agent:artifacts',
+            title: 'Shilpi: Open Artifacts & Review History',
+            category: 'View',
+            action: () => setShowArtifactViewer(true)
+        },
+        {
+            id: 'agent:manager',
+            title: 'Shilpi: Open Multi-Agent Manager & Worktrees',
+            category: 'View',
+            action: () => setShowAgentManager(true)
+        },
+        {
+            id: 'preferences:security',
+            title: 'Shilpi: Open Security Policy, Keyring & Audit Log',
+            category: 'Preferences',
+            action: () => openSettingsTab('security')
+        },
+        {
+            id: 'browser:toggle',
+            title: 'Shilpi: Toggle Browser Subagent Pane',
+            category: 'View',
+            action: () => {
+                const bApi = (window.electronAPI || window.api)?.browser;
+                void bApi?.setOpen?.(!browserState.isOpen);
+            }
+        },
+        {
+            id: 'browser:screenshot',
+            title: 'Browser: Capture Screenshot Artifact',
+            category: 'Browser',
+            action: () => {
+                const bApi = (window.electronAPI || window.api)?.browser;
+                void bApi?.captureScreenshot?.({ sessionId: activeSessionId, workspaceRoot: rootPath });
+            }
+        },
+        {
+            id: 'browser:takeover',
+            title: 'Browser: Instant User Takeover',
+            category: 'Browser',
+            action: () => {
+                const bApi = (window.electronAPI || window.api)?.browser;
+                void bApi?.takeover?.();
+            }
+        },
+        {
+            id: 'browser:stop',
+            title: 'Browser: Emergency Stop Agent Control',
+            category: 'Browser',
+            action: () => {
+                const bApi = (window.electronAPI || window.api)?.browser;
+                void bApi?.stopAgent?.();
+            }
+        },
+        {
+            id: 'plugins:registry',
+            title: 'Shilpi: Open Plugins & MCP Registry Browser',
+            category: 'Preferences',
+            action: () => openSettingsTab('plugins')
+        },
+        {
+            id: 'automation:schedules',
+            title: 'Shilpi: Open Scheduled Tasks & Cron Automation',
+            category: 'Preferences',
+            action: () => openSettingsTab('automation')
+        },
+        {
+            id: 'remote:control',
+            title: 'Shilpi: Open Remote Control, Pairing & CLI Settings',
+            category: 'Preferences',
+            action: () => openSettingsTab('remote')
+        },
+        {
+            id: 'migration:wizard',
+            title: 'Shilpi: Import VS Code / Cursor / Claude / Antigravity Configs',
+            category: 'Preferences',
+            action: () => openSettingsTab('migrate')
         },
         {
             id: 'editor:change-language',
@@ -3386,18 +5152,104 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             }
         }
 
-        baseCmds.push({
-            id: 'git.viewGraph',
-            title: 'Git Graph: View Git Graph',
-            category: 'Git Graph',
-            action: () => setShowGitGraph(true)
-        });
+        baseCmds.push(
+            {
+                id: 'testing:show',
+                title: 'Testing: Show Test Explorer',
+                category: 'Testing',
+                shortcut: 'Ctrl+Shift+T',
+                action: () => {
+                    setShowSidebar(true);
+                    setActiveSidebarTab('testing');
+                }
+            },
+            {
+                id: 'testing:discover',
+                title: 'Testing: Refresh / Discover Tests',
+                category: 'Testing',
+                action: () => {
+                    setShowSidebar(true);
+                    setActiveSidebarTab('testing');
+                    void discoverTests();
+                }
+            },
+            {
+                id: 'testing:run-all',
+                title: 'Testing: Run All Tests',
+                category: 'Testing',
+                action: () => {
+                    setShowSidebar(true);
+                    setActiveSidebarTab('testing');
+                    void handleRunAllTests();
+                }
+            },
+            {
+                id: 'testing:stop',
+                title: 'Testing: Stop Running Tests',
+                category: 'Testing',
+                action: () => {
+                    void handleStopTests();
+                }
+            },
+            {
+                id: 'workspace:add-folder',
+                title: 'Workspaces: Add Folder to Workspace…',
+                category: 'Workspaces',
+                action: () => {
+                    void handleAddWorkspaceFolder();
+                }
+            },
+            {
+                id: 'workspace:open-file',
+                title: 'Workspaces: Open Workspace from File…',
+                category: 'Workspaces',
+                action: () => {
+                    void handleOpenWorkspaceFile();
+                }
+            },
+            {
+                id: 'workspace:save-file',
+                title: 'Workspaces: Save Workspace As…',
+                category: 'Workspaces',
+                action: () => {
+                    void handleSaveWorkspaceFile();
+                }
+            },
+            {
+                id: 'git.viewGraph',
+                title: 'Git Graph: View Git Graph',
+                category: 'Git Graph',
+                action: () => setShowGitGraph(true)
+            },
+            {
+                id: 'ai.inlineEdit',
+                title: 'Shilpi: Inline Edit Code',
+                category: 'AI',
+                shortcut: 'Ctrl+K',
+                action: () => handleInlineEditOpen(undefined, { allowEmptySelection: true })
+            },
+            {
+                id: 'ai.nextEdit',
+                title: 'Shilpi: Jump to Next Suggested Edit',
+                category: 'AI',
+                shortcut: 'Alt+N',
+                action: () => {
+                    const s = nextEditNavRef.current.next();
+                    if (s) {
+                        const idx = nextEditSuggestions.findIndex((x) => x.id === s.id);
+                        setNextEditActiveIndex(idx);
+                        void onGoToFileRef.current?.(s.filePath, s.line, 1);
+                    }
+                }
+            }
+        );
 
         return baseCmds;
-    }, [rootPath, activeFile, openFiles, wordWrap, themeMode, installedExtensions]);
+    }, [rootPath, extraRoots, activeFile, openFiles, wordWrap, themeMode, installedExtensions, discoverTests, handleRunAllTests, handleStopTests, handleInlineEditOpen, nextEditSuggestions]);
 
-    // Global keyboard shortcuts
+    // Global keyboard shortcuts (scoped strictly to when Shilpi IDE is the active view)
     useEffect(() => {
+        if (!isActive) return;
         const handleGlobalKeyDown = (e: KeyboardEvent) => {
             if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') {
                 e.preventDefault();
@@ -3409,7 +5261,12 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p')
             ) {
                 e.preventDefault();
-                setQuickOpenState({ isOpen: true, mode: 'commands' });
+                // Phase B: Ctrl+K opens inline edit if selection exists
+                if (e.key.toLowerCase() === 'k' && editorSelectionText) {
+                    handleInlineEditOpen();
+                } else {
+                    setQuickOpenState({ isOpen: true, mode: 'commands' });
+                }
                 return;
             }
             if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
@@ -3444,16 +5301,46 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 setActiveSidebarTab('git');
                 return;
             }
+            if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 't') {
+                e.preventDefault();
+                setShowSidebar(true);
+                setActiveSidebarTab('testing');
+                return;
+            }
             if (e.altKey && e.key.toLowerCase() === 'z') {
                 e.preventDefault();
                 setWordWrap(prev => (prev === 'on' ? 'off' : 'on'));
+                return;
+            }
+            // Phase B: Alt+N / Alt+P for next-edit navigation
+            if (e.altKey && e.key.toLowerCase() === 'n') {
+                const suggestion = nextEditNavRef.current.next();
+                if (suggestion) {
+                    e.preventDefault();
+                    setNextEditActiveIndex(nextEditSuggestions.findIndex((x) => x.id === suggestion.id));
+                    void onGoToFileRef.current?.(suggestion.filePath, suggestion.line, 1);
+                }
+                return;
+            }
+            if (e.altKey && e.key.toLowerCase() === 'p') {
+                const suggestion = nextEditNavRef.current.previous();
+                if (suggestion) {
+                    e.preventDefault();
+                    setNextEditActiveIndex(nextEditSuggestions.findIndex((x) => x.id === suggestion.id));
+                    void onGoToFileRef.current?.(suggestion.filePath, suggestion.line, 1);
+                }
+                return;
+            }
+            // Phase B: Escape to close inline edit
+            if (e.key === 'Escape' && inlineEditVisible) {
+                handleInlineEditReject();
                 return;
             }
         };
 
         window.addEventListener('keydown', handleGlobalKeyDown);
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, [activeFile, openFiles, rootPath, handleSaveActiveFile]);
+    }, [isActive, activeFile, openFiles, rootPath, handleSaveActiveFile, inlineEditVisible, editorSelectionText, handleInlineEditOpen, handleInlineEditReject, nextEditSuggestions]);
 
     // Load children when folder is expanded
     const loadChildren = async (node: FileNode): Promise<FileNode[]> => {
@@ -3613,12 +5500,14 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 modified: false,
             }]);
             setActiveFile(node.path);
+            lspDidOpen(node.path, getLanguage(node.name), content, resolveRootForFile(node.path, workspaceRootsRef.current, rootPathRef.current));
         } catch (err) {
             console.error('Failed to read file:', err);
         }
     };
 
     const closeFile = (path: string) => {
+        lspDidClose(path, resolveRootForFile(path, workspaceRootsRef.current, rootPathRef.current));
         setOpenFiles(prev => {
             const remaining = prev.filter(f => f.path !== path);
             if (activeFile === path && remaining.length > 0) {
@@ -3637,6 +5526,11 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const handleEditorChange = (value: string) => {
         if (!activeFile) return;
         updateFileContent(activeFile, value);
+        const changedPath = activeFile;
+        if (lspChangeTimerRef.current) clearTimeout(lspChangeTimerRef.current);
+        lspChangeTimerRef.current = setTimeout(() => {
+            lspDidChange(changedPath, value, resolveRootForFile(changedPath, workspaceRootsRef.current, rootPathRef.current));
+        }, 300);
     };
 
     const clearAIDecorations = () => {
@@ -3911,7 +5805,8 @@ User request: ${requestText}
 
             // Use Electron API if available
             if (window.electronAPI?.fs) {
-                const targetPath = filename ? `${saveDir}\\${filename}` : path;
+                const isAbs = /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith('/');
+                const targetPath = isAbs ? path : (filename ? `${saveDir}\\${filename}` : path);
                 await window.electronAPI.fs.writeFile(targetPath, content);
 
                 setOpenFiles(prev => prev.map(f => f.path === path ? { ...f, modified: false } : f));
@@ -3946,62 +5841,18 @@ User request: ${requestText}
     };
 
     const refreshFileTree = async () => {
-        const activeRoot = rootPathRef.current || rootPath;
-        if (!activeRoot) return;
-
-        const collectPendingPaths = () => [
-            ...openFilesRef.current
-                .filter((f) => !f.isDiff && isFileInProject(f.path, activeRoot))
-                .map((f) => f.path),
-            ...pendingPatchesRef.current
-                .filter((p) => isFileInProject(p.filePath, activeRoot))
-                .map((p) => p.filePath),
-        ];
-
-        const preserveExpanded = (freshNodes: FileNode[], prevNodes: FileNode[]): FileNode[] => {
-            const expandedByPath = new Map<string, FileNode>();
-            const walk = (list: FileNode[]) => {
-                for (const item of list) {
-                    if (item.type === 'folder' && item.expanded) {
-                        expandedByPath.set(item.path.replace(/\\/g, '/').toLowerCase(), item);
-                        if (item.children) walk(item.children);
-                    }
-                }
-            };
-            walk(prevNodes);
-            if (expandedByPath.size === 0) return freshNodes;
-            return freshNodes.map((n) => {
-                if (n.type !== 'folder') return n;
-                const old = expandedByPath.get(n.path.replace(/\\/g, '/').toLowerCase());
-                return old ? { ...n, expanded: true, isLoaded: old.isLoaded, children: old.children || n.children } : n;
-            });
-        };
+        const roots = workspaceRootsRef.current.length > 0
+            ? workspaceRootsRef.current
+            : (rootPathRef.current ? [rootPathRef.current] : []);
+        if (roots.length === 0) return;
 
         try {
-            // Use Electron API if available
             if (window.electronAPI?.fs) {
-                const entries = await window.electronAPI.fs.listDir(activeRoot);
-                const children: FileNode[] = entries.map(entry => ({
-                    name: entry.name,
-                    path: entry.path,
-                    type: entry.type === 'directory' ? 'folder' : 'file',
-                    children: entry.type === 'directory' ? [] : undefined,
-                    expanded: false,
-                }));
-
-                children.sort((a, b) => {
-                    if (a.type === 'folder' && b.type !== 'folder') return -1;
-                    if (a.type !== 'folder' && b.type === 'folder') return 1;
-                    return a.name.localeCompare(b.name);
-                });
-
-                const stagedPaths = collectPendingPaths();
-                setFileTree((prev) =>
-                    mergePendingFilesIntoTree(preserveExpanded(children, prev), stagedPaths, activeRoot)
-                );
-                console.log('📁 File tree refreshed:', children.length, 'items (+ staged:', stagedPaths.length, ')');
-            } else if (rootHandleRef.current) {
-                // Fallback to browser File System Access API
+                await loadWorkspaceTreeAndFiles(roots, { preserveExpanded: true });
+                return;
+            }
+            if (rootHandleRef.current) {
+                const activeRoot = roots[0];
                 const children: FileNode[] = [];
                 // @ts-ignore
                 for await (const entry of rootHandleRef.current.values()) {
@@ -4017,9 +5868,16 @@ User request: ${requestText}
                     if (a.type !== 'folder' && b.type === 'folder') return 1;
                     return a.name.localeCompare(b.name);
                 });
-                const stagedPaths = collectPendingPaths();
+                const stagedPaths = [
+                    ...openFilesRef.current
+                        .filter((f) => !f.isDiff && isFileInProject(f.path, activeRoot))
+                        .map((f) => f.path),
+                    ...pendingPatchesRef.current
+                        .filter((p) => isFileInProject(p.filePath, activeRoot))
+                        .map((p) => p.filePath),
+                ];
                 setFileTree((prev) =>
-                    mergePendingFilesIntoTree(preserveExpanded(children, prev), stagedPaths, activeRoot)
+                    mergePendingFilesIntoTree(children, stagedPaths, activeRoot)
                 );
             }
         } catch (err) {
@@ -4868,6 +6726,594 @@ USER REQUEST: ${originalMessage}`,
         });
     }, [askBeforeEditing]);
 
+    const refreshContextAndProtocols = useCallback(async () => {
+        const electronApi = window.electronAPI || window.api;
+        try {
+            const [agents, skills] = await Promise.all([
+                electronApi?.acp?.listAgents ? electronApi.acp.listAgents() : Promise.resolve([]),
+                electronApi?.context?.listSkills ? electronApi.context.listSkills(rootPath) : Promise.resolve([]),
+            ]);
+            setAcpAgents(Array.isArray(agents) ? agents : []);
+            setContextSkills(Array.isArray(skills) ? skills : []);
+        } catch {
+            // ignore transient bridge load error
+        }
+    }, [rootPath]);
+
+    useEffect(() => {
+        void refreshContextAndProtocols();
+    }, [refreshContextAndProtocols]);
+
+    const refreshArtifacts = useCallback(async () => {
+        const artApi = (window.electronAPI || window.api)?.artifacts;
+        if (!artApi?.list) return;
+        try {
+            const list = await artApi.list({ workspaceRoot: rootPath || null });
+            setArtifacts(Array.isArray(list) ? list : []);
+        } catch {
+            // ignore transient artifact load error
+        }
+    }, [rootPath]);
+
+    useEffect(() => {
+        void refreshArtifacts();
+    }, [refreshArtifacts]);
+
+    useEffect(() => {
+        const bApi = (window.electronAPI || window.api)?.browser;
+        if (!bApi) return;
+        void bApi.getState().then((st) => {
+            if (st) setBrowserState(st);
+        }).catch(() => {});
+        return bApi.onEvent((ev) => {
+            if (ev?.type === 'browser:state' && ev.state) {
+                setBrowserState(ev.state);
+            } else if (ev?.type === 'browser:artifact') {
+                void refreshArtifacts();
+            }
+        });
+    }, [refreshArtifacts]);
+
+    const updateManagedAgent = useCallback((runId: string, updater: (prev: ManagedAgentRun) => ManagedAgentRun) => {
+        setManagedAgents((prev) => prev.map((r) => (r.id === runId ? updater(r) : r)));
+    }, []);
+
+    const resolveClassicProviderOverrides = useCallback((modelId: string, cfg: ProviderSettingsConfig) => {
+        const raw = (modelId || '').trim();
+        const low = raw.toLowerCase();
+
+        for (const cp of cfg.customProviders || []) {
+            if (!cp?.enabled || !cp.id) continue;
+            const idLow = cp.id.toLowerCase();
+            if (low.startsWith(`${idLow}:`) || low.startsWith(`${idLow}/`)) {
+                return {
+                    model_name: raw.slice(cp.id.length + 1),
+                    provider: cp.id,
+                    api_key: cp.apiKey || undefined,
+                    base_url: cp.baseUrl || undefined,
+                };
+            }
+        }
+        if (low.startsWith('huggingface_api:') || low.startsWith('huggingface_api/')) {
+            return {
+                model_name: raw.slice('huggingface_api:'.length),
+                provider: 'huggingface_api',
+                api_key: cfg.huggingfaceKey || undefined,
+            };
+        }
+        if (low.startsWith('huggingface_local:') || low.startsWith('huggingface_local/')) {
+            return {
+                model_name: raw.slice('huggingface_local:'.length),
+                provider: 'huggingface_local',
+            };
+        }
+        if (low.startsWith('llamacpp_local:') || low.startsWith('llamacpp:')) {
+            return {
+                model_name: raw.slice(raw.indexOf(':') + 1),
+                provider: 'llamacpp_local',
+            };
+        }
+        if (low.startsWith('lm_studio:') || low.startsWith('lm_studio/')) {
+            return {
+                model_name: raw.slice('lm_studio:'.length),
+                provider: 'lm_studio',
+                api_key: cfg.customServerKey || 'local',
+                base_url: cfg.customServerUrl || undefined,
+            };
+        }
+        if (low.startsWith('anthropic/') || low.startsWith('anthropic:') || raw.startsWith('claude-')) {
+            return {
+                model_name: raw.replace(/^anthropic[/:]/i, ''),
+                provider: 'anthropic',
+                api_key: cfg.anthropicKey || undefined,
+            };
+        }
+        if (low.startsWith('openai/') || low.startsWith('openai:') || /^(gpt-|o[134]-|o[134]$)/.test(low)) {
+            return {
+                model_name: raw.replace(/^openai[/:]/i, ''),
+                provider: 'openai',
+                api_key: cfg.openaiKey || undefined,
+            };
+        }
+        if (low.startsWith('google/') || low.startsWith('google:') || low.startsWith('gemini/') || low.startsWith('gemini:')) {
+            return {
+                model_name: raw.replace(/^(google|gemini)[/:]/i, ''),
+                provider: 'gemini',
+                api_key: cfg.geminiKey || undefined,
+            };
+        }
+        if (low.startsWith('openrouter/') || low.startsWith('openrouter:')) {
+            return {
+                model_name: raw.replace(/^openrouter[/:]/i, ''),
+                provider: 'openrouter',
+                api_key: cfg.openrouterKey || undefined,
+            };
+        }
+        if (low.startsWith('deepseek/') || low.startsWith('deepseek:')) {
+            return {
+                model_name: raw.replace(/^deepseek[/:]/i, ''),
+                provider: 'deepseek',
+                api_key: cfg.deepseekKey || undefined,
+            };
+        }
+        if (low.startsWith('groq/') || low.startsWith('groq:')) {
+            return {
+                model_name: raw.replace(/^groq[/:]/i, ''),
+                provider: 'groq',
+                api_key: cfg.groqKey || undefined,
+            };
+        }
+        if (low.startsWith('local_custom/') || low.startsWith('local_custom:') || low.startsWith('custom:')) {
+            return {
+                model_name: raw.replace(/^(local_custom|custom)[/:]/i, ''),
+                provider: 'openai_compatible',
+                api_key: cfg.customServerKey || 'local',
+                base_url: cfg.customServerUrl || undefined,
+            };
+        }
+        if (low.startsWith('ollama:') || low.startsWith('ollama/')) {
+            return {
+                model_name: raw.replace(/^ollama[/:]/i, ''),
+                provider: 'ollama',
+                base_url: cfg.ollamaUrl || undefined,
+            };
+        }
+        return {
+            model_name: raw,
+            base_url: cfg.ollamaUrl || undefined,
+        };
+    }, []);
+
+    const handleSpawnParallelSubagent = useCallback(
+        async (params: {
+            instruction: string;
+            branchName?: string;
+            useWorktree: boolean;
+            engine: AgentEngineMode;
+            model: string;
+            runIdOverride?: string;
+            onWorkerEvent?: (ev: any) => void;
+            onWorkerDone?: (res: { ok: boolean; summary?: string; error?: string; aborted?: boolean }) => void;
+        }) => {
+            const subId = params.runIdOverride || `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            let workerSettled = false;
+            const notifyWorkerDone = (res: { ok: boolean; summary?: string; error?: string; aborted?: boolean }) => {
+                if (workerSettled) return;
+                workerSettled = true;
+                params.onWorkerDone?.(res);
+            };
+            let workerRoot = rootPath || '';
+            let worktreePath: string | undefined;
+            let worktreeBranch: string | undefined;
+            let baseBranch: string | undefined;
+
+            const gitApi = window.electronAPI?.git || api?.git;
+            if (params.useWorktree && rootPath && gitApi?.worktreeCreate) {
+                const desiredBranch =
+                    params.branchName?.trim() ||
+                    `shilpi/agent-${subId.slice(-5)}`;
+                const wtRes = await gitApi.worktreeCreate({
+                    rootPath,
+                    branchName: desiredBranch,
+                });
+                if (wtRes?.success && wtRes.worktreePath) {
+                    workerRoot = wtRes.worktreePath;
+                    worktreePath = wtRes.worktreePath;
+                    worktreeBranch = wtRes.branch || desiredBranch;
+                    baseBranch = wtRes.baseBranch;
+                }
+            }
+
+            const newRun: ManagedAgentRun = {
+                id: subId,
+                sessionId: activeSessionId || 'default',
+                title: params.instruction.split(/\r?\n/)[0].slice(0, 64) || 'Parallel Subagent',
+                instruction: params.instruction,
+                workspaceRoot: workerRoot,
+                worktreePath,
+                worktreeBranch,
+                baseBranch,
+                engine: params.engine,
+                model: params.model || 'auto',
+                status: 'running',
+                currentStep: worktreeBranch ? `Isolated in ${worktreeBranch}` : 'Starting worker...',
+                toolsCount: 0,
+                filesTouched: [],
+                startedAt: Date.now(),
+            };
+            setManagedAgents((prev) => [newRun, ...prev]);
+
+            const applyWorkerEvent = (ev: any) => {
+                if (!ev || typeof ev !== 'object') return;
+                params.onWorkerEvent?.(ev);
+                if (ev.type === 'status') {
+                    updateManagedAgent(subId, (r) => ({ ...r, currentStep: ev.text || r.currentStep }));
+                } else if (ev.type === 'tool_start') {
+                    updateManagedAgent(subId, (r) => ({
+                        ...r,
+                        toolsCount: r.toolsCount + 1,
+                        currentStep: `${ev.label || ev.tool}: ${ev.target || ''}`,
+                    }));
+                } else if (ev.type === 'command_approval' && ev.approval_id) {
+                    const remoteApi = (window.electronAPI || window.api)?.remote;
+                    void remoteApi?.registerApproval({
+                        approvalId: String(ev.approval_id),
+                        runId: subId,
+                        command: String(ev.command || ''),
+                        cwd: ev.cwd,
+                        reason: ev.reason,
+                    });
+                    updateManagedAgent(subId, (r) => ({
+                        ...r,
+                        status: 'needs_approval',
+                        currentStep: `Waiting approval: ${ev.command || 'action'}`,
+                        pendingApproval: {
+                            approvalId: ev.approval_id,
+                            command: ev.command || '',
+                            cwd: ev.cwd,
+                            reason: ev.reason,
+                        },
+                    }));
+                    setManagerBanner({
+                        runId: subId,
+                        text: `Agent "${newRun.title}" needs permission for: ${ev.command || 'command'}`,
+                        needsApproval: true,
+                    });
+                } else if (ev.type === 'file_change' && ev.file) {
+                    const f = ev.file;
+                    const fc: FileChangeRecord = {
+                        filePath: f.file_path,
+                        name: f.name,
+                        relPath: f.rel_path,
+                        isNew: !!f.is_new,
+                        originalContent: f.original_content || '',
+                        newContent: f.new_content || '',
+                        diff: f.diff || '',
+                        added: f.added || 0,
+                        removed: f.removed || 0,
+                        changedLines: f.changed_lines || [],
+                        status: 'pending',
+                    };
+                    updateManagedAgent(subId, (r) => {
+                        const rest = r.filesTouched.filter((x) => !isSamePath(x.filePath, fc.filePath));
+                        return { ...r, filesTouched: [...rest, fc] };
+                    });
+                } else if (ev.type === 'final') {
+                    notifyWorkerDone({ ok: true, summary: ev.summary || 'Completed.' });
+                    updateManagedAgent(subId, (r) => ({
+                        ...r,
+                        status: 'completed',
+                        currentStep: 'Completed',
+                        summary: ev.summary || r.summary || 'Completed.',
+                        pendingApproval: null,
+                        endedAt: Date.now(),
+                    }));
+                    setManagerBanner({
+                        runId: subId,
+                        text: `Parallel agent "${newRun.title}" finished.`,
+                    });
+                } else if (ev.type === 'aborted') {
+                    notifyWorkerDone({ ok: false, aborted: true });
+                    updateManagedAgent(subId, (r) => ({
+                        ...r,
+                        status: 'stopped',
+                        currentStep: 'Stopped by user.',
+                        pendingApproval: null,
+                        endedAt: Date.now(),
+                    }));
+                } else if (ev.type === 'error') {
+                    notifyWorkerDone({ ok: false, error: ev.message || 'Worker failed' });
+                    updateManagedAgent(subId, (r) => ({
+                        ...r,
+                        status: 'failed',
+                        currentStep: ev.message || 'Worker failed',
+                        summary: ev.message || 'Worker failed',
+                        pendingApproval: null,
+                        endedAt: Date.now(),
+                    }));
+                }
+            };
+
+            const cfgSettings = providerSettingsRef.current;
+            const secApi = (window.electronAPI || window.api)?.security;
+            const ctxApi = (window.electronAPI || window.api)?.context;
+            const mcpApi = (window.electronAPI || window.api)?.mcp;
+
+            void (async () => {
+                try {
+                    if (params.engine.startsWith('acp:')) {
+                        const acpBridge = window.electronAPI?.acp || window.api?.acp;
+                        if (!acpBridge?.run) throw new Error('ACP desktop bridge unavailable');
+                        const agentId = params.engine.replace(/^acp:/, '');
+                        const unsub = acpBridge.onEvent((ev: any) => {
+                            if (ev?.runId === subId) applyWorkerEvent(ev);
+                        });
+                        workerCancelMapRef.current.set(subId, () => {
+                            void acpBridge.cancel(subId);
+                        });
+                        try {
+                            await acpBridge.run({
+                                runId: subId,
+                                agentId,
+                                instruction: params.instruction,
+                                workspaceRoot: workerRoot || null,
+                            });
+                        } finally {
+                            unsub();
+                            workerCancelMapRef.current.delete(subId);
+                        }
+                        return;
+                    }
+
+                    const ocBridge = window.electronAPI?.opencode || window.api?.opencode;
+                    if (params.engine === 'opencode' && ocBridge?.run) {
+                        const unsub = ocBridge.onEvent((ev: any) => {
+                            if (ev?.runId === subId) applyWorkerEvent(ev);
+                        });
+                        workerCancelMapRef.current.set(subId, () => {
+                            void ocBridge.abort?.(subId);
+                        });
+                        try {
+                            await ocBridge.run({
+                                runId: subId,
+                                instruction: params.instruction,
+                                modelName: params.model,
+                                workspaceRoot: workerRoot || null,
+                                providerSettings: cfgSettings,
+                            });
+                        } finally {
+                            unsub();
+                            workerCancelMapRef.current.delete(subId);
+                        }
+                        return;
+                    }
+
+                    // Classic HTTP streaming worker
+                    const controller = new AbortController();
+                    workerCancelMapRef.current.set(subId, () => controller.abort());
+                    const classicOverrides = resolveClassicProviderOverrides(params.model, cfgSettings);
+                    const [ctxBuilt, mcpList, pol, trusted] = await Promise.all([
+                        ctxApi?.buildPrompt ? ctxApi.buildPrompt({ workspaceRoot: workerRoot || null }).catch(() => null) : Promise.resolve(null),
+                        mcpApi?.listServers ? mcpApi.listServers(workerRoot || null).catch(() => []) : Promise.resolve([]),
+                        secApi?.getPolicy ? secApi.getPolicy().catch(() => null) : Promise.resolve(null),
+                        secApi?.isWorkspaceTrusted ? secApi.isWorkspaceTrusted(workerRoot || null).catch(() => true) : Promise.resolve(true),
+                    ]);
+
+                    const res = await fetch('http://localhost:8000/api/coding/run-stream', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        signal: controller.signal,
+                        body: JSON.stringify({
+                            instruction: params.instruction,
+                            model_name: classicOverrides.model_name,
+                            provider: classicOverrides.provider,
+                            api_key: classicOverrides.api_key,
+                            base_url: classicOverrides.base_url,
+                            workspace_root: workerRoot || undefined,
+                            ask_before_editing: false,
+                            auto_approve_commands: false,
+                            context_instructions: ctxBuilt?.promptBlock || undefined,
+                            mcp_servers: Array.isArray(mcpList) ? mcpList.filter((s) => s.enabled) : [],
+                            security_policy: pol ? { ...pol, workspaceTrusted: trusted } : undefined,
+                        }),
+                    });
+                    if (!res.ok || !res.body) {
+                        throw new Error(`HTTP ${res.status}`);
+                    }
+                    const reader = res.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buf = '';
+                    while (true) {
+                        const { value, done } = await reader.read();
+                        if (done) break;
+                        buf += decoder.decode(value, { stream: true });
+                        const lines = buf.split('\n');
+                        buf = lines.pop() || '';
+                        for (const ln of lines) {
+                            if (!ln.trim()) continue;
+                            try {
+                                applyWorkerEvent(JSON.parse(ln));
+                            } catch {}
+                        }
+                    }
+                } catch (err: any) {
+                    if (err?.name === 'AbortError') {
+                        notifyWorkerDone({ ok: false, aborted: true });
+                        updateManagedAgent(subId, (r) => ({ ...r, status: 'stopped', endedAt: Date.now() }));
+                    } else {
+                        notifyWorkerDone({ ok: false, error: err?.message || 'Worker failed' });
+                        updateManagedAgent(subId, (r) => ({
+                            ...r,
+                            status: 'failed',
+                            currentStep: err?.message || 'Worker failed',
+                            endedAt: Date.now(),
+                        }));
+                    }
+                } finally {
+                    workerCancelMapRef.current.delete(subId);
+                    notifyWorkerDone({ ok: true, summary: 'Completed.' });
+                }
+            })();
+        },
+        [rootPath, activeSessionId, updateManagedAgent, resolveClassicProviderOverrides]
+    );
+
+    useEffect(() => {
+        const schedApi = (window.electronAPI || window.api)?.scheduler;
+        if (!schedApi?.onEvent) return;
+        return schedApi.onEvent((ev: any) => {
+            if (ev?.type === 'scheduler:run_finished') {
+                if (ev.record?.artifactId) {
+                    void refreshArtifacts();
+                }
+                if (ev.notifyFailure) {
+                    setSchedulerAlert({
+                        taskId: String(ev.taskId || ''),
+                        text: `Scheduled task "${ev.name || 'Task'}" failed: ${ev.record?.error || ev.record?.summary || 'error'}`,
+                    });
+                }
+            } else if (ev?.type === 'scheduler:trigger_agent' && ev.task?.prompt) {
+                void handleSpawnParallelSubagent({
+                    instruction: String(ev.task.prompt),
+                    useWorktree: false,
+                    engine: (ev.task.engine || 'auto') as AgentEngineMode,
+                    model: String(ev.task.model || 'auto'),
+                });
+            }
+        });
+    }, [handleSpawnParallelSubagent, refreshArtifacts]);
+
+    useEffect(() => {
+        if (testRunning || !testRunSummary) return;
+        const sig = `${testRunSummary.passed}:${testRunSummary.failed}:${testRunSummary.skipped}:${testRunSummary.durationMs}`;
+        if (!sig || lastRecordedTestRunRef.current === sig) return;
+        lastRecordedTestRunRef.current = sig;
+        const artApi = (window.electronAPI || window.api)?.artifacts;
+        if (!artApi?.create) return;
+        const header = [
+            `# Test Run Summary`,
+            `- Passed: ${testRunSummary.passed}`,
+            `- Failed: ${testRunSummary.failed}`,
+            `- Skipped: ${testRunSummary.skipped}`,
+            `- Duration: ${(testRunSummary.durationMs / 1000).toFixed(2)}s`,
+            '',
+            '## Output Log',
+            testOutputLogs.slice(-160).join(''),
+        ].join('\n');
+        void artApi
+            .create({
+                sessionId: activeSessionId || 'default',
+                workspaceRoot: rootPath || null,
+                kind: 'test_result',
+                title: `Tests: ${testRunSummary.passed} passed, ${testRunSummary.failed} failed`,
+                content: header,
+                metadata: { ...testRunSummary },
+            })
+            .then(() => refreshArtifacts())
+            .catch(() => {});
+    }, [testRunning, testRunSummary, testOutputLogs, rootPath, activeSessionId, refreshArtifacts]);
+
+    const pickExecutionEngine = useCallback(
+        (modelId: string, instruction?: string): 'opencode' | 'classic' | 'acp' => {
+            const preferred = agentEngineRef.current;
+            if (preferred.startsWith('acp:')) return 'acp';
+            if (preferred === 'classic') return 'classic';
+            const ocBridge = window.electronAPI?.opencode || window.api?.opencode;
+            if (!ocBridge?.run) return 'classic';
+            if (preferred === 'opencode') return 'opencode';
+
+            // Direct "run the project" requests use Shilpi Classic's fast terminal/server runner in Hybrid mode
+            if (
+                instruction &&
+                /^\s*(?:please\s+)?(?:run|execute|start|launch)(?:\s+(?:the|this|my|current))?\s*(?:project|app|server|script|code|program|file|it)?[.!?]*\s*$/i.test(
+                    instruction
+                )
+            ) {
+                return 'classic';
+            }
+
+            const low = (modelId || '').toLowerCase();
+            if (
+                low.startsWith('huggingface_local:') ||
+                low.startsWith('huggingface_local/') ||
+                low.startsWith('llamacpp:') ||
+                low.startsWith('llamacpp_local:')
+            ) {
+                return 'classic';
+            }
+            const matchedModel = discoveredModels.find((m) => (m.id || '').toLowerCase() === low);
+            if (matchedModel?.tools === false || /(deepseek-coder|llava)/.test(low)) {
+                return 'classic';
+            }
+            // Compact local models (<=4B) route to Shilpi Hook (tuned for small-model recovery)
+            if (/(^|[:/-])(phi3|1\.5b|3b|3\.8b|2b|0\.5b|mini|tiny)/.test(low)) {
+                return 'classic';
+            }
+
+            const cfg = providerSettingsRef.current;
+            const customPrefixes = (cfg.customProviders || []).filter((cp) => cp?.enabled && cp.id);
+            const matchedCustom = customPrefixes.find(
+                (cp) => low.startsWith(`${cp.id.toLowerCase()}:`) || low.startsWith(`${cp.id.toLowerCase()}/`)
+            );
+            if (matchedCustom) {
+                if (matchedCustom.driver === 'huggingface_local' || matchedCustom.driver === 'llamacpp') {
+                    return 'classic';
+                }
+                return 'opencode';
+            }
+
+            const isCloudOrCustom =
+                low.startsWith('anthropic/') ||
+                low.startsWith('anthropic:') ||
+                low.startsWith('openai/') ||
+                low.startsWith('openai:') ||
+                low.startsWith('google/') ||
+                low.startsWith('gemini') ||
+                low.startsWith('openrouter/') ||
+                low.startsWith('deepseek/') ||
+                low.startsWith('groq/') ||
+                low.startsWith('huggingface_api:') ||
+                low.startsWith('huggingface_api/') ||
+                low.startsWith('lm_studio:') ||
+                low.startsWith('lm_studio/') ||
+                low.startsWith('local_custom/') ||
+                low.startsWith('custom:') ||
+                low.startsWith('claude-') ||
+                low.startsWith('gpt-') ||
+                low.startsWith('o4-');
+            if (isCloudOrCustom) return 'opencode';
+
+            if (!rootPath) {
+                return cfg.customServerUrl ? 'opencode' : 'classic';
+            }
+            if (low === 'auto') {
+                const hasCloudOrCustom = Boolean(
+                    cfg.anthropicKey ||
+                        cfg.openaiKey ||
+                        cfg.geminiKey ||
+                        cfg.openrouterKey ||
+                        cfg.deepseekKey ||
+                        cfg.groqKey ||
+                        cfg.huggingfaceKey ||
+                        cfg.customServerUrl ||
+                        customPrefixes.length > 0
+                );
+                if (hasCloudOrCustom) return 'opencode';
+                const hasLargeLocal = discoveredModels.some(
+                    (m) =>
+                        m.id !== 'auto' &&
+                        m.available !== false &&
+                        !m.heavy &&
+                        m.tools !== false &&
+                        !/(phi3|1\.5b|3b|3\.8b|mini|tiny|deepseek-coder|llava)/i.test(m.id)
+                );
+                return hasLargeLocal ? 'opencode' : 'classic';
+            }
+            return 'opencode';
+        },
+        [rootPath, discoveredModels]
+    );
+
     const handleExecuteAgentPrompt = async (
         promptText: string,
         options?: {
@@ -4876,10 +7322,13 @@ USER REQUEST: ${originalMessage}`,
             images?: ImageAttachment[];
             contextFiles?: ContextFileAttachment[];
             modelOverride?: string;
+            bypassPlanGate?: boolean;
         }
     ) => {
         if (!promptText.trim() && !(options?.images?.length) && !(options?.contextFiles?.length)) return;
 
+        void (window.electronAPI || window.api)?.browser?.clearStopLock?.();
+        const isPlanRun = planningModeRef.current === 'plan' && !options?.bypassPlanGate;
         const runId = ++activeRunIdRef.current;
         const baseTimeline = options?.baseTimeline ?? timeline;
         const now = Date.now();
@@ -4948,134 +7397,280 @@ USER REQUEST: ${originalMessage}`,
                     low.includes('execution and integrity') ||
                     low.includes('kept your existing code untouched') ||
                     low.includes("i'm sorry, but i can't assist") ||
-                    low.includes('could not generate valid file edits')
+                    low.includes('could not generate valid file edits') ||
+                    low.includes('active file in editor:') ||
+                    low.includes('recent conversation context:') ||
+                    low.includes('user request:')
                 );
             });
 
         const sourceFiles = options?.openFilesOverride ?? projectOpenFiles;
         const scopedFiles = sourceFiles.filter((f) => !f.isDiff && !f.isBinary);
+        const chosenModel = options?.modelOverride || selectedLlmModelRef.current || selectedLlmModel;
+        const cfgSettings = providerSettingsRef.current;
+        const ocBridge = window.electronAPI?.opencode || window.api?.opencode;
+        const initialEngine = pickExecutionEngine(chosenModel, promptText);
 
-        try {
-            const controller = new AbortController();
-            abortControllerRef.current = controller;
+        let receivedFinal = false;
+        let streamedTasks: any[] = [];
+        let streamedToolsCount = 0;
+        const streamedFilesMap = new Map<string, FileChangeRecord>();
 
-            const response = await fetch('http://localhost:8000/api/coding/run-stream', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                signal: controller.signal,
-                body: JSON.stringify({
-                    instruction: promptText,
-                    model_name: options?.modelOverride || selectedLlmModelRef.current || selectedLlmModel,
-                    workspace_root: rootPath || undefined,
-                    active_file: effectiveActiveFile || undefined,
-                    open_files: scopedFiles.map((f) => ({
-                        path: f.path,
-                        content: f.content,
-                        language: f.language,
-                    })),
-                    images: (options?.images || []).map((img) => ({
-                        name: img.name,
-                        mime_type: img.mimeType,
-                        data_base64: img.dataBase64,
-                    })),
-                    context_files: (options?.contextFiles || []).map((cf) => ({
-                        path: cf.path,
-                        name: cf.name,
-                        content: cf.content,
-                        language: cf.language,
-                    })),
-                    history: historyForApi,
-                    ask_before_editing: askBeforeEditing,
-                    auto_approve_commands: autoApproveCommands,
-                }),
-            });
+        const persistTurnArtifacts = async (
+            summaryText: string,
+            effFiles: FileChangeRecord[],
+            effTasks: any[],
+            verificationNotes?: string[]
+        ) => {
+            const artApi = (window.electronAPI || window.api)?.artifacts;
+            if (!artApi?.create) return;
+            const sessId = activeSessionId || 'default';
+            const createdIds: string[] = [];
+            let createdPlanId: string | undefined;
 
-            if (!response.ok || !response.body) {
-                const errText = await response.text().catch(() => '');
-                throw new Error(errText || `Server responded with ${response.status}`);
+            try {
+                const { planText, hasExplicitBlock } = extractPlanBlock(summaryText);
+                if (isPlanRun || hasExplicitBlock) {
+                    const planTitle =
+                        (promptText.trim().split(/\r?\n/)[0] || 'Implementation Plan').slice(0, 72) ||
+                        'Implementation Plan';
+                    const planArt = await artApi.create({
+                        sessionId: sessId,
+                        workspaceRoot: rootPath || null,
+                        kind: 'plan',
+                        title: `Plan: ${planTitle}`,
+                        content: planText || summaryText || 'Implementation plan drafted.',
+                        status: 'pending_review',
+                        metadata: { originalPrompt: promptText },
+                        turnId,
+                    });
+                    if (planArt?.id) {
+                        createdPlanId = planArt.id;
+                        createdIds.push(planArt.id);
+                    }
+                }
+
+                if (effTasks.length > 0) {
+                    const taskMd = effTasks
+                        .map((st: any, idx: number) => {
+                            const doneMark = st?.status === 'completed' ? 'x' : ' ';
+                            return `- [${doneMark}] ${st?.title || `Step ${idx + 1}`}`;
+                        })
+                        .join('\n');
+                    const taskArt = await artApi.create({
+                        sessionId: sessId,
+                        workspaceRoot: rootPath || null,
+                        kind: 'task_list',
+                        title: `Tasks (${effTasks.length})`,
+                        content: `# Execution Tasks\n\n${taskMd}`,
+                        metadata: { tasks: effTasks },
+                        turnId,
+                    });
+                    if (taskArt?.id) createdIds.push(taskArt.id);
+                }
+
+                if (effFiles.length > 0) {
+                    const diffArt = await artApi.create({
+                        sessionId: sessId,
+                        workspaceRoot: rootPath || null,
+                        kind: 'diff',
+                        title: `Diff (${effFiles.length} file${effFiles.length === 1 ? '' : 's'})`,
+                        content: effFiles.map((f) => `# ${f.relPath || f.filePath}\n${f.diff}`).join('\n\n'),
+                        diffFiles: effFiles.map((f) => ({
+                            filePath: f.filePath,
+                            relPath: f.relPath,
+                            isNew: f.isNew,
+                            added: f.added,
+                            removed: f.removed,
+                            diff: f.diff || '',
+                        })),
+                        turnId,
+                    });
+                    if (diffArt?.id) createdIds.push(diffArt.id);
+
+                    const walkLines = [
+                        `# Walkthrough`,
+                        '',
+                        summaryText,
+                        '',
+                        `## Files Changed (${effFiles.length})`,
+                        ...effFiles.map((f) => `- \`${f.relPath || f.name}\` (+${f.added} / -${f.removed})`),
+                    ];
+                    if (verificationNotes && verificationNotes.length > 0) {
+                        walkLines.push('', '## Verification', ...verificationNotes.map((v) => `- ${v}`));
+                    }
+                    const walkArt = await artApi.create({
+                        sessionId: sessId,
+                        workspaceRoot: rootPath || null,
+                        kind: 'walkthrough',
+                        title: `Walkthrough: ${effFiles[0]?.name || 'Changes'}`,
+                        content: walkLines.join('\n'),
+                        turnId,
+                    });
+                    if (walkArt?.id) createdIds.push(walkArt.id);
+                } else if (!isPlanRun && (streamedToolsCount > 0 || summaryText.length >= 160)) {
+                    const walkArt = await artApi.create({
+                        sessionId: sessId,
+                        workspaceRoot: rootPath || null,
+                        kind: 'walkthrough',
+                        title: `Walkthrough: ${(promptText.trim().split(/\r?\n/)[0] || 'Turn Summary').slice(0, 64)}`,
+                        content: summaryText,
+                        turnId,
+                    });
+                    if (walkArt?.id) createdIds.push(walkArt.id);
+                }
+
+                if (options?.images && options.images.length > 0) {
+                    for (const img of options.images.slice(0, 3)) {
+                        const mediaUrl =
+                            img.previewUrl || `data:${img.mimeType || 'image/png'};base64,${img.dataBase64}`;
+                        const imgArt = await artApi.create({
+                            sessionId: sessId,
+                            workspaceRoot: rootPath || null,
+                            kind: 'screenshot',
+                            title: img.name || 'Session Screenshot',
+                            content: `Attached image context for prompt: ${promptText.slice(0, 240)}`,
+                            mediaUrl,
+                            turnId,
+                        });
+                        if (imgArt?.id) createdIds.push(imgArt.id);
+                    }
+                }
+
+                if (createdIds.length > 0) {
+                    setTimeline((prev) =>
+                        prev.map((t) =>
+                            t.id === turnId
+                                ? {
+                                    ...t,
+                                    ...(createdPlanId ? { planArtifactId: createdPlanId } : {}),
+                                    artifactIds: Array.from(new Set([...(t.artifactIds || []), ...createdIds])),
+                                }
+                                : t
+                        )
+                    );
+                    await refreshArtifacts();
+                    if (createdPlanId) {
+                        setActiveArtifactId(createdPlanId);
+                        setShowArtifactViewer(true);
+                    }
+                }
+            } catch {
+                // Non-fatal artifact persistence failure
             }
+        };
 
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
-            let receivedFinal = false;
-
-            const processEvent = (ev: any) => {
-                if (!ev || typeof ev !== 'object') return;
-                if (ev.type === 'status') {
-                    setEditorStage(ev.phase === 'editing' ? 'generating_patch' : 'planning');
-                    updateTurn((t) => ({ ...t, currentActivity: ev.text || t.currentActivity }));
-                } else if (ev.type === 'thought') {
-                    updateTurn((t) => ({
+        const processEvent = (ev: any) => {
+            if (!ev || typeof ev !== 'object') return;
+            if (ev.type === 'status') {
+                setEditorStage(ev.phase === 'editing' ? 'generating_patch' : 'planning');
+                updateTurn((t) => ({ ...t, currentActivity: ev.text || ev.message || t.currentActivity }));
+            } else if (ev.type === 'thought') {
+                const thoughtChunk = ev.text || ev.content || '';
+                if (!thoughtChunk) return;
+                updateTurn((t) => ({
+                    ...t,
+                    thoughtText: t.thoughtText ? `${t.thoughtText}\n${thoughtChunk}` : thoughtChunk,
+                    thinkingMs: (t.thinkingMs || 0) + (ev.duration_ms || 0),
+                }));
+            } else if (ev.type === 'task_update' && Array.isArray(ev.tasks)) {
+                streamedTasks = ev.tasks;
+                updateTurn((t) => ({ ...t, steps: ev.tasks }));
+            } else if (ev.type === 'tool_start') {
+                streamedToolsCount += 1;
+                const item: ToolCallItem = {
+                    id: ev.id,
+                    tool: ev.tool,
+                    label: ev.label || ev.tool,
+                    target: ev.target || '',
+                    status: 'running',
+                    startedAt: Date.now(),
+                };
+                updateTurn((t) => ({ ...t, tools: [...(t.tools || []), item] }));
+            } else if (ev.type === 'tool_done') {
+                const finishedAt = Date.now();
+                updateTurn((t) => {
+                    const existing = t.tools || [];
+                    const found = existing.some((x) => x.id === ev.id);
+                    const nextTools = found
+                        ? existing.map((x) =>
+                            x.id === ev.id
+                                ? {
+                                    ...x,
+                                    status: ev.status || 'done',
+                                    added: ev.added ?? x.added,
+                                    removed: ev.removed ?? x.removed,
+                                    detail: ev.detail ?? x.detail,
+                                    durationMs: typeof ev.duration_ms === 'number'
+                                        ? ev.duration_ms
+                                        : x.startedAt
+                                        ? Math.max(1, finishedAt - x.startedAt)
+                                        : x.durationMs,
+                                }
+                                : x
+                        )
+                        : [...existing, {
+                            id: ev.id,
+                            tool: ev.tool,
+                            label: ev.label || ev.tool,
+                            target: ev.target || '',
+                            status: ev.status || 'done',
+                            durationMs: typeof ev.duration_ms === 'number' ? ev.duration_ms : undefined,
+                            added: ev.added,
+                            removed: ev.removed,
+                            detail: ev.detail,
+                        }];
+                    return { ...t, tools: nextTools };
+                });
+            } else if (ev.type === 'terminal_cmd') {
+                setTerminalOpen(true);
+                window.dispatchEvent(new CustomEvent('shilpi:terminal-run', { detail: ev }));
+            } else if (ev.type === 'command_approval' && ev.approval_id) {
+                setPendingCommandApproval({
+                    approvalId: ev.approval_id,
+                    command: ev.command || '',
+                    cwd: ev.cwd,
+                    reason: ev.reason,
+                    isScratch: !!ev.is_scratch,
+                });
+                updateTurn((t) => ({
+                    ...t,
+                    currentActivity: 'Waiting for terminal permission...',
+                }));
+            } else if (ev.type === 'file_change' && ev.file) {
+                const f = ev.file;
+                const fc: FileChangeRecord = {
+                    filePath: f.file_path,
+                    name: f.name,
+                    relPath: f.rel_path,
+                    isNew: !!f.is_new,
+                    originalContent: f.original_content || '',
+                    newContent: f.new_content || '',
+                    diff: f.diff || '',
+                    added: f.added || 0,
+                    removed: f.removed || 0,
+                    changedLines: f.changed_lines || [],
+                    status: 'pending',
+                };
+                recordTurnSnapshot(fc);
+                streamedFilesMap.set(fc.filePath.replace(/\\/g, '/').toLowerCase(), fc);
+                applyFileChangeToEditor(fc);
+                updateTurn((t) => {
+                    const existing = t.fileChanges || [];
+                    const idx = existing.findIndex((x) => isSamePath(x.filePath, fc.filePath));
+                    const nextFiles = idx >= 0 ? existing.map((x, i) => (i === idx ? fc : x)) : [...existing, fc];
+                    return {
                         ...t,
-                        thoughtText: t.thoughtText ? `${t.thoughtText}\n${ev.text}` : ev.text,
-                        thinkingMs: (t.thinkingMs || 0) + (ev.duration_ms || 0),
-                    }));
-                } else if (ev.type === 'task_update' && Array.isArray(ev.tasks)) {
-                    updateTurn((t) => ({ ...t, steps: ev.tasks }));
-                } else if (ev.type === 'tool_start') {
-                    const item: ToolCallItem = {
-                        id: ev.id,
-                        tool: ev.tool,
-                        label: ev.label || ev.tool,
-                        target: ev.target || '',
-                        status: 'running',
-                        startedAt: Date.now(),
+                        fileChanges: nextFiles,
+                        preTurnFiles: Array.from(turnPreFiles.values()),
+                        totalAdded: nextFiles.reduce((a, b) => a + b.added, 0),
+                        totalRemoved: nextFiles.reduce((a, b) => a + b.removed, 0),
                     };
-                    updateTurn((t) => ({ ...t, tools: [...(t.tools || []), item] }));
-                } else if (ev.type === 'tool_done') {
-                    const finishedAt = Date.now();
-                    updateTurn((t) => {
-                        const existing = t.tools || [];
-                        const found = existing.some((x) => x.id === ev.id);
-                        const nextTools = found
-                            ? existing.map((x) =>
-                                x.id === ev.id
-                                    ? {
-                                        ...x,
-                                        status: ev.status || 'done',
-                                        added: ev.added ?? x.added,
-                                        removed: ev.removed ?? x.removed,
-                                        detail: ev.detail ?? x.detail,
-                                        durationMs: typeof ev.duration_ms === 'number'
-                                            ? ev.duration_ms
-                                            : x.startedAt
-                                            ? Math.max(1, finishedAt - x.startedAt)
-                                            : x.durationMs,
-                                    }
-                                    : x
-                            )
-                            : [...existing, {
-                                id: ev.id,
-                                tool: ev.tool,
-                                label: ev.label || ev.tool,
-                                target: ev.target || '',
-                                status: ev.status || 'done',
-                                durationMs: typeof ev.duration_ms === 'number' ? ev.duration_ms : undefined,
-                                added: ev.added,
-                                removed: ev.removed,
-                                detail: ev.detail,
-                            }];
-                        return { ...t, tools: nextTools };
-                    });
-                } else if (ev.type === 'terminal_cmd') {
-                    setTerminalOpen(true);
-                    window.dispatchEvent(new CustomEvent('shilpi:terminal-run', { detail: ev }));
-                } else if (ev.type === 'command_approval' && ev.approval_id) {
-                    setPendingCommandApproval({
-                        approvalId: ev.approval_id,
-                        command: ev.command || '',
-                        cwd: ev.cwd,
-                        reason: ev.reason,
-                        isScratch: !!ev.is_scratch,
-                    });
-                    updateTurn((t) => ({
-                        ...t,
-                        currentActivity: 'Waiting for terminal permission...',
-                    }));
-                } else if (ev.type === 'file_change' && ev.file) {
-                    const f = ev.file;
-                    const fc: FileChangeRecord = {
+                });
+            } else if (ev.type === 'final') {
+                receivedFinal = true;
+                const finalFiles: FileChangeRecord[] = Array.isArray(ev.files_changed)
+                    ? ev.files_changed.map((f: any) => ({
                         filePath: f.file_path,
                         name: f.name,
                         relPath: f.rel_path,
@@ -5086,117 +7681,427 @@ USER REQUEST: ${originalMessage}`,
                         added: f.added || 0,
                         removed: f.removed || 0,
                         changedLines: f.changed_lines || [],
-                        status: 'pending',
-                    };
+                        status: 'pending' as const,
+                    }))
+                    : [];
+                finalFiles.forEach((fc) => {
                     recordTurnSnapshot(fc);
                     applyFileChangeToEditor(fc);
-                    updateTurn((t) => {
-                        const existing = t.fileChanges || [];
-                        const idx = existing.findIndex((x) => isSamePath(x.filePath, fc.filePath));
-                        const nextFiles = idx >= 0 ? existing.map((x, i) => (i === idx ? fc : x)) : [...existing, fc];
-                        return {
-                            ...t,
-                            fileChanges: nextFiles,
-                            preTurnFiles: Array.from(turnPreFiles.values()),
-                            totalAdded: nextFiles.reduce((a, b) => a + b.added, 0),
-                            totalRemoved: nextFiles.reduce((a, b) => a + b.removed, 0),
-                        };
-                    });
-                } else if (ev.type === 'final') {
-                    receivedFinal = true;
-                    const finalFiles: FileChangeRecord[] = Array.isArray(ev.files_changed)
-                        ? ev.files_changed.map((f: any) => ({
-                            filePath: f.file_path,
-                            name: f.name,
-                            relPath: f.rel_path,
-                            isNew: !!f.is_new,
-                            originalContent: f.original_content || '',
-                            newContent: f.new_content || '',
-                            diff: f.diff || '',
-                            added: f.added || 0,
-                            removed: f.removed || 0,
-                            changedLines: f.changed_lines || [],
-                            status: 'pending' as const,
-                        }))
-                        : [];
-                    finalFiles.forEach((fc) => {
-                        recordTurnSnapshot(fc);
-                        applyFileChangeToEditor(fc);
-                    });
-                    updateTurn((t) => ({
-                        ...t,
-                        isWorking: false,
-                        currentActivity: undefined,
-                        summary: ev.summary || t.summary || 'Completed.',
-                        steps: Array.isArray(ev.tasks) ? ev.tasks : t.steps,
-                        fileChanges: finalFiles.length > 0 ? finalFiles : (t.fileChanges || []),
-                        preTurnFiles: Array.from(turnPreFiles.values()),
-                        totalAdded: ev.total_added ?? t.totalAdded ?? 0,
-                        totalRemoved: ev.total_removed ?? t.totalRemoved ?? 0,
-                        thinkingMs: ev.duration_ms ?? t.thinkingMs,
-                        thoughtText: ev.thought_text || t.thoughtText,
-                        modelUsed: ev.model_used || t.modelUsed,
-                    }));
-                    if (activeRunIdRef.current === runId) setEditorStage('idle');
-                } else if (ev.type === 'error') {
-                    receivedFinal = true;
-                    if (activeRunIdRef.current !== runId) return;
-                    updateTurn((t) => ({ ...t, isWorking: false, currentActivity: undefined }));
-                    setTimeline((prev) => [
-                        ...prev,
-                        {
-                            id: `${Date.now()}-err`,
-                            role: 'error',
-                            timestamp: Date.now(),
-                            errorDetails: {
-                                code: ev.code || 500,
-                                title: ev.title || 'Coding hook error',
-                                message: ev.message || 'Model execution failed.',
-                                suggestedModel: ev.suggested_model || 'phi3:mini',
-                                raw: ev.message,
-                            },
-                        },
-                    ]);
-                    setEditorStage('error');
-                    void refreshCodingModels();
-                }
-            };
-
-            while (true) {
-                if (activeRunIdRef.current !== runId) break;
-                const { value, done } = await reader.read();
-                if (done) break;
-                if (activeRunIdRef.current !== runId) break;
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split('\n');
-                buffer = lines.pop() || '';
-                for (const rawLine of lines) {
-                    const trimmed = rawLine.trim();
-                    if (!trimmed) continue;
-                    try {
-                        processEvent(JSON.parse(trimmed));
-                    } catch {
-                        // ignore partial line
-                    }
-                }
-            }
-            if (activeRunIdRef.current === runId && buffer.trim()) {
-                try {
-                    processEvent(JSON.parse(buffer.trim()));
-                } catch {}
-            }
-            if (activeRunIdRef.current === runId && !receivedFinal) {
-                updateTurn((t) => ({ ...t, isWorking: false, currentActivity: undefined }));
-            }
-        } catch (err: any) {
-            if (activeRunIdRef.current !== runId) return;
-            if (err.name === 'AbortError') {
+                });
                 updateTurn((t) => ({
                     ...t,
                     isWorking: false,
                     currentActivity: undefined,
-                    summary: t.summary || 'Stopped by user.',
+                    summary: ev.summary || t.summary || 'Completed.',
+                    steps: Array.isArray(ev.tasks) ? ev.tasks : t.steps,
+                    fileChanges: finalFiles.length > 0 ? finalFiles : (t.fileChanges || []),
+                    preTurnFiles: Array.from(turnPreFiles.values()),
+                    totalAdded: ev.total_added ?? t.totalAdded ?? 0,
+                    totalRemoved: ev.total_removed ?? t.totalRemoved ?? 0,
+                    thinkingMs: ev.duration_ms ?? t.thinkingMs,
+                    thoughtText: ev.thought_text || t.thoughtText,
+                    modelUsed: ev.model_used || t.modelUsed,
                 }));
+                if (activeRunIdRef.current === runId) setEditorStage('idle');
+                const effFiles = finalFiles.length > 0 ? finalFiles : Array.from(streamedFilesMap.values());
+                const effTasks = Array.isArray(ev.tasks) && ev.tasks.length > 0 ? ev.tasks : streamedTasks;
+                void persistTurnArtifacts(
+                    String(ev.summary || 'Completed.'),
+                    effFiles,
+                    effTasks,
+                    Array.isArray(ev.verification_notes) ? ev.verification_notes : undefined
+                );
+            } else if (ev.type === 'aborted') {
+                receivedFinal = true;
+                if (activeRunIdRef.current !== runId) return;
+                updateTurn((t) =>
+                    haltTurnProgress(t, {
+                        outcome: 'stopped',
+                        summary: ev.text || t.summary || 'Stopped by user.',
+                    })
+                );
+                setEditorStage('idle');
+            } else if (ev.type === 'error') {
+                receivedFinal = true;
+                if (activeRunIdRef.current !== runId) return;
+                const errMessage = ev.message || 'Model execution failed.';
+                const suggestedModel = pickFallbackSuggestion(
+                    discoveredModels,
+                    chosenModel,
+                    errMessage,
+                    ev.suggested_model
+                );
+                updateTurn((t) => haltTurnProgress(t, { outcome: 'failed' }));
+                setTimeline((prev) => [
+                    ...prev,
+                    {
+                        id: `${Date.now()}-err`,
+                        role: 'error',
+                        timestamp: Date.now(),
+                        errorDetails: {
+                            code: ev.code || 500,
+                            title: ev.title || 'Coding hook error',
+                            message: errMessage,
+                            suggestedModel,
+                            raw: ev.message,
+                        },
+                    },
+                ]);
+                setEditorStage('error');
+                void refreshCodingModels();
+            } else if (ev.type === 'knowledge_learned' && ev.content) {
+                const ctxApi = (window.electronAPI || window.api)?.context;
+                if (ctxApi?.upsertKnowledge) {
+                    void ctxApi.upsertKnowledge({
+                        workspaceRoot: rootPath || null,
+                        topic: String(ev.topic || 'Workspace Insight'),
+                        category: String(ev.category || 'general'),
+                        content: String(ev.content),
+                        source: 'agent',
+                        enabled: true,
+                    });
+                }
+            }
+        };
+
+        try {
+            // Phase B: Resolve /slash commands & @mentions before execution
+            const mentionTokens = parseMentionTokens(promptText);
+            const trimmedPrompt = promptText.trim();
+            const needsDiff =
+                mentionTokens.some((t) => t.kind === 'diff') ||
+                trimmedPrompt.toLowerCase().startsWith('/commit');
+            let resolvedDiff = '';
+            if (needsDiff && rootPath && api?.git?.diff && gitDiffFiles.length > 0) {
+                const diffs: string[] = [];
+                for (const fp of gitDiffFiles.slice(0, 5)) {
+                    try {
+                        const d = await api.git.diff({ rootPath, filePath: fp, staged: false });
+                        if (d?.diff) diffs.push(d.diff.slice(0, 4000));
+                    } catch {}
+                }
+                resolvedDiff = diffs.join('\n\n');
+            }
+
+            const symbolDetailsByName: Record<string, string> = {};
+            for (const tok of mentionTokens) {
+                if (tok.kind !== 'symbol') continue;
+                const esc = tok.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const defRe = new RegExp(`(?:function|class|interface|type|enum|def|const)\\s+${esc}\\b`);
+                for (const sf of scopedFiles) {
+                    const lines = (sf.content || '').split('\n');
+                    const idx = lines.findIndex((ln) => defRe.test(ln));
+                    if (idx >= 0) {
+                        const slice = lines.slice(Math.max(0, idx - 2), Math.min(lines.length, idx + 14)).join('\n');
+                        symbolDetailsByName[tok.value] = `${sf.path}:${idx + 1}\n\`\`\`\n${slice}\n\`\`\``;
+                        break;
+                    }
+                }
+            }
+
+            const formattedProblems = problems
+                .slice(0, 40)
+                .map((p) => `[${p.severity.toUpperCase()}] ${p.filePath}:${p.startLineNumber} - ${p.message}`)
+                .join('\n');
+
+            const activeOpenContent = scopedFiles.find((f) => isSamePath(f.path, effectiveActiveFile))?.content;
+            const skillSlashCommands = (contextSkills || [])
+                .filter((s) => s.enabled)
+                .map((s) => ({
+                    command: `/${s.name}`,
+                    label: s.name,
+                    description: `[Skill] ${s.description}`,
+                    icon: 'BookOpen',
+                    promptTemplate: `Follow the "${s.name}" skill instructions (${s.filePath}):\n\n${s.instructions}`,
+                    category: 'general' as const,
+                }));
+            const resolvedComposer = resolveComposerPrompt(promptText, {
+                selection: editorSelectionText || undefined,
+                selectionFilePath: effectiveActiveFile || undefined,
+                selectionLineRange: editorSelectionRange,
+                activeFilePath: effectiveActiveFile || undefined,
+                activeFileContent: activeOpenContent,
+                problems: formattedProblems || undefined,
+                diff: resolvedDiff || undefined,
+                terminalOutput: terminalLastOutput || undefined,
+                slashCommands: [...getAllSlashCommands(loadSavedPrompts()), ...skillSlashCommands],
+                symbolDetailsByName,
+            });
+            const baseResolvedInstruction = resolvedComposer.resolvedPrompt || promptText;
+            const finalInstruction = isPlanRun
+                ? `[PLANNING MODE ACTIVE — READ & PLAN ONLY]\n` +
+                  `Inspect relevant workspace files first, make ZERO edits to disk, and run NO mutating commands.\n` +
+                  `Produce a clear implementation plan wrapped in <implementation_plan>...</implementation_plan> with headings:\n` +
+                  `### Objective\n### Files to Modify\n### New Files\n### Step-by-Step Plan\n### Verification Plan\n### Risks & Rollback\n\n` +
+                  `User Request:\n${baseResolvedInstruction}`
+                : baseResolvedInstruction;
+
+            const mergedContextFiles: ContextFileAttachment[] = [...(options?.contextFiles || [])];
+            const resolveTargetAbsPath = (raw: string): string => {
+                if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith('/')) return raw;
+                if (!rootPath) return raw;
+                const sep = rootPath.includes('\\') ? '\\' : '/';
+                return `${rootPath.replace(/[\\/]+$/, '')}${sep}${raw.replace(/[\\/]+/g, sep).replace(/^[\\/]+/, '')}`;
+            };
+            const attachPathToContext = async (rawPath: string) => {
+                const abs = resolveTargetAbsPath(rawPath);
+                if (mergedContextFiles.some((cf) => isSamePath(cf.path, abs))) return;
+                const openMatch = scopedFiles.find((f) => isSamePath(f.path, abs) || f.name === rawPath);
+                let content = openMatch?.content;
+                if (content === undefined && window.electronAPI?.fs?.readFile) {
+                    try {
+                        content = await window.electronAPI.fs.readFile(abs);
+                    } catch {
+                        content = undefined;
+                    }
+                }
+                if (typeof content === 'string') {
+                    const name = abs.split(/[\\/]/).pop() || abs;
+                    mergedContextFiles.push({
+                        id: `mention-${abs}`,
+                        path: openMatch?.path || abs,
+                        name,
+                        content,
+                        language: getLanguage(name),
+                        source: 'workspace',
+                    });
+                }
+            };
+            for (const mFile of resolvedComposer.mentionedFilePaths) {
+                await attachPathToContext(mFile);
+            }
+            for (const mFolder of resolvedComposer.mentionedFolderPaths) {
+                const folderAbs = resolveTargetAbsPath(mFolder).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+                const inFolder = workspaceFileList.filter((wf) =>
+                    wf.replace(/\\/g, '/').toLowerCase().startsWith(folderAbs + '/')
+                );
+                for (const fp of inFolder.slice(0, 6)) {
+                    await attachPathToContext(fp);
+                }
+            }
+
+            let runWithClassic = initialEngine === 'classic';
+            const acpBridge = window.electronAPI?.acp || window.api?.acp;
+
+            if (initialEngine === 'acp') {
+                if (!acpBridge?.run) {
+                    processEvent({
+                        type: 'error',
+                        title: 'ACP Unavailable',
+                        message: 'External ACP agents require the Shilpi Electron desktop runtime.',
+                    });
+                } else {
+                    activeEngineInRunRef.current = 'acp';
+                    const acpRunId = `acp-${runId}-${now}`;
+                    activeAcpRunIdRef.current = acpRunId;
+                    const agentId = agentEngineRef.current.replace(/^acp:/, '');
+                    const unsubscribe = acpBridge.onEvent((ev: any) => {
+                        if (ev?.runId === acpRunId && activeRunIdRef.current === runId) {
+                            processEvent(ev);
+                        }
+                    });
+                    let acpResult: { ok: boolean; aborted?: boolean; error?: string } | undefined;
+                    try {
+                        acpResult = await acpBridge.run({
+                            runId: acpRunId,
+                            agentId,
+                            instruction: finalInstruction,
+                            workspaceRoot: rootPath || null,
+                            activeFile: effectiveActiveFile || null,
+                            contextFiles: mergedContextFiles.map((cf) => ({
+                                path: cf.path,
+                                name: cf.name,
+                                content: cf.content,
+                            })),
+                            history: historyForApi,
+                        });
+                    } finally {
+                        unsubscribe();
+                        if (activeAcpRunIdRef.current === acpRunId) {
+                            activeAcpRunIdRef.current = null;
+                        }
+                    }
+
+                    if (activeRunIdRef.current === runId && !receivedFinal && !acpResult?.aborted) {
+                        if (acpResult && !acpResult.ok && acpResult.error) {
+                            processEvent({ type: 'error', title: 'ACP Agent Error', message: acpResult.error });
+                        } else {
+                            updateTurn((t) => haltTurnProgress(t, { outcome: 'failed' }));
+                        }
+                    }
+                }
+            }
+
+            if (initialEngine === 'opencode' && ocBridge?.run) {
+                activeEngineInRunRef.current = 'opencode';
+                const ocRunId = `oc-${runId}-${now}`;
+                activeOpencodeRunIdRef.current = ocRunId;
+                const unsubscribe = ocBridge.onEvent((ev: any) => {
+                    if (ev?.runId === ocRunId && activeRunIdRef.current === runId) {
+                        processEvent(ev);
+                    }
+                });
+                let ocResult: { ok: boolean; aborted?: boolean; fallbackToClassic?: boolean; error?: string } | undefined;
+                try {
+                    ocResult = await ocBridge.run({
+                        runId: ocRunId,
+                        instruction: finalInstruction,
+                        modelName: chosenModel,
+                        workspaceRoot: rootPath || null,
+                        activeFile: effectiveActiveFile || null,
+                        openFiles: scopedFiles.map((f) => ({
+                            path: f.path,
+                            content: f.content,
+                            isDirty: Boolean(f.modified),
+                        })),
+                        images: (options?.images || []).map((img) => ({
+                            name: img.name,
+                            mimeType: img.mimeType,
+                            dataUrl: img.previewUrl || `data:${img.mimeType || 'image/png'};base64,${img.dataBase64}`,
+                        })),
+                        contextFiles: mergedContextFiles.map((cf) => ({
+                            path: cf.path,
+                            name: cf.name,
+                            content: cf.content,
+                        })),
+                        history: historyForApi,
+                        askBeforeEditing: isPlanRun ? true : askBeforeEditing,
+                        autoApproveCommands,
+                        autoFallback: agentEngineRef.current === 'auto',
+                        providerSettings: cfgSettings,
+                    });
+                } finally {
+                    unsubscribe();
+                    if (activeOpencodeRunIdRef.current === ocRunId) {
+                        activeOpencodeRunIdRef.current = null;
+                    }
+                }
+
+                if (
+                    ocResult &&
+                    !ocResult.ok &&
+                    !ocResult.aborted &&
+                    agentEngineRef.current === 'auto' &&
+                    (ocResult.fallbackToClassic || !receivedFinal)
+                ) {
+                    updateTurn((t) => ({
+                        ...t,
+                        currentActivity: 'Shilpi 2 unavailable — switching to Shilpi Classic...',
+                    }));
+                    runWithClassic = true;
+                } else if (activeRunIdRef.current === runId && !receivedFinal && !ocResult?.aborted) {
+                    updateTurn((t) => haltTurnProgress(t, { outcome: 'failed' }));
+                }
+            }
+
+            if (runWithClassic) {
+                activeEngineInRunRef.current = 'classic';
+                const controller = new AbortController();
+                abortControllerRef.current = controller;
+                const classicOverrides = resolveClassicProviderOverrides(chosenModel, cfgSettings);
+                const ctxApi = (window.electronAPI || window.api)?.context;
+                const mcpApi = (window.electronAPI || window.api)?.mcp;
+                const secApi = (window.electronAPI || window.api)?.security;
+                const hooksApi = (window.electronAPI || window.api)?.hooks;
+                const [ctxBuilt, knowState, mcpList, secPol, wsTrusted, hooksList] = await Promise.all([
+                    ctxApi?.buildPrompt
+                        ? ctxApi.buildPrompt({ workspaceRoot: rootPath || null, activeFilePath: effectiveActiveFile || null }).catch(() => null)
+                        : Promise.resolve(null),
+                    ctxApi?.getKnowledge
+                        ? ctxApi.getKnowledge(rootPath || null).catch(() => null)
+                        : Promise.resolve(null),
+                    mcpApi?.listServers
+                        ? mcpApi.listServers(rootPath || null).catch(() => [])
+                        : Promise.resolve([]),
+                    secApi?.getPolicy ? secApi.getPolicy().catch(() => null) : Promise.resolve(null),
+                    secApi?.isWorkspaceTrusted ? secApi.isWorkspaceTrusted(rootPath || null).catch(() => true) : Promise.resolve(true),
+                    hooksApi?.list ? hooksApi.list(rootPath || null).catch(() => []) : Promise.resolve([]),
+                ]);
+
+                const response = await fetch('http://localhost:8000/api/coding/run-stream', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                        instruction: finalInstruction,
+                        model_name: classicOverrides.model_name,
+                        provider: classicOverrides.provider,
+                        api_key: classicOverrides.api_key,
+                        base_url: classicOverrides.base_url,
+                        workspace_root: rootPath || undefined,
+                        active_file: effectiveActiveFile || undefined,
+                        open_files: scopedFiles.map((f) => ({
+                            path: f.path,
+                            content: f.content,
+                            language: f.language,
+                        })),
+                        images: (options?.images || []).map((img) => ({
+                            name: img.name,
+                            mime_type: img.mimeType,
+                            data_base64: img.dataBase64,
+                        })),
+                        context_files: mergedContextFiles.map((cf) => ({
+                            path: cf.path,
+                            name: cf.name,
+                            content: cf.content,
+                            language: cf.language,
+                        })),
+                        history: historyForApi,
+                        ask_before_editing: isPlanRun ? true : askBeforeEditing,
+                        auto_approve_commands: autoApproveCommands,
+                        context_instructions: ctxBuilt?.promptBlock || undefined,
+                        mcp_servers: Array.isArray(mcpList) ? mcpList.filter((s) => s.enabled) : [],
+                        auto_learn_knowledge: Boolean(knowState?.autoLearnEnabled),
+                        security_policy: secPol ? { ...secPol, workspaceTrusted: wsTrusted } : undefined,
+                        hooks: Array.isArray(hooksList) ? hooksList : [],
+                    }),
+                });
+
+                if (!response.ok || !response.body) {
+                    const errText = await response.text().catch(() => '');
+                    throw new Error(errText || `Server responded with ${response.status}`);
+                }
+
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                while (true) {
+                    if (activeRunIdRef.current !== runId) break;
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    if (activeRunIdRef.current !== runId) break;
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+                    for (const rawLine of lines) {
+                        const trimmed = rawLine.trim();
+                        if (!trimmed) continue;
+                        try {
+                            processEvent(JSON.parse(trimmed));
+                        } catch {
+                            // ignore partial line
+                        }
+                    }
+                }
+                if (activeRunIdRef.current === runId && buffer.trim()) {
+                    try {
+                        processEvent(JSON.parse(buffer.trim()));
+                    } catch {}
+                }
+                if (activeRunIdRef.current === runId && !receivedFinal) {
+                    updateTurn((t) => haltTurnProgress(t, { outcome: 'failed' }));
+                }
+            }
+        } catch (err: any) {
+            if (activeRunIdRef.current !== runId) return;
+            if (err.name === 'AbortError') {
+                updateTurn((t) =>
+                    haltTurnProgress(t, {
+                        outcome: 'stopped',
+                        summary: t.summary || 'Stopped by user.',
+                    })
+                );
                 setEditorStage('idle');
                 return;
             }
@@ -5204,13 +8109,13 @@ USER REQUEST: ${originalMessage}`,
             const raw = err.message || '';
             let code = 500;
             let title = 'Model unavailable';
-            let suggestedModel = 'phi3:mini';
+            let explicitHint: string | undefined;
 
             if (raw.includes('410') || raw.toLowerCase().includes('retired')) {
                 code = 410;
                 title = 'Model retired';
                 const match = raw.match(/Try\s+([\w\.\-:]+)/i);
-                if (match && match[1]) suggestedModel = match[1];
+                if (match && match[1]) explicitHint = match[1];
             } else if (raw.toLowerCase().includes('more system memory') || raw.toLowerCase().includes('insufficient memory')) {
                 code = 507;
                 title = 'Insufficient system memory';
@@ -5221,8 +8126,9 @@ USER REQUEST: ${originalMessage}`,
                 code = 503;
                 title = 'Server unreachable';
             }
+            const suggestedModel = pickFallbackSuggestion(discoveredModels, chosenModel, raw, explicitHint);
 
-            updateTurn((t) => ({ ...t, isWorking: false, currentActivity: undefined }));
+            updateTurn((t) => haltTurnProgress(t, { outcome: 'failed' }));
             setTimeline((prev) => [...prev, {
                 id: `${Date.now()}-err`,
                 role: 'error',
@@ -5248,13 +8154,31 @@ USER REQUEST: ${originalMessage}`,
             }
         }
     };
+    executeAgentPromptRef.current = handleExecuteAgentPrompt;
 
     const handleCommandDecision = async (approvalId: string, decision: 'allow' | 'always' | 'reject') => {
         setPendingCommandApproval(null);
+        void (window.electronAPI || window.api)?.remote?.clearApproval(approvalId);
         if (decision === 'always') {
             setAutoApproveCommands(true);
         }
         try {
+            if (activeEngineInRunRef.current === 'opencode') {
+                const ocBridge = window.electronAPI?.opencode || window.api?.opencode;
+                if (ocBridge?.permissionDecision) {
+                    const mapped = decision === 'always' ? 'auto_approve' : decision === 'allow' ? 'approved' : 'denied';
+                    await ocBridge.permissionDecision(approvalId, mapped);
+                    return;
+                }
+            }
+            if (activeEngineInRunRef.current === 'acp') {
+                const acpBridge = window.electronAPI?.acp || window.api?.acp;
+                if (acpBridge?.permissionDecision) {
+                    const mapped = decision === 'always' ? 'auto_approve' : decision === 'allow' ? 'approved' : 'denied';
+                    await acpBridge.permissionDecision({ approvalId, decision: mapped });
+                    return;
+                }
+            }
             await fetch('http://localhost:8000/api/coding/command-decision', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -5265,6 +8189,66 @@ USER REQUEST: ${originalMessage}`,
         }
     };
 
+    const remoteCommandDecisionRef = useRef(handleCommandDecision);
+    remoteCommandDecisionRef.current = handleCommandDecision;
+
+    useEffect(() => {
+        const remoteApi = (window.electronAPI || window.api)?.remote;
+        if (!remoteApi || !pendingCommandApproval) return;
+        const appId = pendingCommandApproval.approvalId;
+        void remoteApi.registerApproval({
+            approvalId: appId,
+            runId: activeRunIdRef.current ? String(activeRunIdRef.current) : undefined,
+            command: pendingCommandApproval.command,
+            cwd: pendingCommandApproval.cwd,
+            reason: pendingCommandApproval.reason,
+        });
+        return () => {
+            void remoteApi.clearApproval(appId);
+        };
+    }, [pendingCommandApproval]);
+
+    useEffect(() => {
+        const remoteApi = (window.electronAPI || window.api)?.remote;
+        if (!remoteApi?.onEvent) return;
+        return remoteApi.onEvent((ev: any) => {
+            if (!ev || typeof ev !== 'object') return;
+            if (ev.type === 'remote:trigger_run' && ev.instruction && ev.runId) {
+                const targetRunId = String(ev.runId);
+                void handleSpawnParallelSubagent({
+                    instruction: String(ev.instruction),
+                    useWorktree: false,
+                    engine: (ev.engine || 'auto') as AgentEngineMode,
+                    model: String(ev.model || 'auto'),
+                    runIdOverride: targetRunId,
+                    onWorkerEvent: (workerEv) => {
+                        void remoteApi.pushEvent({ runId: targetRunId, event: workerEv });
+                    },
+                    onWorkerDone: (res) => {
+                        void remoteApi.completeRun({ runId: targetRunId, ...res });
+                    },
+                });
+            } else if (ev.type === 'remote:resolve_approval' && ev.approvalId && ev.decision) {
+                const approvalId = String(ev.approvalId);
+                const decision = ev.decision as 'allow' | 'always' | 'reject';
+                setManagedAgents((prev) =>
+                    prev.map((r) =>
+                        r.pendingApproval?.approvalId === approvalId
+                            ? { ...r, status: decision === 'reject' ? 'stopped' : 'running', pendingApproval: null }
+                            : r
+                    )
+                );
+                void remoteCommandDecisionRef.current(approvalId, decision);
+            } else if (ev.type === 'remote:abort_run') {
+                if (ev.runId && workerCancelMapRef.current.has(String(ev.runId))) {
+                    workerCancelMapRef.current.get(String(ev.runId))?.();
+                } else {
+                    abortControllerRef.current?.abort();
+                }
+            }
+        });
+    }, [handleSpawnParallelSubagent]);
+
     const handleRedoFromMessage = async (userMessageId: string) => {
         const msgIdx = timeline.findIndex((t) => t.id === userMessageId && t.role === 'user');
         if (msgIdx < 0) return;
@@ -5273,6 +8257,16 @@ USER REQUEST: ${originalMessage}`,
 
         // Cancel any running stream first before incrementing runId inside execute
         activeRunIdRef.current += 1;
+        if (activeOpencodeRunIdRef.current) {
+            const ocBridge = window.electronAPI?.opencode || window.api?.opencode;
+            void ocBridge?.abort?.(activeOpencodeRunIdRef.current);
+            activeOpencodeRunIdRef.current = null;
+        }
+        if (activeAcpRunIdRef.current) {
+            const acpBridge = window.electronAPI?.acp || window.api?.acp;
+            void acpBridge?.cancel?.(activeAcpRunIdRef.current);
+            activeAcpRunIdRef.current = null;
+        }
         abortControllerRef.current?.abort();
         abortControllerRef.current = null;
 
@@ -5312,63 +8306,10 @@ USER REQUEST: ${originalMessage}`,
             }
         }
 
-        let updatedOpenFiles = [...openFiles];
-        for (const snap of rollbackMap.values()) {
-            const fp = snap.path;
-            const isVirtual = fp.startsWith('unsaved/') || fp.startsWith('untitled') || fp.startsWith('scratch:');
-            updatedOpenFiles = updatedOpenFiles.filter((f) => f.path !== `diff://${fp}?agent=1`);
+        const updatedOpenFiles = await revertSnapshotsMap(rollbackMap, openFiles);
 
-            if (snap.isNew) {
-                updatedOpenFiles = updatedOpenFiles.filter((f) => !isSamePath(f.path, fp));
-                if (!isVirtual && rootPath) {
-                    try {
-                        if (window.electronAPI?.fs?.delete) {
-                            await window.electronAPI.fs.delete(fp);
-                        } else {
-                            await saveFileToBackend(fp, '');
-                        }
-                    } catch {}
-                }
-            } else {
-                updatedOpenFiles = updatedOpenFiles.map((f) =>
-                    isSamePath(f.path, fp) ? { ...f, content: snap.content, modified: false } : f
-                );
-                if (!isVirtual && rootPath) {
-                    try {
-                        await saveFileToBackend(fp, snap.content);
-                    } catch {}
-                }
-            }
-
-            Array.from(preEditSnapshotsRef.current.keys()).forEach((k) => {
-                if (isSamePath(k, fp)) preEditSnapshotsRef.current.delete(k);
-            });
-        }
-
-        setOpenFiles(updatedOpenFiles);
-        setPendingPatches((prev) =>
-            prev.filter((p) => !rollbackMap.has(p.filePath.replace(/\\/g, '/').toLowerCase()))
-        );
-        setChangedFiles((prev) => {
-            const next = new Set<string>();
-            prev.forEach((p) => {
-                if (!rollbackMap.has(p.replace(/\\/g, '/').toLowerCase())) next.add(p);
-            });
-            return next;
-        });
-        setAiChangedLinesByFile((prev) => {
-            const next: Record<string, number[]> = {};
-            for (const [k, v] of Object.entries(prev)) {
-                if (!rollbackMap.has(k.replace(/\\/g, '/').toLowerCase())) next[k] = v;
-            }
-            return next;
-        });
-        clearAIDecorations();
-        setDiffPreviewOpen(false);
-        if (rootPath) refreshFileTree();
-
-        const rolledBackProjectFiles = rootPath
-            ? updatedOpenFiles.filter((f) => isFileInProject(f.path, rootPath))
+        const rolledBackProjectFiles = workspaceRoots.length > 0
+            ? updatedOpenFiles.filter((f) => isFileInProject(f.path, workspaceRoots))
             : updatedOpenFiles;
         const truncatedTimeline = timeline.slice(0, msgIdx);
         const origUserMsg = timeline[msgIdx];
@@ -5590,20 +8531,34 @@ USER REQUEST: ${originalMessage}`,
 
     // Strictly project-scoped files for editor tabs and active viewer
     const projectOpenFiles = React.useMemo(() => {
-        if (!rootPath) return openFiles;
-        return openFiles.filter(f => isFileInProject(f.path, rootPath));
-    }, [openFiles, rootPath]);
+        if (workspaceRoots.length === 0) return openFiles;
+        return openFiles.filter(f => isFileInProject(f.path, workspaceRoots));
+    }, [openFiles, workspaceRoots]);
 
     const effectiveActiveFile = React.useMemo(() => {
         if (!activeFile) return null;
-        if (!isFileInProject(activeFile, rootPath)) return null;
+        if (!isFileInProject(activeFile, workspaceRoots)) return null;
         return activeFile;
-    }, [activeFile, rootPath]);
+    }, [activeFile, workspaceRoots]);
 
     const activeFileObj = React.useMemo(() => {
         if (!effectiveActiveFile) return undefined;
         return openFiles.find((f) => isSamePath(f.path, effectiveActiveFile));
     }, [openFiles, effectiveActiveFile]);
+
+    const lspOpenedRef = useRef<Set<string>>(new Set());
+    useEffect(() => {
+        if (!activeFileObj || activeFileObj.isDiff || activeFileObj.isBinary) return;
+        const p = activeFileObj.path;
+        if (!p || p.startsWith('unsaved/') || p.startsWith('scratch:') || p.startsWith('untitled') || p.startsWith('diff://')) return;
+        const targetRoot = resolveRootForFile(p, workspaceRoots, rootPath);
+        if (!targetRoot) return;
+        const key = `${targetRoot.toLowerCase()}::${p.toLowerCase()}`;
+        if (!lspOpenedRef.current.has(key)) {
+            lspOpenedRef.current.add(key);
+            lspDidOpen(p, getLanguage(activeFileObj.name), activeFileObj.content || '', targetRoot);
+        }
+    }, [rootPath, workspaceRoots, activeFileObj]);
 
     const activePendingPatch = React.useMemo(() => {
         if (!effectiveActiveFile || activeFileObj?.isDiff || activeFileObj?.isBinary) return undefined;
@@ -5821,6 +8776,176 @@ USER REQUEST: ${originalMessage}`,
         };
     }, [activeHunks, effectiveActiveFile, activePendingPatch, fontSize, themeMode, editorMountedSeq]);
 
+    const activeMergeConflicts = React.useMemo(() => {
+        if (!effectiveActiveFile || activeFileObj?.isDiff || activeFileObj?.isBinary) return [];
+        return parseMergeConflicts(activeFileObj?.content || '');
+    }, [effectiveActiveFile, activeFileObj]);
+
+    const handleResolveConflict = useCallback((filePath: string, blockId: string, resolution: MergeConflictResolution) => {
+        const target = openFilesRef.current.find(f => isSamePath(f.path, filePath));
+        if (!target) return;
+        const nextContent = resolveMergeConflictBlock(target.content || '', blockId, resolution);
+        if (nextContent !== target.content) {
+            updateFileContent(target.path, nextContent);
+            const cur = editorRef.current?.getModel();
+            if (cur && activeFileRef.current && isSamePath(activeFileRef.current, target.path) && cur.getValue() !== nextContent) {
+                cur.setValue(nextContent);
+            }
+        }
+    }, []);
+
+    const handleResolveAllConflicts = useCallback((filePath: string, resolution: 'current' | 'incoming' | 'both') => {
+        const target = openFilesRef.current.find(f => isSamePath(f.path, filePath));
+        if (!target) return;
+        const nextContent = resolveAllMergeConflicts(target.content || '', resolution);
+        if (nextContent !== target.content) {
+            updateFileContent(target.path, nextContent);
+            const cur = editorRef.current?.getModel();
+            if (cur && activeFileRef.current && isSamePath(activeFileRef.current, target.path) && cur.getValue() !== nextContent) {
+                cur.setValue(nextContent);
+            }
+        }
+    }, []);
+
+    const handleJumpConflict = useCallback((idx: number) => {
+        if (activeMergeConflicts.length === 0) return;
+        const wrapped = ((idx % activeMergeConflicts.length) + activeMergeConflicts.length) % activeMergeConflicts.length;
+        setActiveConflictIndex(wrapped);
+        const block = activeMergeConflicts[wrapped];
+        if (editorRef.current && block) {
+            editorRef.current.revealLineInCenter(block.startLine);
+            editorRef.current.setPosition({ lineNumber: block.startLine, column: 1 });
+        }
+    }, [activeMergeConflicts]);
+
+    useEffect(() => {
+        const editor = editorRef.current;
+        const model = editor?.getModel();
+        if (!editor || !model || activeMergeConflicts.length === 0) {
+            if (editor) {
+                conflictDecorationsRef.current = editor.deltaDecorations(conflictDecorationsRef.current, []);
+                if (conflictViewZoneIdsRef.current.length > 0) {
+                    try {
+                        editor.changeViewZones((accessor) => {
+                            conflictViewZoneIdsRef.current.forEach((id) => accessor.removeZone(id));
+                            conflictViewZoneIdsRef.current = [];
+                        });
+                    } catch {}
+                }
+            }
+            conflictZoneNodesRef.current.clear();
+            setConflictWidgetPositions([]);
+            return;
+        }
+
+        const decorations: monaco.editor.IModelDeltaDecoration[] = [];
+        for (const block of activeMergeConflicts) {
+            decorations.push({
+                range: new monaco.Range(block.startLine, 1, block.startLine, 1),
+                options: { isWholeLine: true, className: 'neural-conflict-marker' },
+            });
+            const currentEndLine = (block.baseSeparatorLine ?? block.separatorLine) - 1;
+            if (currentEndLine >= block.startLine + 1) {
+                decorations.push({
+                    range: new monaco.Range(block.startLine + 1, 1, currentEndLine, 1),
+                    options: { isWholeLine: true, className: 'neural-conflict-current' },
+                });
+            }
+            if (block.baseSeparatorLine !== undefined) {
+                decorations.push({
+                    range: new monaco.Range(block.baseSeparatorLine, 1, block.baseSeparatorLine, 1),
+                    options: { isWholeLine: true, className: 'neural-conflict-marker' },
+                });
+                if (block.separatorLine - 1 >= block.baseSeparatorLine + 1) {
+                    decorations.push({
+                        range: new monaco.Range(block.baseSeparatorLine + 1, 1, block.separatorLine - 1, 1),
+                        options: { isWholeLine: true, className: 'neural-conflict-base' },
+                    });
+                }
+            }
+            decorations.push({
+                range: new monaco.Range(block.separatorLine, 1, block.separatorLine, 1),
+                options: { isWholeLine: true, className: 'neural-conflict-marker' },
+            });
+            if (block.endLine - 1 >= block.separatorLine + 1) {
+                decorations.push({
+                    range: new monaco.Range(block.separatorLine + 1, 1, block.endLine - 1, 1),
+                    options: { isWholeLine: true, className: 'neural-conflict-incoming' },
+                });
+            }
+            decorations.push({
+                range: new monaco.Range(block.endLine, 1, block.endLine, 1),
+                options: { isWholeLine: true, className: 'neural-conflict-marker' },
+            });
+        }
+        conflictDecorationsRef.current = editor.deltaDecorations(conflictDecorationsRef.current, decorations);
+
+        const zoneNodes = new Map<string, HTMLElement>();
+        const syncOverlayPositions = () => {
+            const ed = editorRef.current;
+            const edDom = ed?.getDomNode();
+            if (!ed || !edDom) return;
+            const edRect = edDom.getBoundingClientRect();
+            const layout = ed.getLayoutInfo();
+            const next: Array<{ block: MergeConflictBlock; top: number; left: number; editorHeight: number }> = [];
+            for (const block of activeMergeConflicts) {
+                const node = zoneNodes.get(block.id);
+                if (!node || !node.isConnected) continue;
+                const zRect = node.getBoundingClientRect();
+                if (zRect.height === 0) continue;
+                next.push({
+                    block,
+                    top: Math.round(zRect.top - edRect.top),
+                    left: layout.contentLeft + 8,
+                    editorHeight: layout.height,
+                });
+            }
+            setConflictWidgetPositions(next);
+        };
+        syncConflictPositionsRef.current = syncOverlayPositions;
+
+        editor.changeViewZones((accessor) => {
+            conflictViewZoneIdsRef.current.forEach((id) => accessor.removeZone(id));
+            const newIds: string[] = [];
+            for (const block of activeMergeConflicts) {
+                const dom = document.createElement('div');
+                dom.style.width = '100%';
+                dom.style.height = '26px';
+                dom.style.pointerEvents = 'none';
+                zoneNodes.set(block.id, dom);
+                const zid = accessor.addZone({
+                    afterLineNumber: Math.max(0, block.startLine - 1),
+                    heightInPx: 26,
+                    domNode: dom,
+                    onDomNodeTop: () => {
+                        requestAnimationFrame(syncOverlayPositions);
+                    },
+                });
+                newIds.push(zid);
+            }
+            conflictViewZoneIdsRef.current = newIds;
+        });
+
+        conflictZoneNodesRef.current = zoneNodes;
+        const raf = requestAnimationFrame(syncOverlayPositions);
+        const timer = setTimeout(syncOverlayPositions, 45);
+
+        return () => {
+            cancelAnimationFrame(raf);
+            clearTimeout(timer);
+            syncConflictPositionsRef.current = () => {};
+            const ed = editorRef.current;
+            if (ed && conflictViewZoneIdsRef.current.length > 0) {
+                try {
+                    ed.changeViewZones((accessor) => {
+                        conflictViewZoneIdsRef.current.forEach((id) => accessor.removeZone(id));
+                        conflictViewZoneIdsRef.current = [];
+                    });
+                } catch {}
+            }
+        };
+    }, [activeMergeConflicts, effectiveActiveFile, themeMode, editorMountedSeq]);
+
     const handleOpenAgentFile = useCallback((filePathOrName: string) => {
         if (!filePathOrName) return;
         const targetNorm = filePathOrName.replace(/\\/g, '/').toLowerCase();
@@ -5887,6 +9012,9 @@ USER REQUEST: ${originalMessage}`,
                 hasUnsavedChanges={openFiles.some(f => f.modified)}
                 onNewFile={() => handleOpenNewFileDialog()}
                 onOpenFolder={handleSelectFolder}
+                onAddFolderToWorkspace={handleAddWorkspaceFolder}
+                onOpenWorkspaceFile={handleOpenWorkspaceFile}
+                onSaveWorkspaceFile={handleSaveWorkspaceFile}
                 onSave={() => saveFunctionRef.current()}
                 onToggleTerminal={() => setTerminalOpen(prev => !prev)}
                 onRunCode={() => {
@@ -5894,7 +9022,7 @@ USER REQUEST: ${originalMessage}`,
                 }}
                 onOpenTaskRunner={() => setShowTaskRunnerModal(true)}
                 onCloseWindow={onClose}
-                onOpenSettings={() => setShowSettingsModal(true)}
+                onOpenSettings={() => openSettingsTab('routing')}
             />
 
             {/* Horizontal Project Pages Tab Bar (40px) */}
@@ -5926,10 +9054,11 @@ USER REQUEST: ${originalMessage}`,
                     activeTool={showSidebar ? activeSidebarTab : null}
                     isAgentPanelOpen={showAgent}
                     gitChangeCount={gitChangeCount}
+                    testFailCount={testFailCount}
                     extensionUpdateCount={0}
                     onSelectTool={(tool) => {
                         if (tool === 'settings') {
-                            setShowSettingsModal(true);
+                            openSettingsTab('routing');
                             return;
                         }
                         if (showSidebar && activeSidebarTab === tool) {
@@ -5941,7 +9070,7 @@ USER REQUEST: ${originalMessage}`,
                     }}
                     onToggleAgentPanel={() => setShowAgent(prev => !prev)}
                     agentHasPendingPlan={!!pendingPlan}
-                    onOpenSettings={() => setShowSettingsModal(true)}
+                    onOpenSettings={() => openSettingsTab('routing')}
                 />
 
                 {/* Sidebar (Explorer / Search / Git / Extensions) - Flush edge-to-edge */}
@@ -5954,6 +9083,9 @@ USER REQUEST: ${originalMessage}`,
                             <FileExplorer
                                 rootPath={rootPath}
                                 rootName={rootPath ? rootPath.split(/[\\/]/).pop() || 'Workspace' : 'Workspace'}
+                                workspaceRoots={workspaceRoots}
+                                onAddWorkspaceFolder={handleAddWorkspaceFolder}
+                                onRemoveWorkspaceFolder={workspaceRoots.length > 1 ? handleRemoveWorkspaceFolder : undefined}
                                 files={(() => {
                                     const normKey = (p: string) =>
                                         (p || '')
@@ -6048,6 +9180,7 @@ USER REQUEST: ${originalMessage}`,
                                             name: n.name,
                                             path: n.path,
                                             type: 'directory',
+                                            isWorkspaceRoot: n.isWorkspaceRoot,
                                             isIgnored: n.isIgnored,
                                             isHidden: n.isHidden,
                                             isLoaded: n.isLoaded,
@@ -6091,7 +9224,7 @@ USER REQUEST: ${originalMessage}`,
                                 onCreateFolder={() => {
                                     if (rootPath) handleCreateFolderInDir(rootPath, 'new-folder');
                                 }}
-                                onRefresh={refreshWorkspaceFiles}
+                                onRefresh={() => void refreshWorkspaceFiles()}
                                 onDeletePath={handleDeletePath}
                                 onRenamePath={handleRenamePath}
                                 onCreateFileInDir={handleCreateFileInDir}
@@ -6102,6 +9235,7 @@ USER REQUEST: ${originalMessage}`,
                         {activeSidebarTab === 'search' && (
                             <SearchSidebar
                                 rootPath={rootPath}
+                                workspaceRoots={workspaceRoots}
                                 onClose={() => setShowSidebar(false)}
                                 onSelectMatch={handleOpenSearchMatch}
                             />
@@ -6109,12 +9243,63 @@ USER REQUEST: ${originalMessage}`,
                         {activeSidebarTab === 'git' && (
                             <SourceControlSidebar
                                 rootPath={rootPath}
+                                workspaceRoots={workspaceRoots}
                                 branchName={gitBranch}
                                 onClose={() => setShowSidebar(false)}
                                 onOpenDiff={handleOpenDiff}
-                                onOpenFile={(filePath) => handleOpenSearchMatch(filePath, 1)}
+                                onOpenFile={handleOpenSourceControlFile}
                                 onBranchChange={handleBranchChange}
                                 onOpenGitGraph={() => setShowGitGraph(true)}
+                            />
+                        )}
+                        {activeSidebarTab === 'debug' && (
+                            <DebugSidebar
+                                workspaceRoots={workspaceRoots}
+                                activeFile={effectiveActiveFile}
+                                debugStatus={debugStatus}
+                                configs={debugConfigs}
+                                selectedConfigId={selectedDebugConfigId}
+                                onSelectConfigId={setSelectedDebugConfigId}
+                                onRefreshConfigs={() => void refreshDebugConfigs()}
+                                onStartDebug={(cfg) => void handleStartDebug(cfg)}
+                                onStopDebug={() => void handleStopDebug()}
+                                onRestartDebug={() => void handleRestartDebug()}
+                                onContinueDebug={() => void handleContinueDebug()}
+                                onPauseDebug={() => void handlePauseDebug()}
+                                onStepOver={() => void handleStepOver()}
+                                onStepInto={() => void handleStepInto()}
+                                onStepOut={() => void handleStepOut()}
+                                onOpenLaunchJson={() => void handleOpenLaunchJson()}
+                                stackFrames={debugStackFrames}
+                                activeFrameId={activeDebugFrameId}
+                                onSelectFrame={handleSelectDebugFrame}
+                                breakpoints={breakpoints}
+                                onToggleBreakpointEnabled={handleToggleBreakpointEnabled}
+                                onRemoveBreakpoint={handleRemoveBreakpoint}
+                                onClearBreakpoints={handleClearBreakpoints}
+                                onJumpToFile={(fp, ln, col) => void handleOpenSearchMatch(fp, ln, col)}
+                                onClose={() => setShowSidebar(false)}
+                            />
+                        )}
+                        {activeSidebarTab === 'testing' && (
+                            <TestingSidebar
+                                workspaceRoots={workspaceRoots}
+                                suites={testSuites}
+                                resultsById={testResultsById}
+                                isRunning={testRunning}
+                                discovering={testDiscovering}
+                                outputLogs={testOutputLogs}
+                                runSummary={testRunSummary}
+                                onRefresh={() => void discoverTests()}
+                                onRunAll={(rp) => void handleRunAllTests(rp)}
+                                onRunSuite={(s) => void handleRunTestSuite(s)}
+                                onRunTest={(t) => void handleRunSingleTest(t)}
+                                onDebugTest={(t) => void handleDebugTest(t)}
+                                onStop={() => void handleStopTests()}
+                                onClearOutput={() => setTestOutputLogs([])}
+                                onJumpToTest={(fp, ln) => void handleOpenSearchMatch(fp, ln, 1)}
+                                onAskAgentToFix={handleAskAgentToFixTest}
+                                onClose={() => setShowSidebar(false)}
                             />
                         )}
                         {activeSidebarTab === 'extensions' && (
@@ -6310,6 +9495,9 @@ USER REQUEST: ${originalMessage}`,
                                 onApprove={handleApprovePlan}
                                 onReject={handleRejectPlan}
                                 onClose={() => setShowPlanModal(false)}
+                                onSendFeedback={(feedbackPrompt) => {
+                                    void handleExecuteAgentPrompt(feedbackPrompt);
+                                }}
                                 stageLabel={editorStage !== 'idle' ? `${editorStage}${stageMessage ? ` • ${stageMessage}` : ''}` : undefined}
                                 isGenerating={editorStage === 'generating_patch' || editorStage === 'validating'}
                             />
@@ -6389,6 +9577,78 @@ USER REQUEST: ${originalMessage}`,
                                     />
                                 ) : (
                                     <div className="relative w-full flex-1 min-h-0">
+                                        {(debugStatus === 'starting' || debugStatus === 'running' || debugStatus === 'paused') && (
+                                            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-[#1e1d2e]/95 backdrop-blur-xl border border-[rgba(22,21,40,0.12)] dark:border-white/[0.12] shadow-xl">
+                                                <span
+                                                    className={`w-2 h-2 rounded-full mr-1 ${
+                                                        debugStatus === 'paused' ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500 animate-pulse'
+                                                    }`}
+                                                />
+                                                {debugStatus === 'paused' ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => void handleContinueDebug()}
+                                                        title="Continue (F5)"
+                                                        className="p-1.5 rounded-lg hover:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 transition-colors"
+                                                    >
+                                                        <Play size={13} fill="currentColor" />
+                                                    </button>
+                                                ) : (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => void handlePauseDebug()}
+                                                        title="Pause"
+                                                        className="p-1.5 rounded-lg hover:bg-amber-500/15 text-amber-600 dark:text-amber-400 transition-colors"
+                                                    >
+                                                        <Pause size={13} />
+                                                    </button>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    onClick={() => void handleStepOver()}
+                                                    disabled={debugStatus !== 'paused'}
+                                                    title="Step Over (F10)"
+                                                    className="p-1.5 rounded-lg hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-[#16151f] dark:text-slate-200 disabled:opacity-35 transition-colors"
+                                                >
+                                                    <CornerDownRight size={13} />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => void handleStepInto()}
+                                                    disabled={debugStatus !== 'paused'}
+                                                    title="Step Into (F11)"
+                                                    className="p-1.5 rounded-lg hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-[#16151f] dark:text-slate-200 disabled:opacity-35 transition-colors"
+                                                >
+                                                    <ArrowDown size={13} />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => void handleStepOut()}
+                                                    disabled={debugStatus !== 'paused'}
+                                                    title="Step Out (Shift+F11)"
+                                                    className="p-1.5 rounded-lg hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-[#16151f] dark:text-slate-200 disabled:opacity-35 transition-colors"
+                                                >
+                                                    <ArrowUp size={13} />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => void handleRestartDebug()}
+                                                    title="Restart"
+                                                    className="p-1.5 rounded-lg hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-[#16151f] dark:text-slate-200 transition-colors"
+                                                >
+                                                    <RotateCcw size={13} />
+                                                </button>
+                                                <div className="w-px h-4 bg-black/[0.10] dark:bg-white/10 mx-0.5" />
+                                                <button
+                                                    type="button"
+                                                    onClick={() => void handleStopDebug()}
+                                                    title="Stop (Shift+F5)"
+                                                    className="p-1.5 rounded-lg hover:bg-rose-500/15 text-rose-600 dark:text-rose-400 transition-colors"
+                                                >
+                                                    <Square size={12} fill="currentColor" />
+                                                </button>
+                                            </div>
+                                        )}
                                         <Editor
                                             height="100%"
                                             path={effectiveActiveFile}
@@ -6452,6 +9712,125 @@ USER REQUEST: ${originalMessage}`,
                                                 tabCompletion: 'on'
                                             }}
                                         />
+                                        {activeMergeConflicts.length > 0 && effectiveActiveFile && (
+                                            <>
+                                                <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
+                                                    {conflictWidgetPositions.map(({ block, top, left, editorHeight }) => {
+                                                        if (top < -24 || top > editorHeight - 6) return null;
+                                                        return (
+                                                            <div
+                                                                key={block.id}
+                                                                style={{ top: `${Math.max(2, top + 2)}px`, left: `${left}px` }}
+                                                                className="pointer-events-auto absolute inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-black/[0.12] dark:border-white/[0.14] bg-white/95 dark:bg-[#1e2030]/95 shadow-sm backdrop-blur-sm text-[11px] font-medium select-none"
+                                                            >
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => {
+                                                                        e.stopPropagation();
+                                                                        handleResolveConflict(effectiveActiveFile, block.id, 'current');
+                                                                    }}
+                                                                    className="px-1.5 py-0.5 rounded text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/15 transition-colors"
+                                                                    title={`Accept Current (${block.currentLabel})`}
+                                                                >
+                                                                    Accept Current
+                                                                </button>
+                                                                <span className="h-3 w-px bg-black/[0.12] dark:bg-white/[0.14]" />
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => {
+                                                                        e.stopPropagation();
+                                                                        handleResolveConflict(effectiveActiveFile, block.id, 'incoming');
+                                                                    }}
+                                                                    className="px-1.5 py-0.5 rounded text-indigo-700 dark:text-indigo-400 hover:bg-indigo-500/15 transition-colors"
+                                                                    title={`Accept Incoming (${block.incomingLabel})`}
+                                                                >
+                                                                    Accept Incoming
+                                                                </button>
+                                                                <span className="h-3 w-px bg-black/[0.12] dark:bg-white/[0.14]" />
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => {
+                                                                        e.stopPropagation();
+                                                                        handleResolveConflict(effectiveActiveFile, block.id, 'both');
+                                                                    }}
+                                                                    className="px-1.5 py-0.5 rounded text-[var(--ink)] dark:text-slate-200 hover:bg-black/[0.06] dark:hover:bg-white/10 transition-colors"
+                                                                    title="Keep Current then Incoming"
+                                                                >
+                                                                    Accept Both
+                                                                </button>
+                                                                {rootPath && (
+                                                                    <>
+                                                                        <span className="h-3 w-px bg-black/[0.12] dark:bg-white/[0.14]" />
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={(e) => {
+                                                                                e.stopPropagation();
+                                                                                const rel = effectiveActiveFile.startsWith(rootPath)
+                                                                                    ? effectiveActiveFile.slice(rootPath.length).replace(/^[\\/]/, '')
+                                                                                    : effectiveActiveFile;
+                                                                                void handleOpenDiff(rel, false);
+                                                                            }}
+                                                                            className="px-1.5 py-0.5 rounded text-[#6d6b80] dark:text-slate-400 hover:text-[var(--ink)] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/10 transition-colors"
+                                                                            title="Compare against HEAD"
+                                                                        >
+                                                                            Compare
+                                                                        </button>
+                                                                    </>
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+
+                                                <div className="absolute bottom-3 right-5 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-[#1e1d2e]/95 backdrop-blur-xl border border-amber-500/35 shadow-lg text-[11px] font-mono select-none">
+                                                    <span className="font-semibold text-amber-700 dark:text-amber-300">
+                                                        {activeMergeConflicts.length} {activeMergeConflicts.length === 1 ? 'Conflict' : 'Conflicts'}
+                                                    </span>
+                                                    <div className="w-px h-3.5 bg-black/[0.12] dark:bg-white/15 mx-0.5" />
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleJumpConflict(activeConflictIndex - 1)}
+                                                        className="px-1.5 py-0.5 rounded hover:bg-black/[0.06] dark:hover:bg-white/10 text-[var(--ink-2)] dark:text-slate-300"
+                                                        title="Previous Conflict"
+                                                    >
+                                                        Prev
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleJumpConflict(activeConflictIndex + 1)}
+                                                        className="px-1.5 py-0.5 rounded hover:bg-black/[0.06] dark:hover:bg-white/10 text-[var(--ink-2)] dark:text-slate-300"
+                                                        title="Next Conflict"
+                                                    >
+                                                        Next
+                                                    </button>
+                                                    <div className="w-px h-3.5 bg-black/[0.12] dark:bg-white/15 mx-0.5" />
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleResolveAllConflicts(effectiveActiveFile, 'current')}
+                                                        className="px-1.5 py-0.5 rounded text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/15"
+                                                        title="Accept Current for All Conflicts"
+                                                    >
+                                                        All Current
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleResolveAllConflicts(effectiveActiveFile, 'incoming')}
+                                                        className="px-1.5 py-0.5 rounded text-indigo-700 dark:text-indigo-400 hover:bg-indigo-500/15"
+                                                        title="Accept Incoming for All Conflicts"
+                                                    >
+                                                        All Incoming
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleResolveAllConflicts(effectiveActiveFile, 'both')}
+                                                        className="px-1.5 py-0.5 rounded text-[var(--ink)] dark:text-slate-200 hover:bg-black/[0.06] dark:hover:bg-white/10"
+                                                        title="Accept Both for All Conflicts"
+                                                    >
+                                                        All Both
+                                                    </button>
+                                                </div>
+                                            </>
+                                        )}
                                         {activePendingPatch && hunkWidgetPositions.length > 0 && (
                                             <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
                                                 {hunkWidgetPositions.map(({ hunk, top, left, editorHeight }) => {
@@ -6505,6 +9884,33 @@ USER REQUEST: ${originalMessage}`,
                                                 })}
                                             </div>
                                         )}
+
+                                        {/* Phase B: Inline Edit Widget anchored inside Monaco pane */}
+                                        {inlineEditVisible && inlineEditData && (
+                                            <InlineEditWidget
+                                                visible={inlineEditVisible}
+                                                status={inlineEditStatus}
+                                                filePath={inlineEditData.filePath}
+                                                selectedCode={inlineEditData.selectedCode}
+                                                initialInstruction={inlineEditData.initialInstruction}
+                                                generatedCode={inlineEditData.newCode}
+                                                explanation={inlineEditData.explanation}
+                                                errorMessage={inlineEditData.errorMessage}
+                                                onSubmit={handleInlineEditSubmit}
+                                                onAccept={handleInlineEditAccept}
+                                                onReject={handleInlineEditReject}
+                                                onClose={handleInlineEditReject}
+                                                style={
+                                                    inlineEditData.anchorPos
+                                                        ? {
+                                                              position: 'absolute',
+                                                              top: `${inlineEditData.anchorPos.top}px`,
+                                                              left: `${inlineEditData.anchorPos.left}px`,
+                                                          }
+                                                        : { position: 'absolute', top: '16px', right: '20px' }
+                                                }
+                                            />
+                                        )}
                                     </div>
                                 )}
                             </>
@@ -6543,6 +9949,41 @@ USER REQUEST: ${originalMessage}`,
                             </div>
                         )}
                     </div>
+
+                    {/* Phase B: Next-Edit Suggestions Panel */}
+                    {showNextEditPanel && nextEditSuggestions.length > 0 && (
+                        <NextEditPanel
+                            suggestions={nextEditSuggestions}
+                            activeIndex={nextEditActiveIndex}
+                            onSelect={(suggestion) => {
+                                const idx = nextEditSuggestions.findIndex((s) => s.id === suggestion.id);
+                                setNextEditActiveIndex(idx);
+                                void handleOpenSearchMatch(suggestion.filePath, suggestion.line, 1);
+                            }}
+                            onDismiss={() => {
+                                setShowNextEditPanel(false);
+                                setNextEditSuggestions([]);
+                                setNextEditActiveIndex(-1);
+                                nextEditNavRef.current.clear();
+                            }}
+                            onProposeEdit={async (suggestion) => {
+                                const idx = nextEditSuggestions.findIndex((s) => s.id === suggestion.id);
+                                setNextEditActiveIndex(idx);
+                                await handleOpenSearchMatch(suggestion.filePath, suggestion.line, 1);
+                                setTimeout(() => {
+                                    const editor = editorRef.current;
+                                    if (!editor) return;
+                                    const model = editor.getModel();
+                                    if (model) {
+                                        const clampedLine = Math.min(Math.max(1, suggestion.line), model.getLineCount());
+                                        const maxCol = model.getLineMaxColumn(clampedLine);
+                                        editor.setSelection(new monaco.Range(clampedLine, 1, clampedLine, maxCol));
+                                    }
+                                    handleInlineEditOpen(suggestion.reason, { allowEmptySelection: true });
+                                }, 90);
+                            }}
+                        />
+                    )}
 
                     {/* Collapsible Terminal Panel with height transition */}
                     <div
@@ -6592,9 +10033,36 @@ USER REQUEST: ${originalMessage}`,
                             problems={problems}
                             outputLogs={outputLogs}
                             agentLogs={timeline.map(t => ({ id: t.id, role: t.role, content: t.content || '', timestamp: t.timestamp }))}
+                            debugLogs={debugConsoleLogs}
+                            debugActive={debugStatus === 'starting' || debugStatus === 'running' || debugStatus === 'paused'}
+                            onDebugEvaluate={handleDebugEvaluate}
+                            onClearDebugLogs={() => setDebugConsoleLogs([])}
+                            requestedView={requestedTerminalView}
+                            onTerminalOutput={setTerminalLastOutput}
                         />
                     </div>
                 </div>
+
+                {/* Phase F: Embedded Chromium Browser Subagent Split Pane */}
+                {browserState.isOpen && (
+                    <div className="w-[460px] max-w-[44vw] h-full shrink-0 flex relative">
+                        <BrowserPane
+                            state={browserState}
+                            sessionId={activeSessionId || 'default'}
+                            workspaceRoot={rootPath}
+                            onClose={() => {
+                                const bApi = (window.electronAPI || window.api)?.browser;
+                                void bApi?.setOpen?.(false);
+                            }}
+                            onOpenArtifact={(artId) => {
+                                setActiveArtifactId(artId);
+                                setShowArtifactViewer(true);
+                                void refreshArtifacts();
+                            }}
+                            onOpenSecuritySettings={() => openSettingsTab('security')}
+                        />
+                    </div>
+                )}
 
                 {/* Resizable Divider Handle between Center Editor and Agent Panel */}
                 {showAgent && (
@@ -6637,6 +10105,12 @@ USER REQUEST: ${originalMessage}`,
                                 void refreshCodingModels();
                             }}
                             onSelectModel={handleSelectModel}
+                            agentEngine={agentEngine}
+                            onChangeAgentEngine={setAgentEngine}
+                            acpAgents={acpAgents}
+                            contextSkills={contextSkills}
+                            onOpenProviderSettings={() => openSettingsTab('routing')}
+                            onOpenProtocolsSettings={() => openSettingsTab('protocols')}
                             onSendMessage={(text: string, attachments?: SendMessageAttachments) =>
                                 handleExecuteAgentPrompt(text, {
                                     images: attachments?.images,
@@ -6649,6 +10123,20 @@ USER REQUEST: ${originalMessage}`,
                                 if (pendingCommandApproval) {
                                     void handleCommandDecision(pendingCommandApproval.approvalId, 'reject');
                                 }
+                                if (activeOpencodeRunIdRef.current) {
+                                    const ocBridge = window.electronAPI?.opencode || window.api?.opencode;
+                                    void ocBridge?.abort?.(activeOpencodeRunIdRef.current);
+                                    activeOpencodeRunIdRef.current = null;
+                                }
+                                if (activeAcpRunIdRef.current) {
+                                    const acpBridge = window.electronAPI?.acp || window.api?.acp;
+                                    void acpBridge?.cancel?.(activeAcpRunIdRef.current);
+                                    activeAcpRunIdRef.current = null;
+                                }
+                                const bApiStop = (window.electronAPI || window.api)?.browser;
+                                if (browserState.agentControlling || browserState.pendingUrlApproval) {
+                                    void bApiStop?.stopAgent?.();
+                                }
                                 activeRunIdRef.current += 1;
                                 abortControllerRef.current?.abort();
                                 abortControllerRef.current = null;
@@ -6657,7 +10145,12 @@ USER REQUEST: ${originalMessage}`,
                                 setEditorStage('idle');
                                 setTimeline((prev) =>
                                     prev.map((t) =>
-                                        t.isWorking ? { ...t, isWorking: false, currentActivity: undefined, summary: t.summary || 'Stopped by user.' } : t
+                                        t.isWorking
+                                            ? haltTurnProgress(t, {
+                                                  outcome: 'stopped',
+                                                  summary: t.summary || 'Stopped by user.',
+                                              })
+                                            : t
                                     )
                                 );
                             }}
@@ -6697,6 +10190,23 @@ USER REQUEST: ${originalMessage}`,
                             }}
                             askBeforeEditing={askBeforeEditing}
                             onToggleAskBeforeEditing={setAskBeforeEditing}
+                            planningMode={planningMode}
+                            onTogglePlanningMode={setPlanningMode}
+                            artifacts={artifacts}
+                            onOpenArtifacts={(artifactId) => {
+                                if (artifactId) setActiveArtifactId(artifactId);
+                                setShowArtifactViewer(true);
+                                void refreshArtifacts();
+                            }}
+                            onOpenManager={() => setShowAgentManager(true)}
+                            managedAgentCount={managedAgents.filter((a) => a.status === 'running' || a.status === 'needs_approval').length}
+                            managedAgentNeedsApproval={managedAgents.some((a) => a.status === 'needs_approval')}
+                            onToggleBrowser={() => {
+                                const bApi = (window.electronAPI || window.api)?.browser;
+                                void bApi?.setOpen?.(!browserState.isOpen);
+                            }}
+                            isBrowserOpen={browserState.isOpen}
+                            browserAgentActive={browserState.agentControlling || Boolean(browserState.pendingUrlApproval)}
                             onApprovePlan={handleApprovePlan}
                             pendingPlan={pendingPlan ? [
                                 ...pendingPlan.files_to_modify.map((f, i) => ({
@@ -6710,6 +10220,13 @@ USER REQUEST: ${originalMessage}`,
                                     status: 'pending' as const
                                 }))
                             ] : undefined}
+                            problems={problems.map(p => ({ filePath: p.filePath, line: p.startLineNumber, message: p.message, severity: p.severity }))}
+                            gitDiffFiles={gitDiffFiles}
+                            terminalLastOutput={terminalLastOutput}
+                            editorSelection={editorSelectionText}
+                            onRestoreCheckpoint={handleRestoreCheckpoint}
+                            workspaceFiles={workspaceFileList}
+                            workspaceFolders={workspaceFolderList}
                         />
                     </div>
                 )}
@@ -6768,12 +10285,240 @@ USER REQUEST: ${originalMessage}`,
                         void handleAcceptSingleFile(fp);
                     }
                 }}
+                onSendFeedback={(feedbackPrompt) => {
+                    void handleExecuteAgentPrompt(feedbackPrompt, { bypassPlanGate: true });
+                }}
             />
+
+            {/* Phase D: Persistent Artifact & Review Viewer */}
+            <ArtifactViewerModal
+                open={showArtifactViewer}
+                onClose={() => setShowArtifactViewer(false)}
+                darkMode={themeMode === 'dark'}
+                artifacts={artifacts}
+                activeArtifactId={activeArtifactId}
+                activeSessionId={activeSessionId}
+                onSelectArtifact={(id) => setActiveArtifactId(id)}
+                onAddComment={async ({ artifactId, targetLabel, filePath, lineStart, quote, text }) => {
+                    const artApi = (window.electronAPI || window.api)?.artifacts;
+                    if (!artApi?.addComment) return;
+                    await artApi.addComment({
+                        artifactId,
+                        workspaceRoot: rootPath || null,
+                        targetLabel,
+                        filePath,
+                        lineStart,
+                        quote,
+                        text,
+                        author: 'user',
+                    });
+                    await refreshArtifacts();
+                }}
+                onResolveComment={async (artifactId, commentId, status) => {
+                    const artApi = (window.electronAPI || window.api)?.artifacts;
+                    if (!artApi?.resolveComment) return;
+                    await artApi.resolveComment({
+                        artifactId,
+                        commentId,
+                        status,
+                        workspaceRoot: rootPath || null,
+                    });
+                    await refreshArtifacts();
+                }}
+                onDeleteComment={async (artifactId, commentId) => {
+                    const artApi = (window.electronAPI || window.api)?.artifacts;
+                    if (!artApi?.deleteComment) return;
+                    await artApi.deleteComment({
+                        artifactId,
+                        commentId,
+                        workspaceRoot: rootPath || null,
+                    });
+                    await refreshArtifacts();
+                }}
+                onDeleteArtifact={async (artifactId) => {
+                    const artApi = (window.electronAPI || window.api)?.artifacts;
+                    if (!artApi?.delete) return;
+                    await artApi.delete({ id: artifactId, workspaceRoot: rootPath || null });
+                    if (activeArtifactId === artifactId) setActiveArtifactId(null);
+                    await refreshArtifacts();
+                }}
+                onSendFeedback={async (artifact, formattedFeedback) => {
+                    const artApi = (window.electronAPI || window.api)?.artifacts;
+                    if (artApi?.resolveAllOpenComments) {
+                        await artApi.resolveAllOpenComments({
+                            artifactId: artifact.id,
+                            workspaceRoot: rootPath || null,
+                        });
+                    }
+                    if (artifact.kind === 'plan' && artApi?.setStatus) {
+                        await artApi.setStatus({
+                            id: artifact.id,
+                            status: 'changes_requested',
+                            workspaceRoot: rootPath || null,
+                        });
+                    }
+                    setShowArtifactViewer(false);
+                    await refreshArtifacts();
+                    await handleExecuteAgentPrompt(formattedFeedback, {
+                        bypassPlanGate: artifact.kind !== 'plan',
+                    });
+                }}
+                onApprovePlanArtifact={async (artifact) => {
+                    const artApi = (window.electronAPI || window.api)?.artifacts;
+                    const execPrompt = buildApprovedPlanPrompt(
+                        String(artifact.metadata?.originalPrompt || ''),
+                        artifact
+                    );
+                    if (artApi?.setStatus) {
+                        await artApi.setStatus({
+                            id: artifact.id,
+                            status: 'approved',
+                            workspaceRoot: rootPath || null,
+                        });
+                    }
+                    if (artApi?.resolveAllOpenComments) {
+                        await artApi.resolveAllOpenComments({
+                            artifactId: artifact.id,
+                            workspaceRoot: rootPath || null,
+                        });
+                    }
+                    setShowArtifactViewer(false);
+                    await refreshArtifacts();
+                    await handleExecuteAgentPrompt(execPrompt, { bypassPlanGate: true });
+                }}
+            />
+
+            {/* Phase E: Multi-Agent Manager & Parallel Git Worktrees */}
+            <AgentManagerModal
+                open={showAgentManager}
+                onClose={() => setShowAgentManager(false)}
+                darkMode={themeMode === 'dark'}
+                runs={managedAgents}
+                workspaceRoot={rootPath}
+                availableModels={discoveredModels}
+                acpAgents={acpAgents}
+                onSpawnSubagent={handleSpawnParallelSubagent}
+                onStopRun={(runId) => {
+                    workerCancelMapRef.current.get(runId)?.();
+                    updateManagedAgent(runId, (r) => ({ ...r, status: 'stopped', currentStep: 'Stopped by user.', endedAt: Date.now() }));
+                }}
+                onApprovePermission={async (runId, approvalId, decision) => {
+                    const runObj = managedAgents.find((r) => r.id === runId);
+                    updateManagedAgent(runId, (r) => ({ ...r, status: 'running', pendingApproval: null }));
+                    if (runObj?.engine === 'opencode') {
+                        const mapped = decision === 'always' ? 'auto_approve' : decision === 'allow' ? 'approved' : 'denied';
+                        await (window.electronAPI?.opencode || window.api?.opencode)?.permissionDecision?.(approvalId, mapped);
+                    } else if (runObj?.engine.startsWith('acp:')) {
+                        const mapped = decision === 'always' ? 'auto_approve' : decision === 'allow' ? 'approved' : 'denied';
+                        await (window.electronAPI?.acp || window.api?.acp)?.permissionDecision?.({ approvalId, decision: mapped });
+                    } else {
+                        await fetch('http://localhost:8000/api/coding/command-decision', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ approval_id: approvalId, decision }),
+                        });
+                    }
+                    setManagerBanner(null);
+                }}
+                onInspectWorktreeDiff={async (run) => {
+                    const gitApi = window.electronAPI?.git || api?.git;
+                    if (!rootPath || !run.worktreePath || !gitApi?.worktreeDiff) return '';
+                    const res = await gitApi.worktreeDiff({
+                        rootPath,
+                        worktreePath: run.worktreePath,
+                        branch: run.worktreeBranch,
+                        baseBranch: run.baseBranch,
+                    });
+                    return res?.diff || '';
+                }}
+                onMergeWorktree={async (run) => {
+                    const gitApi = window.electronAPI?.git || api?.git;
+                    if (!rootPath || !run.worktreeBranch || !gitApi?.worktreeMerge) {
+                        return { ok: false, error: 'Missing branch metadata' };
+                    }
+                    const res = await gitApi.worktreeMerge({
+                        rootPath,
+                        worktreePath: run.worktreePath,
+                        branch: run.worktreeBranch,
+                    });
+                    return { ok: Boolean(res?.success), error: res?.error };
+                }}
+                onDiscardWorktree={async (run) => {
+                    const gitApi = window.electronAPI?.git || api?.git;
+                    if (rootPath && run.worktreePath && gitApi?.worktreeRemove) {
+                        await gitApi.worktreeRemove({
+                            rootPath,
+                            worktreePath: run.worktreePath,
+                            branch: run.worktreeBranch,
+                            deleteBranch: true,
+                        });
+                    }
+                    setManagedAgents((prev) => prev.filter((r) => r.id !== run.id));
+                }}
+                onOpenFolder={(folderPath) => {
+                    void handleOpenOrCreateProject(folderPath);
+                    setShowAgentManager(false);
+                }}
+            />
+
+            {/* Phase E: Non-intrusive Subagent Approval/Completion Toast */}
+            {managerBanner && !showAgentManager && (
+                <div className="fixed bottom-10 right-4 z-[99990] max-w-sm rounded-xl border border-[#7c5cff]/40 bg-white/95 dark:bg-[#191826]/95 backdrop-blur-md shadow-xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <span className="text-[#16151f] dark:text-[#f3f2f8] truncate">{managerBanner.text}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setShowAgentManager(true);
+                                setManagerBanner(null);
+                            }}
+                            className="px-2 py-0.5 rounded-md bg-[#5838d6] text-white text-[11px] font-medium"
+                        >
+                            Open
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setManagerBanner(null)}
+                            className="p-0.5 text-[#6d6b80] hover:text-[#16151f] dark:hover:text-white"
+                        >
+                            <X size={12} />
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {/* Phase G: Scheduled Task Failure Alert Toast */}
+            {schedulerAlert && (
+                <div className="fixed bottom-10 left-16 z-[99990] max-w-md rounded-xl border border-rose-500/45 bg-white/95 dark:bg-[#191826]/95 backdrop-blur-md shadow-xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <span className="text-rose-700 dark:text-rose-300 truncate">{schedulerAlert.text}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                openSettingsTab('automation');
+                                setSchedulerAlert(null);
+                            }}
+                            className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[11px] font-medium"
+                        >
+                            Inspect
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setSchedulerAlert(null)}
+                            className="p-0.5 text-[#6d6b80] hover:text-[#16151f] dark:hover:text-white"
+                        >
+                            <X size={12} />
+                        </button>
+                    </div>
+                </div>
+            )}
 
             {/* Settings Modal */}
             <SettingsModal
                 open={showSettingsModal}
                 onClose={() => setShowSettingsModal(false)}
+                initialTab={settingsInitialTab}
+                workspaceRoot={rootPath}
                 themeMode={themeMode}
                 onSelectTheme={setThemeMode}
                 fontSize={fontSize}
@@ -6784,6 +10529,13 @@ USER REQUEST: ${originalMessage}`,
                 onToggleMinimap={() => setMinimap(!minimap)}
                 askBeforeEditing={askBeforeEditing}
                 onToggleAskBeforeEditing={() => setAskBeforeEditing(!askBeforeEditing)}
+                agentEngine={agentEngine}
+                onChangeAgentEngine={setAgentEngine}
+                providerSettings={providerSettings}
+                onChangeProviderSettings={setProviderSettings}
+                onProtocolsOrContextChanged={() => {
+                    void refreshContextAndProtocols();
+                }}
             />
 
             {/* Quick Open & Command Palette Modal */}

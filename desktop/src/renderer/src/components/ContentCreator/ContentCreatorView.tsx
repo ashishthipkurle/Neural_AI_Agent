@@ -26,9 +26,10 @@ import { safeSet, safeGet } from '../../lib/safeStorage';
 interface ContentCreatorViewProps {
   onClose: () => void;
   isSidebarCollapsed?: boolean;
+  isActive?: boolean;
 }
 
-export default function ContentCreatorView({ onClose, isSidebarCollapsed = false }: ContentCreatorViewProps) {
+export default function ContentCreatorView({ onClose, isSidebarCollapsed = false, isActive = true }: ContentCreatorViewProps) {
   // Theme state: 'dark' | 'light'
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = safeGet('cc_theme_mode');
@@ -62,9 +63,6 @@ export default function ContentCreatorView({ onClose, isSidebarCollapsed = false
   useEffect(() => {
     const isWorking = status === 'generating';
     window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'content_creator', isWorking } }));
-    return () => {
-      window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'content_creator', isWorking: false } }));
-    };
   }, [status]);
 
   // Recents history
@@ -106,8 +104,9 @@ export default function ContentCreatorView({ onClose, isSidebarCollapsed = false
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, []);
 
-  // Global keyboard shortcuts (Esc to close, Ctrl+Shift+C to copy active version)
+  // Global keyboard shortcuts (Esc to close, Ctrl+Shift+C to copy active version) — active view only
   useEffect(() => {
+    if (!isActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (status === 'generating') {
@@ -122,7 +121,7 @@ export default function ContentCreatorView({ onClose, isSidebarCollapsed = false
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, status, versions, activeVersionIndex]);
+  }, [isActive, onClose, status, versions, activeVersionIndex]);
 
   // Copy active version handler
   const handleCopy = useCallback(() => {

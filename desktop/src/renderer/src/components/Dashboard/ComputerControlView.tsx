@@ -69,9 +69,6 @@ export default function ComputerControlView({ onClose, isSidebarCollapsed = fals
 
     useEffect(() => {
         window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'computer_control', isWorking: isProcessing } }));
-        return () => {
-            window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'computer_control', isWorking: false } }));
-        };
     }, [isProcessing]);
     const chatRef = useRef<HTMLDivElement>(null);
 

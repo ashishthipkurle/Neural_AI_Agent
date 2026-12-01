@@ -36,7 +36,7 @@ const webAPI: Partial<ElectronAPI> = {
         replaceAll: async () => ({ filesModified: 0, totalReplacements: 0 })
     },
     git: {
-        status: async () => ({ isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }),
+        status: async () => ({ isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [], conflicts: [] }),
         init: async () => ({ success: true, branch: 'master' }),
         diff: async () => ({ diff: '', original: '', modified: '' }),
         stage: async () => ({ success: true }),
@@ -95,6 +95,8 @@ const webAPI: Partial<ElectronAPI> = {
         }),
         compareWithDisk: async () => ({ identical: true, diskCount: 0, explorerCount: 0, discrepancies: [] }),
         setActiveRoot: async () => ({ success: true, workspaceId: null }),
+        openWorkspaceFile: async () => null,
+        saveWorkspaceFile: async () => ({ success: false }),
         onIpcLog: () => () => { }
     },
     agent: {
@@ -115,6 +117,47 @@ const webAPI: Partial<ElectronAPI> = {
         onToggleCodeEditor: () => { },
         onToggleTerminal: () => { },
         onNewTerminal: () => { }
+    },
+    lsp: {
+        status: async () => [],
+        didOpen: async () => ({ ok: true }),
+        didChange: async () => ({ ok: true }),
+        didClose: async () => ({ ok: true }),
+        completion: async () => [],
+        hover: async () => null,
+        definition: async () => null,
+        references: async () => [],
+        signatureHelp: async () => null,
+        documentSymbol: async () => [],
+        codeAction: async () => [],
+        getDiagnostics: async () => [],
+        getAllDiagnostics: async () => [],
+        stopForRoot: async () => ({ ok: true }),
+        onDiagnostics: () => () => { }
+    },
+    debug: {
+        detectConfigs: async () => [],
+        getState: async () => ({ sessionId: null, status: 'idle', config: null }),
+        start: async () => ({ ok: false, sessionId: '', error: 'Debug adapter unavailable in web mode' }),
+        stop: async () => ({ ok: true }),
+        restart: async () => ({ ok: false, error: 'Debug adapter unavailable in web mode' }),
+        setBreakpoints: async () => ({}),
+        continue: async () => ({ ok: true }),
+        pause: async () => ({ ok: true }),
+        next: async () => ({ ok: true }),
+        stepIn: async () => ({ ok: true }),
+        stepOut: async () => ({ ok: true }),
+        stackTrace: async () => [],
+        scopes: async () => [],
+        variables: async () => [],
+        evaluate: async () => ({ result: '', variablesReference: 0 }),
+        onEvent: () => () => { }
+    },
+    testing: {
+        discover: async () => ({ suites: [], frameworks: [] }),
+        run: async () => ({ ok: false, runId: '', error: 'Test runner unavailable in web mode' }),
+        stop: async () => ({ ok: true }),
+        onEvent: () => () => { }
     },
     window: {
         minimize: async () => { },

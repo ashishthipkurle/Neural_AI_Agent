@@ -30,15 +30,21 @@ export interface FileSearchResult {
 
 interface SearchSidebarProps {
     rootPath: string | null;
+    workspaceRoots?: string[];
     onClose?: () => void;
     onSelectMatch?: (filePath: string, lineNumber: number, column?: number) => void;
 }
 
 export const SearchSidebar: React.FC<SearchSidebarProps> = ({
     rootPath,
+    workspaceRoots,
     onClose,
     onSelectMatch
 }) => {
+    const activeRoots = React.useMemo(() => {
+        const list = workspaceRoots && workspaceRoots.length > 0 ? workspaceRoots : (rootPath ? [rootPath] : []);
+        return Array.from(new Set(list.filter(Boolean)));
+    }, [workspaceRoots, rootPath]);
     const [query, setQuery] = useState('');
     const [replaceText, setReplaceText] = useState('');
     const [showReplace, setShowReplace] = useState(false);
@@ -58,7 +64,7 @@ export const SearchSidebar: React.FC<SearchSidebarProps> = ({
     const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
     const executeSearch = useCallback(async () => {
-        if (!query.trim() || !rootPath) {
+        if (!query.trim() || activeRoots.length === 0) {
             setSearchResults([]);
             setSearchError(null);
             return;
@@ -69,24 +75,35 @@ export const SearchSidebar: React.FC<SearchSidebarProps> = ({
         setReplaceSuccess(null);
 
         try {
-            const results = await window.electronAPI.fs.searchWorkspace({
-                rootPath,
-                query,
-                isRegex: useRegex,
-                isCaseSensitive: matchCase,
-                isWholeWord: matchWord,
-                includeGlob: filesToInclude.trim(),
-                excludeGlob: filesToExclude.trim(),
-                maxResults: 1000
-            });
-            setSearchResults(results);
+            const perRootBudget = Math.max(150, Math.floor(1000 / activeRoots.length));
+            const allBatches = await Promise.all(
+                activeRoots.map(async (r) => {
+                    const batch = await window.electronAPI.fs.searchWorkspace({
+                        rootPath: r,
+                        query,
+                        isRegex: useRegex,
+                        isCaseSensitive: matchCase,
+                        isWholeWord: matchWord,
+                        includeGlob: filesToInclude.trim(),
+                        excludeGlob: filesToExclude.trim(),
+                        maxResults: perRootBudget
+                    });
+                    if (activeRoots.length <= 1) return batch;
+                    const rName = r.split(/[\\/]/).pop() || r;
+                    return batch.map((item) => ({
+                        ...item,
+                        relativePath: `${rName}/${item.relativePath}`
+                    }));
+                })
+            );
+            setSearchResults(allBatches.flat());
         } catch (err: any) {
             setSearchError(err?.message || 'Search failed');
             setSearchResults([]);
         } finally {
             setIsSearching(false);
         }
-    }, [rootPath, query, useRegex, matchCase, matchWord, filesToInclude, filesToExclude]);
+    }, [activeRoots, query, useRegex, matchCase, matchWord, filesToInclude, filesToExclude]);
 
     // Debounced search on input change
     useEffect(() => {
@@ -134,7 +151,7 @@ export const SearchSidebar: React.FC<SearchSidebarProps> = ({
     };
 
     const handleReplaceAll = async () => {
-        if (!query || !rootPath) return;
+        if (!query || activeRoots.length === 0) return;
         const totalMatches = searchResults.reduce((acc, r) => acc + r.matches.length, 0);
         if (totalMatches === 0) return;
 
@@ -144,17 +161,23 @@ export const SearchSidebar: React.FC<SearchSidebarProps> = ({
         if (!confirmed) return;
 
         try {
-            const res = await window.electronAPI.fs.replaceAll({
-                rootPath,
-                query,
-                replacement: replaceText,
-                isRegex: useRegex,
-                isCaseSensitive: matchCase,
-                isWholeWord: matchWord,
-                includeGlob: filesToInclude.trim(),
-                excludeGlob: filesToExclude.trim()
-            });
-            setReplaceSuccess(`Replaced ${res.totalReplacements} occurrences in ${res.filesModified} files.`);
+            let filesModified = 0;
+            let totalReplacements = 0;
+            for (const r of activeRoots) {
+                const res = await window.electronAPI.fs.replaceAll({
+                    rootPath: r,
+                    query,
+                    replacement: replaceText,
+                    isRegex: useRegex,
+                    isCaseSensitive: matchCase,
+                    isWholeWord: matchWord,
+                    includeGlob: filesToInclude.trim(),
+                    excludeGlob: filesToExclude.trim()
+                });
+                filesModified += res.filesModified;
+                totalReplacements += res.totalReplacements;
+            }
+            setReplaceSuccess(`Replaced ${totalReplacements} occurrences in ${filesModified} files.`);
             setTimeout(() => setReplaceSuccess(null), 4000);
             executeSearch();
         } catch (err: any) {

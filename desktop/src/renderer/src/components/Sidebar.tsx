@@ -8,6 +8,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   MessageSquare,
+  Settings,
 } from "lucide-react";
 import type { AgentId, FeatureId, Conversation, AIState } from "../types/neural";
 import {
@@ -41,6 +42,7 @@ interface SidebarProps {
   onCloseMobile: () => void;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
+  onOpenSettings?: () => void;
   aiState?: AIState;
   liveFeedMode?: "idle" | "camera" | "cctv";
   showDashboard?: boolean;
@@ -96,6 +98,7 @@ export default function Sidebar({
   onCloseMobile,
   isCollapsed = false,
   onToggleCollapse,
+  onOpenSettings,
   aiState = "idle",
   liveFeedMode = "idle",
   showDashboard = false,
@@ -315,6 +318,18 @@ export default function Sidebar({
                 </button>
               );
             })}
+            {onOpenSettings && (
+              <button
+                onClick={onOpenSettings}
+                className="it"
+                style={{ '--c': '#5B3DF5', '--i': AGAGENT_ITEMS_LENGTH + FEATURE_ITEMS.length } as React.CSSProperties}
+              >
+                <span className="ic">
+                  <Settings size={16} />
+                </span>
+                <span className="truncate">LLM &amp; API Settings</span>
+              </button>
+            )}
           </nav>
         </div>
       </div>
@@ -472,8 +487,18 @@ export default function Sidebar({
         </div>
       </div>
 
-      {/* Bottom expand shortcut */}
-      <div className="pt-2 text-center w-full">
+      {/* Bottom settings & expand shortcut */}
+      <div className="pt-2 text-center w-full flex flex-col items-center gap-1.5">
+        {onOpenSettings && (
+          <button
+            onClick={onOpenSettings}
+            title="LLM Providers & API Settings"
+            aria-label="LLM Providers & API Settings"
+            className="w-8 h-8 rounded-lg hover:bg-[#F1EEFF] text-[#6B6780] hover:text-[#5B3DF5] flex items-center justify-center mx-auto transition-colors"
+          >
+            <Settings size={15} />
+          </button>
+        )}
         {onToggleCollapse && (
           <button
             onClick={onToggleCollapse}

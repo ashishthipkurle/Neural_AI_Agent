@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { ImplementationPlan } from './editor-core/types';
+import { formatReviewCommentsPrompt, type ArtifactComment } from './artifactHelpers';
 
 /* ── Inline Button shown in chat when a plan is ready ── */
 export function PlanReadyButton({ onClick }: { onClick: () => void }) {
@@ -38,11 +39,33 @@ export function PlanPanel(props: {
   onApprove: () => void;
   onReject: () => void;
   onClose: () => void;
+  onSendFeedback?: (formattedPrompt: string) => void;
   stageLabel?: string;
   isGenerating?: boolean;
 }) {
-  const { plan, onApprove, onReject, onClose, stageLabel, isGenerating } = props;
+  const { plan, onApprove, onReject, onClose, onSendFeedback, stageLabel, isGenerating } = props;
   const [hoveredSection, setHoveredSection] = useState<string | null>(null);
+  const [comments, setComments] = useState<ArtifactComment[]>([]);
+  const [draftSection, setDraftSection] = useState<{ label: string; quote: string } | null>(null);
+  const [draftText, setDraftText] = useState('');
+
+  const addSectionComment = () => {
+    if (!draftSection || !draftText.trim()) return;
+    setComments((prev) => [
+      ...prev,
+      {
+        id: `plan-cmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        targetLabel: draftSection.label,
+        quote: draftSection.quote,
+        text: draftText.trim(),
+        author: 'user',
+        status: 'open',
+        createdAt: Date.now(),
+      },
+    ]);
+    setDraftSection(null);
+    setDraftText('');
+  };
 
   const riskColor = plan.risk_level === 'high' ? 'text-red-400 bg-red-500/10 border-red-500/30'
     : plan.risk_level === 'medium' ? 'text-amber-400 bg-amber-500/10 border-amber-500/30'
@@ -163,20 +186,114 @@ export function PlanPanel(props: {
             </div>
             <p className="text-[12px] text-gray-300 leading-relaxed whitespace-pre-wrap">{plan.rollback_strategy || 'Not specified'}</p>
           </div>
+
+          {onSendFeedback && (
+            <div className="rounded-xl border border-indigo-500/20 bg-[#121218] p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[10px] uppercase tracking-wider text-indigo-400 font-semibold">
+                  Inline Section Review ({comments.length})
+                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { label: 'Objective', quote: plan.objective },
+                    { label: 'Files to Modify', quote: (plan.files_to_modify || []).join(', ') },
+                    { label: 'New Files', quote: (plan.new_files || []).join(', ') },
+                    { label: 'Test Plan', quote: plan.test_plan || '' },
+                    { label: 'Rollback', quote: plan.rollback_strategy || '' },
+                  ].map((sec) => (
+                    <button
+                      key={sec.label}
+                      type="button"
+                      onClick={() => setDraftSection(sec)}
+                      className="px-2 py-0.5 rounded bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 text-[10.5px] border border-indigo-500/25"
+                    >
+                      + {sec.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {draftSection && (
+                <div className="space-y-2 pt-1">
+                  <textarea
+                    rows={2}
+                    autoFocus
+                    value={draftText}
+                    onChange={(e) => setDraftText(e.target.value)}
+                    placeholder={`Comment on "${draftSection.label}"...`}
+                    className="w-full px-3 py-1.5 rounded-lg bg-[#0a0a0e] border border-indigo-500/40 text-xs text-gray-200 focus:outline-none"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDraftSection(null)}
+                      className="px-2.5 py-1 rounded text-[11px] text-gray-400 hover:bg-gray-800"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!draftText.trim()}
+                      onClick={addSectionComment}
+                      className="px-3 py-1 rounded text-[11px] bg-indigo-600 text-white disabled:opacity-40"
+                    >
+                      Add Note
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {comments.map((c) => (
+                <div key={c.id} className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-xs text-gray-200 flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] font-mono text-indigo-300">{c.targetLabel}</div>
+                    <div>{c.text}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setComments((prev) => prev.filter((x) => x.id !== c.id))}
+                    className="text-[10px] text-gray-500 hover:text-red-400"
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* ── Footer Actions ── */}
-        <div className="flex items-center justify-between px-6 py-4 border-t border-gray-800/60 bg-[#0a0a0e] shrink-0">
-          <button
-            onClick={() => { onReject(); onClose(); }}
-            disabled={isGenerating}
-            className="px-4 py-2 rounded-lg text-[12px] font-medium text-red-400 hover:text-red-300
-                       bg-red-500/5 hover:bg-red-500/15 border border-red-500/20 hover:border-red-500/40
-                       transition-all duration-200 flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <span className="material-symbols-outlined text-[16px]">close</span>
-            Reject Plan
-          </button>
+        <div className="flex items-center justify-between px-6 py-4 border-t border-gray-800/60 bg-[#0a0a0e] shrink-0 gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => { onReject(); onClose(); }}
+              disabled={isGenerating}
+              className="px-4 py-2 rounded-lg text-[12px] font-medium text-red-400 hover:text-red-300
+                         bg-red-500/5 hover:bg-red-500/15 border border-red-500/20 hover:border-red-500/40
+                         transition-all duration-200 flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span className="material-symbols-outlined text-[16px]">close</span>
+              Reject Plan
+            </button>
+            {onSendFeedback && (
+              <button
+                type="button"
+                disabled={isGenerating || comments.length === 0}
+                onClick={() => {
+                  const formatted = formatReviewCommentsPrompt(
+                    { title: plan.objective || 'Implementation Plan', kind: 'plan', comments },
+                    comments
+                  );
+                  setComments([]);
+                  onClose();
+                  onSendFeedback(formatted);
+                }}
+                className="px-3.5 py-2 rounded-lg text-[12px] font-medium text-indigo-300 bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 disabled:opacity-40"
+              >
+                Send Feedback ({comments.length})
+              </button>
+            )}
+          </div>
           <button
             onClick={onApprove}
             disabled={isGenerating}

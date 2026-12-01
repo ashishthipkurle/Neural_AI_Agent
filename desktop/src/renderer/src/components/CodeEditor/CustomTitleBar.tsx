@@ -25,6 +25,9 @@ interface CustomTitleBarProps {
     hasUnsavedChanges: boolean;
     onNewFile: () => void;
     onOpenFolder: () => void;
+    onAddFolderToWorkspace?: () => void;
+    onOpenWorkspaceFile?: () => void;
+    onSaveWorkspaceFile?: () => void;
     onSave: () => void;
     onToggleTerminal: () => void;
     onRunCode?: () => void;
@@ -40,6 +43,9 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
     hasUnsavedChanges,
     onNewFile,
     onOpenFolder,
+    onAddFolderToWorkspace,
+    onOpenWorkspaceFile,
+    onSaveWorkspaceFile,
     onSave,
     onToggleTerminal,
     onRunCode,
@@ -186,6 +192,30 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
                                         <span>Open Folder…</span>
                                         <span className="text-[10px] text-[#8a879c] font-mono">Ctrl+O</span>
                                     </button>
+                                    {onAddFolderToWorkspace && (
+                                        <button
+                                            onClick={() => { onAddFolderToWorkspace(); setActiveMenu(null); }}
+                                            className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] dark:hover:text-[#a78bfa] flex items-center justify-between"
+                                        >
+                                            <span>Add Folder to Workspace…</span>
+                                        </button>
+                                    )}
+                                    {onOpenWorkspaceFile && (
+                                        <button
+                                            onClick={() => { onOpenWorkspaceFile(); setActiveMenu(null); }}
+                                            className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] dark:hover:text-[#a78bfa] flex items-center justify-between"
+                                        >
+                                            <span>Open Workspace from File…</span>
+                                        </button>
+                                    )}
+                                    {onSaveWorkspaceFile && (
+                                        <button
+                                            onClick={() => { onSaveWorkspaceFile(); setActiveMenu(null); }}
+                                            className="w-full px-3 py-1.5 text-left hover:bg-[#7c5cff]/10 hover:text-[#5838d6] dark:hover:text-[#a78bfa] flex items-center justify-between"
+                                        >
+                                            <span>Save Workspace As…</span>
+                                        </button>
+                                    )}
                                     <div className="h-px bg-[rgba(22,21,40,0.06)] dark:bg-[rgba(255,255,255,0.06)] my-1" />
                                     <button
                                         onClick={() => { onSave(); setActiveMenu(null); }}

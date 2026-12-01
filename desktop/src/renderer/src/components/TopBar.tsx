@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Cpu, Wifi, Clock, Minus, Square, X, Activity } from "lucide-react";
+import { Cpu, Wifi, Clock, Minus, Square, X, Activity, Settings } from "lucide-react";
 import type { AIState, SystemStats, AgentId } from "../types/neural";
 import { AGENTS } from "../types/neural";
 
@@ -33,6 +33,7 @@ interface TopBarProps {
   stats: SystemStats;
   accentRgb: [number, number, number];
   activeAgent?: AgentId;
+  onOpenSettings?: () => void;
   onMinimize?: () => void;
   onMaximize?: () => void;
   onClose?: () => void;
@@ -43,6 +44,7 @@ export default function TopBar({
   stats,
   accentRgb,
   activeAgent,
+  onOpenSettings,
   onMinimize,
   onMaximize,
   onClose,
@@ -196,6 +198,19 @@ export default function TopBar({
           <Clock size={12} className="text-[#6d6b80]" />
           <TopBarClock />
         </div>
+
+        {/* Global LLM & API Settings */}
+        {onOpenSettings && (
+          <button
+            onClick={onOpenSettings}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/80 hover:bg-white border border-[rgba(22,21,40,0.09)] hover:border-[#7c5cff]/50 shadow-sm text-xs font-medium text-[#16151f]/80 hover:text-[#5838d6] transition-colors"
+            title="LLM Providers, APIs & Routing Settings"
+            aria-label="Open LLM Settings"
+          >
+            <Settings size={12} />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+        )}
 
         {/* Window Controls */}
         <div className="flex items-center gap-1 ml-2 border-l border-[rgba(22,21,40,0.08)] pl-2">

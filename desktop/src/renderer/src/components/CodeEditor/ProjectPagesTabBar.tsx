@@ -17,6 +17,7 @@ export interface CodeProjectPage {
     id: string;
     name: string;
     path: string;
+    extraRoots?: string[];
     openFiles: {
         name: string;
         path: string;
@@ -129,15 +130,21 @@ export const ProjectPagesTabBar: React.FC<ProjectPagesTabBarProps> = ({
                 >
                     {pages.map((page, index) => {
                         const isActive = page.id === activePageId;
+                        const roots = [page.path, ...(page.extraRoots || [])].filter(Boolean);
                         const validFiles = (page.openFiles || []).filter(f => {
-                            if (!page.path) return true;
-                            if (f.path.startsWith('untitled') || f.path.startsWith('scratch:')) return true;
+                            if (roots.length === 0) return true;
+                            if (f.path.startsWith('untitled') || f.path.startsWith('scratch:') || f.path.startsWith('unsaved/')) return true;
                             const normF = f.path.replace(/\\/g, '/').toLowerCase();
-                            const normP = page.path.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
-                            return normF.startsWith(normP + '/');
+                            return roots.some(r => {
+                                const normP = r.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+                                return normF.startsWith(normP + '/');
+                            });
                         });
                         const openCount = validFiles.length;
-                        const displayPath = page.path || 'Scratch Workspace';
+                        const totalRoots = roots.length;
+                        const displayPath = totalRoots > 1
+                            ? `${page.path} (+${totalRoots - 1} folder${totalRoots - 1 === 1 ? '' : 's'})`
+                            : (page.path || 'Scratch Workspace');
 
                         return (
                             <div
@@ -179,6 +186,16 @@ export const ProjectPagesTabBar: React.FC<ProjectPagesTabBarProps> = ({
                                 ) : (
                                     <span className="max-w-[130px] truncate">
                                         {page.name || `Project ${index + 1}`}
+                                    </span>
+                                )}
+
+                                {/* Multi-root indicator pill */}
+                                {totalRoots > 1 && (
+                                    <span
+                                        className="px-1.5 py-0.2 rounded-full text-[9.5px] font-mono bg-[#5838d6]/12 text-[#5838d6] dark:text-[#c4b5fd] shrink-0"
+                                        title={`${totalRoots} workspace folders`}
+                                    >
+                                        {totalRoots}R
                                     </span>
                                 )}
 

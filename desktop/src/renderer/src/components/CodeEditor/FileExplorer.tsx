@@ -19,7 +19,9 @@ import {
     Check,
     Scissors,
     Clipboard,
-    CopyPlus
+    CopyPlus,
+    X,
+    Layers
 } from 'lucide-react';
 
 export interface FileNode {
@@ -27,6 +29,7 @@ export interface FileNode {
     path: string;
     type: 'file' | 'directory';
     children?: FileNode[];
+    isWorkspaceRoot?: boolean;
     isNew?: boolean;
     pendingStatus?: 'A' | 'M' | 'U';
     errorCount?: number;
@@ -56,6 +59,7 @@ interface InlineActionState {
 interface FileExplorerProps {
     rootPath: string | null;
     rootName: string;
+    workspaceRoots?: string[];
     files: FileNode[];
     activeFilePath: string | null;
     onSelectFile: (path: string) => void;
@@ -68,11 +72,14 @@ interface FileExplorerProps {
     onCreateFileInDir?: (dirPath: string, name: string) => Promise<void> | void;
     onCreateFolderInDir?: (dirPath: string, name: string) => Promise<void> | void;
     onRevealPath?: (path: string) => void;
+    onAddWorkspaceFolder?: () => void;
+    onRemoveWorkspaceFolder?: (rootPath: string) => void;
 }
 
 export const FileExplorer: React.FC<FileExplorerProps> = ({
     rootPath,
     rootName,
+    workspaceRoots,
     files,
     activeFilePath,
     onSelectFile,
@@ -84,9 +91,28 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     onRenamePath,
     onCreateFileInDir,
     onCreateFolderInDir,
-    onRevealPath
+    onRevealPath,
+    onAddWorkspaceFolder,
+    onRemoveWorkspaceFolder
 }) => {
     const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
+
+    // Auto-expand top-level multi-root workspace root folders
+    useEffect(() => {
+        const rootNodes = files.filter((f) => f.isWorkspaceRoot && f.type === 'directory').map((f) => f.path);
+        if (rootNodes.length === 0) return;
+        setExpandedFolders((prev) => {
+            let changed = false;
+            const next = new Set(prev);
+            for (const rp of rootNodes) {
+                if (!next.has(rp)) {
+                    next.add(rp);
+                    changed = true;
+                }
+            }
+            return changed ? next : prev;
+        });
+    }, [files]);
     const [loadingFolders, setLoadingFolders] = useState<Set<string>>(new Set());
     const [selectedIndex, setSelectedIndex] = useState<number>(-1);
     const [isTreeFocused, setIsTreeFocused] = useState<boolean>(false);
@@ -453,10 +479,21 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         >
             {/* Header: Title + actions */}
             <div className="h-10 px-3 border-b border-[rgba(22,21,40,0.06)] dark:border-[rgba(255,255,255,0.06)] flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6d6b80] dark:text-[#9a97b0] truncate max-w-[130px]">
-                    {rootName || 'Explorer'}
-                </span>
+                <div className="flex items-center gap-1.5 min-w-0 max-w-[130px]">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6d6b80] dark:text-[#9a97b0] truncate">
+                        {workspaceRoots && workspaceRoots.length > 1 ? `Workspace (${workspaceRoots.length})` : (rootName || 'Explorer')}
+                    </span>
+                </div>
                 <div className="flex items-center gap-1 text-[#6d6b80] dark:text-[#9a97b0]">
+                    {onAddWorkspaceFolder && (
+                        <button
+                            onClick={onAddWorkspaceFolder}
+                            title="Add Folder to Workspace…"
+                            className="explorer-action-btn p-1 rounded hover:bg-black/[0.05] dark:hover:bg-white/[0.05] hover:text-[#5838d6] dark:hover:text-[#a78bfa] transition-colors"
+                        >
+                            <Layers size={12} />
+                        </button>
+                    )}
                     <button
                         onClick={onCreateFile}
                         title="New file"
@@ -666,9 +703,23 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                                             className="flex-1 bg-white dark:bg-[#1a1829] px-1 py-0.5 rounded border border-[#7c5cff] text-[11px] font-mono text-[#16151f] dark:text-[#f3f2f8] focus:outline-none"
                                         />
                                     ) : (
-                                        <span className="truncate flex-1 font-mono text-[11.5px]">
+                                        <span className={`truncate flex-1 font-mono ${node.isWorkspaceRoot ? 'text-[11px] font-bold uppercase tracking-wide text-[#5838d6] dark:text-[#c4b5fd]' : 'text-[11.5px]'}`}>
                                             {node.name}
                                         </span>
+                                    )}
+
+                                    {node.isWorkspaceRoot && onRemoveWorkspaceFolder && (
+                                        <button
+                                            type="button"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                onRemoveWorkspaceFolder(node.path);
+                                            }}
+                                            title="Remove folder from workspace"
+                                            className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-black/[0.08] dark:hover:bg-white/10 text-[#8a879c] hover:text-rose-500 transition-opacity shrink-0"
+                                        >
+                                            <X size={11} />
+                                        </button>
                                     )}
 
                                     {/* Antigravity-style clean status indicator: borderless red error count / git letter / folder dot */}
@@ -946,6 +997,23 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                                 <Copy size={13} />
                                 <span>Copy Relative Path</span>
                             </button>
+
+                            {contextMenu.targetNode.isWorkspaceRoot && onRemoveWorkspaceFolder && (
+                                <>
+                                    <div className="my-1 border-t border-[rgba(22,21,40,0.06)] dark:border-[rgba(255,255,255,0.06)]" />
+                                    <button
+                                        onClick={() => {
+                                            const rp = contextMenu.targetNode!.path;
+                                            setContextMenu(null);
+                                            onRemoveWorkspaceFolder(rp);
+                                        }}
+                                        className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-colors"
+                                    >
+                                        <X size={13} />
+                                        <span>Remove Folder from Workspace</span>
+                                    </button>
+                                </>
+                            )}
                         </>
                     ) : (
                         <>
@@ -1004,6 +1072,18 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                                 <RefreshCw size={13} />
                                 <span>Refresh</span>
                             </button>
+                            {onAddWorkspaceFolder && (
+                                <button
+                                    onClick={() => {
+                                        onAddWorkspaceFolder();
+                                        setContextMenu(null);
+                                    }}
+                                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[#7c5cff]/10 hover:text-[#5838d6] dark:hover:text-[#a78bfa] transition-colors"
+                                >
+                                    <Layers size={13} />
+                                    <span>Add Folder to Workspace…</span>
+                                </button>
+                            )}
                         </>
                     )}
                 </div>,

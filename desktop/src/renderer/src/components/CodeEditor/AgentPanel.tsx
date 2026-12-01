@@ -28,10 +28,23 @@ import {
     CornerUpLeft,
     ImagePlus,
     Paperclip,
-    Upload
+    Upload,
+    Cpu,
+    Cloud,
+    Brain,
+    SlidersHorizontal,
+    Bot,
+    Plug,
+    History,
+    ClipboardList,
+    Users,
+    Globe,
 } from 'lucide-react'
+import type { AcpAgentEntry, ContextSkillItem, ArtifactRecord } from '../../types/electron'
 import {
     AgentStatus,
+    AgentEngineMode,
+    AgentPlanningMode,
     ModelOption,
     AVAILABLE_MODELS,
     TimelineEntry,
@@ -51,6 +64,21 @@ import {
     subscribeWorkspaceFileDrop,
     type WorkspaceDragItem,
 } from './workspaceDrag'
+import { MentionSlashPopover, type MentionSlashPopoverHandle } from './MentionSlashPopover'
+import {
+    detectComposerTrigger,
+    applyTriggerReplacement,
+    buildMentionInsertText,
+    getAllSlashCommands,
+    loadSavedPrompts,
+    saveCustomPrompt,
+    deleteCustomPrompt,
+    type MentionItem,
+    type ComposerTriggerMatch,
+    type SlashCommand,
+    type SavedPrompt,
+} from './mentionSlashTypes'
+import { CheckpointBadge, buildCheckpoints, type Checkpoint } from './CheckpointUI'
 
 export interface SendMessageAttachments {
     images?: ImageAttachment[]
@@ -70,6 +98,12 @@ interface AgentPanelProps {
     modelsLoading?: boolean
     onRefreshModels?: () => void
     onSelectModel: (modelId: string) => void
+    agentEngine?: AgentEngineMode
+    onChangeAgentEngine?: (engine: AgentEngineMode) => void
+    onOpenProviderSettings?: () => void
+    onOpenProtocolsSettings?: () => void
+    acpAgents?: AcpAgentEntry[]
+    contextSkills?: ContextSkillItem[]
     onSendMessage: (text: string, attachments?: SendMessageAttachments) => void
     onRedoMessage?: (userMessageId: string) => void
     onStopAgent: () => void
@@ -86,6 +120,16 @@ interface AgentPanelProps {
     onApplyCodeBlock?: (code: string) => void
     askBeforeEditing: boolean
     onToggleAskBeforeEditing: (val: boolean) => void
+    planningMode?: AgentPlanningMode
+    onTogglePlanningMode?: (mode: AgentPlanningMode) => void
+    artifacts?: ArtifactRecord[]
+    onOpenArtifacts?: (artifactId?: string) => void
+    onOpenManager?: () => void
+    managedAgentCount?: number
+    managedAgentNeedsApproval?: boolean
+    onToggleBrowser?: () => void
+    isBrowserOpen?: boolean
+    browserAgentActive?: boolean
     onApprovePlan?: () => void
     pendingPlan?: PlanStep[]
     sessions?: AgentChatSession[]
@@ -93,6 +137,13 @@ interface AgentPanelProps {
     onSelectSession?: (sessionId: string) => void
     onDeleteSession?: (sessionId: string) => void
     onRenameSession?: (sessionId: string, newTitle: string) => void
+    problems?: Array<{ filePath: string; line: number; message: string; severity: string }>
+    gitDiffFiles?: string[]
+    terminalLastOutput?: string
+    editorSelection?: string
+    onRestoreCheckpoint?: (checkpoint: Checkpoint) => void
+    workspaceFiles?: string[]
+    workspaceFolders?: string[]
 }
 
 function formatDuration(ms: number, compactSubSecond = false): string {
@@ -121,12 +172,13 @@ const LiveElapsedTimer: React.FC<{
         return () => window.clearInterval(id)
     }, [isRunning, startedAt])
 
-    const elapsed =
-        typeof durationMs === 'number' && !isRunning
+    const elapsed = !isRunning
+        ? typeof durationMs === 'number'
             ? durationMs
-            : startedAt
-            ? Math.max(0, now - startedAt)
-            : durationMs ?? 0
+            : 0
+        : startedAt
+        ? Math.max(0, now - startedAt)
+        : durationMs ?? 0
 
     return (
         <span className={`font-mono tabular-nums ${className}`}>
@@ -365,11 +417,11 @@ const MarkdownContent: React.FC<{
     )
 }
 
-function toolIcon(item: ToolCallItem) {
-    if (item.status === 'running') {
+function toolIcon(item: ToolCallItem, turnIsWorking = true) {
+    if (item.status === 'running' && turnIsWorking) {
         return <ShilpiSpinner size={12} className="text-[var(--brand)]" />
     }
-    if (item.status === 'error') {
+    if (item.status === 'error' || (item.status === 'running' && !turnIsWorking)) {
         return <AlertCircle size={12} className="text-[var(--warn)] shrink-0" />
     }
     switch (item.tool) {
@@ -410,6 +462,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     modelsLoading = false,
     onRefreshModels,
     onSelectModel,
+    agentEngine = 'auto',
+    onChangeAgentEngine,
+    onOpenProviderSettings,
+    onOpenProtocolsSettings,
+    acpAgents = [],
+    contextSkills = [],
     onSendMessage,
     onRedoMessage,
     onStopAgent,
@@ -426,11 +484,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     onApplyCodeBlock,
     askBeforeEditing,
     onToggleAskBeforeEditing,
+    planningMode = 'fast',
+    onTogglePlanningMode,
+    artifacts = [],
+    onOpenArtifacts,
+    onOpenManager,
+    managedAgentCount = 0,
+    managedAgentNeedsApproval = false,
+    onToggleBrowser,
+    isBrowserOpen = false,
+    browserAgentActive = false,
     onApprovePlan,
     sessions,
     activeSessionId,
     onSelectSession,
     onDeleteSession,
+    onRenameSession,
+    problems = [],
+    gitDiffFiles = [],
+    terminalLastOutput = '',
+    editorSelection = '',
+    onRestoreCheckpoint,
+    workspaceFiles = [],
+    workspaceFolders = [],
 }) => {
     const [input, setInput] = useState('')
     const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
@@ -452,12 +528,214 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const [showSessionDropdown, setShowSessionDropdown] = useState(false)
     const [customModelMode, setCustomModelMode] = useState(false)
     const [customModelInput, setCustomModelInput] = useState('')
+    const [showModelPicker, setShowModelPicker] = useState(false)
+    const [showEngineDropdown, setShowEngineDropdown] = useState(false)
+    const [modelSearchQuery, setModelSearchQuery] = useState('')
+    const [modelFilterTab, setModelFilterTab] = useState<'all' | 'cloud' | 'local'>('all')
     const sessionDropdownRef = useRef<HTMLDivElement>(null)
     const contextMenuRef = useRef<HTMLDivElement>(null)
+    const modelPickerRef = useRef<HTMLDivElement>(null)
+    const engineDropdownRef = useRef<HTMLDivElement>(null)
+    const modelSearchRef = useRef<HTMLInputElement>(null)
     const imageInputRef = useRef<HTMLInputElement>(null)
     const fileInputRef = useRef<HTMLInputElement>(null)
     const composerInputRef = useRef<HTMLTextAreaElement>(null)
+    const popoverRef = useRef<MentionSlashPopoverHandle>(null)
+    const [composerTrigger, setComposerTrigger] = useState<ComposerTriggerMatch | null>(null)
+    const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>(() => loadSavedPrompts())
+    const [showSavePromptModal, setShowSavePromptModal] = useState(false)
+    const [newPromptCommand, setNewPromptCommand] = useState('')
+    const [newPromptLabel, setNewPromptLabel] = useState('')
+    const [newPromptDesc, setNewPromptDesc] = useState('')
+    const [newPromptTemplate, setNewPromptTemplate] = useState('')
     const timelineEndRef = useRef<HTMLDivElement>(null)
+
+    const checkpoints = React.useMemo(() => buildCheckpoints(timeline), [timeline])
+    const checkpointByTurnId = React.useMemo(() => {
+        const m = new Map<string, Checkpoint>()
+        for (const cp of checkpoints) m.set(cp.id, cp)
+        return m
+    }, [checkpoints])
+
+    // ─── Mention & Slash autocomplete ────────────────────────────────
+    const mentionItems = React.useMemo<MentionItem[]>(() => {
+        const items: MentionItem[] = []
+        const seenFileKeys = new Set<string>()
+        const normKey = (p: string) => p.replace(/\\/g, '/').toLowerCase()
+        const toRel = (fp: string) => {
+            if (!workspaceRoot) return fp
+            const nr = workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '')
+            const nfp = fp.replace(/\\/g, '/')
+            if (nfp.toLowerCase().startsWith(nr.toLowerCase() + '/')) {
+                return nfp.slice(nr.length + 1)
+            }
+            return fp
+        }
+
+        for (const fp of openFiles) {
+            if (fp.startsWith('diff://')) continue
+            const k = normKey(fp)
+            if (seenFileKeys.has(k)) continue
+            seenFileKeys.add(k)
+            const name = fp.split(/[\\/]/).pop() || fp
+            const rel = toRel(fp)
+            const item: MentionItem = { kind: 'file', label: name, detail: rel, insertText: '', filePath: fp }
+            item.insertText = buildMentionInsertText(item)
+            items.push(item)
+        }
+
+        for (const fp of workspaceFiles.slice(0, 200)) {
+            const k = normKey(fp)
+            if (seenFileKeys.has(k)) continue
+            seenFileKeys.add(k)
+            const name = fp.split(/[\\/]/).pop() || fp
+            const rel = toRel(fp)
+            const item: MentionItem = { kind: 'file', label: name, detail: rel, insertText: '', filePath: fp }
+            item.insertText = buildMentionInsertText(item)
+            items.push(item)
+        }
+
+        for (const dir of workspaceFolders.slice(0, 80)) {
+            const name = dir.split(/[\\/]/).pop() || dir
+            const rel = toRel(dir)
+            const item: MentionItem = { kind: 'folder', label: name, detail: rel, insertText: '', filePath: dir }
+            item.insertText = buildMentionInsertText(item)
+            items.push(item)
+        }
+
+        // Extract top-level / common symbols from open files for @symbol:
+        if (openFileContents) {
+            const seenSymbols = new Set<string>()
+            const symRe = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|interface|type|enum|def|const)\s+([A-Za-z_][A-Za-z0-9_]*)/gm
+            for (const [fp, content] of Object.entries(openFileContents)) {
+                if (!content || fp.startsWith('diff://')) continue
+                const rel = toRel(fp)
+                symRe.lastIndex = 0
+                let m: RegExpExecArray | null
+                while ((m = symRe.exec(content)) !== null && seenSymbols.size < 80) {
+                    const symName = m[1]
+                    if (symName.length < 2 || seenSymbols.has(symName)) continue
+                    seenSymbols.add(symName)
+                    items.push({
+                        kind: 'symbol',
+                        label: symName,
+                        detail: rel,
+                        insertText: `@symbol:${symName}`,
+                        filePath: fp,
+                    })
+                }
+            }
+        }
+
+        items.push({
+            kind: 'selection',
+            label: '@selection',
+            detail: editorSelection ? `${editorSelection.split('\n').length} line(s) selected` : 'No active selection',
+            insertText: '@selection',
+        })
+        items.push({
+            kind: 'problems',
+            label: '@problems',
+            detail: `${problems.length} diagnostic${problems.length === 1 ? '' : 's'}`,
+            insertText: '@problems',
+        })
+        items.push({
+            kind: 'diff',
+            label: '@diff',
+            detail: `${gitDiffFiles.length} changed file${gitDiffFiles.length === 1 ? '' : 's'}`,
+            insertText: '@diff',
+        })
+        items.push({
+            kind: 'terminal',
+            label: '@terminal',
+            detail: terminalLastOutput ? 'Recent terminal output' : 'No recent output',
+            insertText: '@terminal',
+        })
+        return items
+    }, [workspaceFiles, workspaceFolders, openFiles, openFileContents, workspaceRoot, problems.length, gitDiffFiles.length, terminalLastOutput, editorSelection])
+
+    const slashCommands = React.useMemo<SlashCommand[]>(() => {
+        const base = getAllSlashCommands(savedPrompts)
+        const seen = new Set(base.map((c) => c.command.toLowerCase()))
+        const skillCmds: SlashCommand[] = (contextSkills || [])
+            .filter((s) => s.enabled && !seen.has(`/${s.name.toLowerCase()}`))
+            .map((s) => ({
+                command: `/${s.name}`,
+                label: s.name,
+                description: `[Skill] ${s.description}`,
+                icon: 'BookOpen',
+                promptTemplate: `Follow the "${s.name}" skill instructions (${s.filePath}):\n\n${s.instructions}`,
+                category: 'general' as const,
+                isCustom: false,
+                id: s.id,
+            }))
+        return [...base, ...skillCmds]
+    }, [savedPrompts, contextSkills])
+
+    const refreshTriggerAtCursor = (val: string, cursorPos: number) => {
+        setComposerTrigger(detectComposerTrigger(val, cursorPos))
+    }
+
+    const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+        const val = e.target.value
+        setInput(val)
+        refreshTriggerAtCursor(val, e.target.selectionStart ?? val.length)
+    }
+
+    const handleSelectMention = (item: MentionItem) => {
+        const el = composerInputRef.current
+        const trigger = composerTrigger
+        if (!el || !trigger) return
+        const cursorPos = el.selectionStart ?? input.length
+        const token = item.insertText || buildMentionInsertText(item)
+        const { nextValue, nextCursorPos } = applyTriggerReplacement(input, trigger.start, cursorPos, token)
+        setInput(nextValue)
+        setComposerTrigger(null)
+        setTimeout(() => {
+            el.focus()
+            el.setSelectionRange(nextCursorPos, nextCursorPos)
+        }, 0)
+    }
+
+    const handleSelectSlash = (cmd: SlashCommand) => {
+        const el = composerInputRef.current
+        const trigger = composerTrigger
+        if (!el || !trigger) return
+        const cursorPos = el.selectionStart ?? input.length
+        const { nextValue, nextCursorPos } = applyTriggerReplacement(input, trigger.start, cursorPos, cmd.command)
+        setInput(nextValue)
+        setComposerTrigger(null)
+        setTimeout(() => {
+            el.focus()
+            el.setSelectionRange(nextCursorPos, nextCursorPos)
+        }, 0)
+    }
+
+    const handleOpenSavePrompt = () => {
+        setComposerTrigger(null)
+        setNewPromptCommand('')
+        setNewPromptLabel('')
+        setNewPromptDesc('')
+        setNewPromptTemplate(input.trim() && !input.trim().startsWith('/') ? input.trim() : '{{selection_or_file}}')
+        setShowSavePromptModal(true)
+    }
+
+    const handleSavePromptSubmit = () => {
+        if (!newPromptCommand.trim() || !newPromptTemplate.trim()) return
+        const updated = saveCustomPrompt({
+            command: newPromptCommand,
+            label: newPromptLabel.trim() || undefined,
+            description: newPromptDesc.trim() || undefined,
+            promptTemplate: newPromptTemplate,
+        })
+        setSavedPrompts(updated)
+        setShowSavePromptModal(false)
+    }
+
+    const handleDeleteSavedPrompt = (idOrCmd: string) => {
+        const updated = deleteCustomPrompt(idOrCmd)
+        setSavedPrompts(updated)
+    }
 
     const autoModelOption: ModelOption = AVAILABLE_MODELS.find((m) => m.id === 'auto') || {
         id: 'auto',
@@ -466,12 +744,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         capacity: 'Best working model',
     }
     const modelOptions = availableModels && availableModels.length > 0 ? availableModels : [autoModelOption]
-    const readyModels = modelOptions.filter(
-        (m) => m.id !== 'auto' && !m.heavy && m.available !== false && !m.retired && !m.visionOnly
+    const usableModels = modelOptions.filter(
+        (m) => m.id !== 'auto' && m.available !== false && !m.retired && !m.visionOnly
     )
-    const heavyModels = modelOptions.filter(
-        (m) => m.id !== 'auto' && m.heavy && m.available !== false && !m.retired && !m.visionOnly
-    )
+    const readyModels = usableModels.filter((m) => !m.heavy)
+    const heavyModels = usableModels.filter((m) => m.heavy)
+    const cloudModels = usableModels.filter((m) => m.tag === 'cloud' || m.tag === 'cloud free')
+    const localModels = usableModels
+        .filter((m) => m.tag !== 'cloud' && m.tag !== 'cloud free')
+        .sort((a, b) => Number(Boolean(a.heavy)) - Number(Boolean(b.heavy)))
     const hasStrongerReadyModel = readyModels.some(
         (m) => !/phi3|phi-3|1\.5b|0\.5b|1\.3b|tiny/i.test(m.id)
     )
@@ -479,11 +760,73 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const activeModel = modelOptions.find((m) => m.id === selectedModel) || {
         id: selectedModel,
         name: selectedModel,
-        tag: 'local' as const,
+        tag: /(:cloud|-cloud)$/i.test(selectedModel) ? ('cloud' as const) : ('local' as const),
         capacity: 'Custom',
     }
     const activeSession = (sessions && sessions.find((s) => s.id === activeSessionId)) || (sessions && sessions[0])
     const isBusy = status === 'planning' || status === 'coding'
+
+    const formatModelMeta = (m: ModelOption) => {
+        if (m.id === 'auto') {
+            return {
+                displayName: 'Auto',
+                bracketSpecs: 'Smart Route · Best Fit',
+                isCloud: false,
+                isAuto: true,
+                specsList: ['Smart Route', 'Best Fit'] as string[],
+            }
+        }
+        const isCloud = m.tag === 'cloud' || m.tag === 'cloud free'
+        const rawId = m.id || ''
+        const idParamMatch = rawId.match(/(\d+(?:\.\d+)?[bm])(?=$|[^a-z0-9])/i)
+        const capParamMatch = (m.capacity || '').match(/(\d+(?:\.\d+)?[bm])/i)
+        const param =
+            m.params ||
+            (idParamMatch ? idParamMatch[1].toUpperCase() : undefined) ||
+            (capParamMatch ? capParamMatch[1].toUpperCase() : undefined)
+
+        let cleanName = (m.name || m.id || '').replace(/\s*\(Ollama\)\s*/i, '').replace(/\s+Cloud$/i, '').trim()
+        if (param) {
+            const escaped = param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            cleanName = cleanName.replace(new RegExp(`\\s+${escaped}$`, 'i'), '').trim() || cleanName
+        }
+
+        const thinking =
+            typeof m.thinking === 'boolean'
+                ? m.thinking
+                : /(r1|reasoner|o1|o3|o4|sonnet-4|opus-4|gemini-2\.5|qwen3|gpt-oss|kimi-k2|glm-5|minimax-m2)/i.test(rawId)
+        const vision =
+            typeof m.vision === 'boolean'
+                ? m.vision
+                : /(gpt-4o|gpt-4\.1|claude|gemini|-vl|llava|kimi-k2)/i.test(rawId)
+        const tools = Boolean(m.tools)
+
+        const specsList: string[] = []
+        if (param) specsList.push(param)
+        if (thinking) specsList.push('Thinking')
+        if (vision) specsList.push('Vision')
+        if (tools) specsList.push('Tools')
+        if (!isCloud && typeof m.sizeGb === 'number' && m.sizeGb > 0) {
+            specsList.push(`${m.sizeGb.toFixed(1)}GB`)
+        }
+        if (m.heavy) specsList.push('Low RAM')
+        if (specsList.length <= (param ? 1 : 0)) {
+            if (/mini|1\.5b|compact|light/i.test(rawId + ' ' + (m.capacity || ''))) specsList.push('Fast')
+            else if (/coder|code/i.test(rawId)) specsList.push('Code')
+        }
+
+        return {
+            displayName: cleanName,
+            bracketSpecs: specsList.join(' · '),
+            isCloud,
+            isAuto: false,
+            specsList,
+            thinking,
+            vision,
+            tools,
+            param,
+        }
+    }
 
     useEffect(() => {
         const handleClickOutside = (e: MouseEvent) => {
@@ -492,6 +835,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             }
             if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
                 setShowContextMenu(false)
+            }
+            if (modelPickerRef.current && !modelPickerRef.current.contains(e.target as Node)) {
+                setShowModelPicker(false)
+                setModelSearchQuery('')
+            }
+            if (engineDropdownRef.current && !engineDropdownRef.current.contains(e.target as Node)) {
+                setShowEngineDropdown(false)
             }
         }
         document.addEventListener('mousedown', handleClickOutside)
@@ -763,12 +1113,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             files: pendingFiles.length > 0 ? pendingFiles : undefined,
         })
         setInput('')
+        setComposerTrigger(null)
         setPendingImages([])
         setPendingFiles([])
         setShowContextMenu(false)
     }
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+        // Let the popover handle navigation keys first
+        if (composerTrigger && popoverRef.current) {
+            const handled = popoverRef.current.handleKeyDown(e)
+            if (handled) {
+                return
+            }
+        }
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault()
             if (!isBusy) handleSendWithAttachments()
@@ -945,6 +1303,62 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         </div>
                     )}
 
+                    {onToggleBrowser && (
+                        <button
+                            type="button"
+                            onClick={onToggleBrowser}
+                            title="Toggle Embedded Browser Subagent Pane"
+                            className={`px-2 py-1 rounded-lg text-[10.5px] font-medium flex items-center gap-1 transition-colors ${
+                                isBrowserOpen
+                                    ? 'bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff]'
+                                    : 'text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07]'
+                            }`}
+                        >
+                            <Globe size={11} className={browserAgentActive ? 'text-amber-500 animate-pulse' : 'text-[#5b46e8] dark:text-[#a792ff]'} />
+                            <span>Browser</span>
+                        </button>
+                    )}
+
+                    {onOpenManager && (
+                        <button
+                            type="button"
+                            onClick={onOpenManager}
+                            title="Open Multi-Agent Manager & Parallel Git Worktrees"
+                            className="px-2 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-1 transition-colors"
+                        >
+                            <Users size={11} className={managedAgentNeedsApproval ? 'text-amber-500 animate-pulse' : 'text-[#5b46e8] dark:text-[#a792ff]'} />
+                            <span>Agents</span>
+                            {managedAgentCount > 0 && (
+                                <span
+                                    className={`px-1 rounded text-[9.5px] font-mono ${
+                                        managedAgentNeedsApproval
+                                            ? 'bg-amber-500 text-white'
+                                            : 'bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff]'
+                                    }`}
+                                >
+                                    {managedAgentCount}
+                                </span>
+                            )}
+                        </button>
+                    )}
+
+                    {onOpenArtifacts && (
+                        <button
+                            type="button"
+                            onClick={() => onOpenArtifacts()}
+                            title="View Artifacts, Plans, Walkthroughs & Inline Review History"
+                            className="px-2 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-1 transition-colors"
+                        >
+                            <History size={11} className="text-[#5b46e8] dark:text-[#a792ff]" />
+                            <span>Artifacts</span>
+                            {artifacts.length > 0 && (
+                                <span className="px-1 rounded bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff] text-[9.5px] font-mono">
+                                    {artifacts.length}
+                                </span>
+                            )}
+                        </button>
+                    )}
+
                     <button
                         onClick={onNewChat}
                         title="New Chat"
@@ -957,21 +1371,193 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
             {/* 2. Compact Minimalist Context & Mode Strip */}
             <div className="px-3.5 py-1.5 border-b border-black/[0.05] dark:border-white/[0.07] bg-black/[0.012] dark:bg-white/[0.015] flex flex-col gap-1.5 shrink-0">
-                <div className="flex items-center justify-between gap-2 min-w-0">
-                    {currentFilePath ? (
+                <div className="flex items-center justify-between gap-1 min-w-0">
+                    <div className="min-w-0 flex-1 flex items-center">
+                        {currentFilePath ? (
+                            <button
+                                type="button"
+                                onClick={() => onOpenFile?.(currentFilePath)}
+                                className="px-2 py-0.5 rounded-lg bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] text-[var(--ink-2)] dark:text-slate-300 text-[10.5px] font-mono flex items-center gap-1 min-w-0 max-w-[155px] transition-colors"
+                                title={currentFilePath}
+                            >
+                                <FileText size={10} className="text-[#5b46e8] shrink-0" />
+                                <span className="truncate">{currentFilePath.split(/[\\/]/).pop()}</span>
+                            </button>
+                        ) : (
+                            <span className="text-[10.5px] text-[var(--ink-3)] truncate">
+                                Workspace Context
+                            </span>
+                        )}
+                    </div>
+
+                    {onChangeAgentEngine && (
+                        <div ref={engineDropdownRef} className="relative shrink-0">
+                            {(() => {
+                                const isAcp = agentEngine.startsWith('acp:')
+                                const enabledAcp = (acpAgents || []).filter((a) => a.enabled)
+                                const activeAcp = isAcp
+                                    ? enabledAcp.find((a) => `acp:${a.id}` === agentEngine) ||
+                                      (acpAgents || []).find((a) => `acp:${a.id}` === agentEngine)
+                                    : undefined
+                                const label = isAcp
+                                    ? activeAcp?.name || 'ACP Agent'
+                                    : agentEngine === 'auto'
+                                    ? 'Hybrid'
+                                    : agentEngine === 'opencode'
+                                    ? 'Shilpi 2'
+                                    : 'Shilpi Classic'
+                                return (
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowEngineDropdown((p) => !p)}
+                                            className={`px-1.5 py-0.5 rounded-lg text-[10px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
+                                                isAcp
+                                                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                                    : agentEngine === 'opencode'
+                                                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                                    : agentEngine === 'classic'
+                                                    ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                                                    : 'bg-black/[0.03] dark:bg-white/[0.05] text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.06]'
+                                            }`}
+                                            title="Switch coding engine or external ACP agent"
+                                        >
+                                            {isAcp ? (
+                                                <Bot size={10} className="shrink-0" />
+                                            ) : (
+                                                <Cpu size={10} className="shrink-0" />
+                                            )}
+                                            <span className="max-w-[92px] truncate">{label}</span>
+                                            <ChevronDown size={9} className="shrink-0 opacity-70" />
+                                        </button>
+
+                                        {showEngineDropdown && (
+                                            <div className="absolute right-0 top-[calc(100%+4px)] w-56 rounded-xl border border-black/[0.10] dark:border-white/[0.12] bg-white dark:bg-[#191b27] shadow-xl z-50 py-1 text-[11px]">
+                                                <div className="px-2.5 py-1 text-[9.5px] font-semibold uppercase tracking-wider text-[var(--ink-3)]">
+                                                    Built-in Engines
+                                                </div>
+                                                {(
+                                                    [
+                                                        { id: 'auto', title: 'Hybrid (Auto)', desc: 'Shilpi 2 + Classic fallback' },
+                                                        { id: 'opencode', title: 'Shilpi 2', desc: 'OpenCode + LSP + MCP' },
+                                                        { id: 'classic', title: 'Shilpi Classic', desc: 'Compact harness + MCP' },
+                                                    ] as const
+                                                ).map((item) => (
+                                                    <button
+                                                        key={item.id}
+                                                        type="button"
+                                                        onClick={() => {
+                                                            onChangeAgentEngine(item.id)
+                                                            setShowEngineDropdown(false)
+                                                        }}
+                                                        className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between hover:bg-black/[0.04] dark:hover:bg-white/[0.06] ${
+                                                            agentEngine === item.id
+                                                                ? 'text-[#5b46e8] dark:text-[#a78bfa] font-semibold'
+                                                                : 'text-[var(--ink)] dark:text-slate-200'
+                                                        }`}
+                                                    >
+                                                        <div>
+                                                            <div>{item.title}</div>
+                                                            <div className="text-[9.5px] text-[var(--ink-3)] font-normal">
+                                                                {item.desc}
+                                                            </div>
+                                                        </div>
+                                                        {agentEngine === item.id && <Check size={11} />}
+                                                    </button>
+                                                ))}
+
+                                                {enabledAcp.length > 0 && (
+                                                    <>
+                                                        <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
+                                                        <div className="px-2.5 py-1 text-[9.5px] font-semibold uppercase tracking-wider text-[var(--ink-3)]">
+                                                            External ACP Agents
+                                                        </div>
+                                                        {enabledAcp.map((ag) => {
+                                                            const modeId: AgentEngineMode = `acp:${ag.id}`
+                                                            const selected = agentEngine === modeId
+                                                            return (
+                                                                <button
+                                                                    key={ag.id}
+                                                                    type="button"
+                                                                    onClick={() => {
+                                                                        onChangeAgentEngine(modeId)
+                                                                        setShowEngineDropdown(false)
+                                                                    }}
+                                                                    className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between hover:bg-black/[0.04] dark:hover:bg-white/[0.06] ${
+                                                                        selected
+                                                                            ? 'text-indigo-600 dark:text-indigo-300 font-semibold'
+                                                                            : 'text-[var(--ink)] dark:text-slate-200'
+                                                                    }`}
+                                                                >
+                                                                    <div className="min-w-0">
+                                                                        <div className="truncate flex items-center gap-1">
+                                                                            <Bot size={10} className="shrink-0" />
+                                                                            <span className="truncate">{ag.name}</span>
+                                                                        </div>
+                                                                        <div className="text-[9.5px] font-mono text-[var(--ink-3)] truncate">
+                                                                            {ag.command}
+                                                                        </div>
+                                                                    </div>
+                                                                    {selected && <Check size={11} className="shrink-0" />}
+                                                                </button>
+                                                            )
+                                                        })}
+                                                    </>
+                                                )}
+
+                                                {onOpenProtocolsSettings && (
+                                                    <>
+                                                        <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setShowEngineDropdown(false)
+                                                                onOpenProtocolsSettings()
+                                                            }}
+                                                            className="w-full px-2.5 py-1.5 text-left flex items-center gap-1.5 text-[#5b46e8] dark:text-[#a78bfa] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                                                        >
+                                                            <Plug size={11} />
+                                                            <span>Configure MCP / ACP...</span>
+                                                        </button>
+                                                    </>
+                                                )}
+                                            </div>
+                                        )}
+                                    </>
+                                )
+                            })()}
+                        </div>
+                    )}
+
+                    {onOpenProviderSettings && (
                         <button
                             type="button"
-                            onClick={() => onOpenFile?.(currentFilePath)}
-                            className="px-2 py-0.5 rounded-lg bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] text-[var(--ink-2)] dark:text-slate-300 text-[10.5px] font-mono flex items-center gap-1 min-w-0 max-w-[180px] transition-colors"
-                            title={currentFilePath}
+                            onClick={onOpenProviderSettings}
+                            className="p-1 rounded-lg bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] text-[var(--ink-3)] hover:text-[var(--ink)] dark:hover:text-white shrink-0 transition-colors"
+                            title="Configure Local Servers & Cloud API Keys"
                         >
-                            <FileText size={10} className="text-[#5b46e8] shrink-0" />
-                            <span className="truncate">{currentFilePath.split(/[\\/]/).pop()}</span>
+                            <SlidersHorizontal size={10} />
                         </button>
-                    ) : (
-                        <span className="text-[10.5px] text-[var(--ink-3)] truncate">
-                            Workspace Context
-                        </span>
+                    )}
+
+                    {onTogglePlanningMode && (
+                        <button
+                            type="button"
+                            onClick={() => onTogglePlanningMode(planningMode === 'plan' ? 'fast' : 'plan')}
+                            className={`px-2 py-0.5 rounded-lg text-[10.5px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
+                                planningMode === 'plan'
+                                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                    : 'bg-black/[0.03] dark:bg-white/[0.05] text-[var(--ink-3)] dark:text-slate-400 hover:text-[var(--ink)]'
+                            }`}
+                            title={
+                                planningMode === 'plan'
+                                    ? 'Plan Mode: drafts an implementation plan for your approval before making edits'
+                                    : 'Fast Mode: executes edits directly — click to switch to Plan Mode'
+                            }
+                        >
+                            <ClipboardList size={10} />
+                            <span>{planningMode === 'plan' ? 'Plan' : 'Fast'}</span>
+                        </button>
                     )}
 
                     <button
@@ -1117,28 +1703,38 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                     <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.09] bg-black/[0.015] dark:bg-white/[0.025] px-3 py-2.5 flex flex-col gap-1.5">
                                         {steps.map((st) => (
                                             <div key={st.id} className="flex items-center gap-2 text-[11.5px]">
-                                                {st.status === 'completed' ? (
-                                                    <CheckCircle2 size={13} className="text-[#0f9d74] dark:text-emerald-400 shrink-0" />
-                                                ) : st.status === 'in_progress' ? (
-                                                    <ShilpiStepDots size={13} />
-                                                ) : st.status === 'failed' ? (
-                                                    <AlertCircle size={13} className="text-[#e5484d] shrink-0" />
-                                                ) : (
-                                                    <Circle size={13} strokeWidth={1.6} className="text-[var(--ink-3)] shrink-0 opacity-55" />
-                                                )}
-                                                <span
-                                                    className={
-                                                        st.status === 'in_progress'
-                                                            ? 'font-medium text-[var(--ink)] dark:text-white'
-                                                            : st.status === 'completed'
-                                                            ? 'text-[var(--ink-2)] dark:text-slate-300'
-                                                            : st.status === 'failed'
-                                                            ? 'text-rose-600 dark:text-rose-400'
-                                                            : 'text-[var(--ink-3)] dark:text-slate-500'
-                                                    }
-                                                >
-                                                    {st.title}
-                                                </span>
+                                                {(() => {
+                                                    const effectiveStatus =
+                                                        st.status === 'in_progress' && entry.isWorking === false
+                                                            ? 'failed'
+                                                            : st.status
+                                                    return (
+                                                        <>
+                                                            {effectiveStatus === 'completed' ? (
+                                                                <CheckCircle2 size={13} className="text-[#0f9d74] dark:text-emerald-400 shrink-0" />
+                                                            ) : effectiveStatus === 'in_progress' ? (
+                                                                <ShilpiStepDots size={13} />
+                                                            ) : effectiveStatus === 'failed' ? (
+                                                                <AlertCircle size={13} className="text-[#e5484d] shrink-0" />
+                                                            ) : (
+                                                                <Circle size={13} strokeWidth={1.6} className="text-[var(--ink-3)] shrink-0 opacity-55" />
+                                                            )}
+                                                            <span
+                                                                className={
+                                                                    effectiveStatus === 'in_progress'
+                                                                        ? 'font-medium text-[var(--ink)] dark:text-white'
+                                                                        : effectiveStatus === 'completed'
+                                                                        ? 'text-[var(--ink-2)] dark:text-slate-300'
+                                                                        : effectiveStatus === 'failed'
+                                                                        ? 'text-rose-600 dark:text-rose-400'
+                                                                        : 'text-[var(--ink-3)] dark:text-slate-500'
+                                                                }
+                                                            >
+                                                                {st.title}
+                                                            </span>
+                                                        </>
+                                                    )
+                                                })()}
                                             </div>
                                         ))}
                                     </div>
@@ -1210,7 +1806,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                                 }`}
                                                             >
                                                                 <div className="flex items-center gap-1.5 min-w-0">
-                                                                    {toolIcon(tool)}
+                                                                    {toolIcon(tool, entry.isWorking !== false)}
                                                                     <span className="text-[var(--ink-3)] dark:text-slate-400 shrink-0">
                                                                         {tool.label}
                                                                     </span>
@@ -1248,7 +1844,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                                         <LiveElapsedTimer
                                                                             startedAt={tool.startedAt}
                                                                             durationMs={tool.durationMs}
-                                                                            isRunning={tool.status === 'running'}
+                                                                            isRunning={tool.status === 'running' && entry.isWorking !== false}
                                                                             compactSubSecond
                                                                             className="text-[10px] text-[var(--ink-3)] dark:text-slate-500"
                                                                         />
@@ -1343,6 +1939,62 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         )}
                                     </div>
                                 )}
+
+                                {/* Phase B: Inline Turn Checkpoint Badge */}
+                                {onRestoreCheckpoint && checkpointByTurnId.has(entry.id) && (
+                                    <CheckpointBadge
+                                        checkpoint={checkpointByTurnId.get(entry.id)!}
+                                        isLatest={checkpoints.length > 0 && checkpoints[checkpoints.length - 1].id === entry.id}
+                                        onRestore={(cp) => onRestoreCheckpoint(cp)}
+                                    />
+                                )}
+
+                                {/* Phase D: Turn Artifact Review Chips */}
+                                {onOpenArtifacts && (() => {
+                                    const turnArtifacts = artifacts.filter(
+                                        (a) => a.turnId === entry.id || a.id === entry.planArtifactId || entry.artifactIds?.includes(a.id)
+                                    )
+                                    if (turnArtifacts.length === 0) return null
+                                    return (
+                                        <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                                            {turnArtifacts.map((art) => {
+                                                const openCnt = (art.comments || []).filter((c) => c.status === 'open').length
+                                                return (
+                                                    <button
+                                                        key={art.id}
+                                                        type="button"
+                                                        onClick={() => onOpenArtifacts(art.id)}
+                                                        className={`px-2 py-0.5 rounded-lg text-[10.5px] font-medium border flex items-center gap-1 transition-colors ${
+                                                            art.kind === 'plan' && art.status !== 'approved'
+                                                                ? 'border-[#5b46e8]/40 bg-[#5b46e8]/12 text-[#5b46e8] dark:text-[#a792ff] hover:bg-[#5b46e8]/20'
+                                                                : 'border-black/[0.08] dark:border-white/[0.10] bg-black/[0.02] dark:bg-white/[0.03] text-[var(--ink-2)] dark:text-slate-300 hover:border-[#5b46e8]/40'
+                                                        }`}
+                                                    >
+                                                        <History size={10} />
+                                                        <span>
+                                                            {art.kind === 'plan'
+                                                                ? art.status === 'approved'
+                                                                    ? 'Plan (Approved)'
+                                                                    : 'Review Plan'
+                                                                : art.kind === 'walkthrough'
+                                                                ? 'Walkthrough'
+                                                                : art.kind === 'diff'
+                                                                ? 'Diff Artifact'
+                                                                : art.kind === 'task_list'
+                                                                ? 'Task List'
+                                                                : art.title}
+                                                        </span>
+                                                        {openCnt > 0 && (
+                                                            <span className="px-1 rounded-full bg-[#5b46e8] text-white text-[9px]">
+                                                                {openCnt}
+                                                            </span>
+                                                        )}
+                                                    </button>
+                                                )
+                                            })}
+                                        </div>
+                                    )
+                                })()}
                             </div>
                         )
                     }
@@ -1371,18 +2023,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                     </span>
                                 </div>
                                 <div className="flex flex-col gap-1.5">
-                                    {entry.steps.map((st) => (
-                                        <div key={st.id} className="flex items-start gap-2 text-xs">
-                                            {st.status === 'completed' ? (
-                                                <CheckCircle2 size={13} className="text-[#0f9d74] mt-0.5 shrink-0" />
-                                            ) : st.status === 'in_progress' ? (
-                                                <ShilpiSpinner size={13} className="mt-0.5" />
-                                            ) : (
-                                                <Circle size={13} className="text-[var(--ink-3)] mt-0.5 shrink-0" />
-                                            )}
-                                            <span className="leading-snug text-[var(--ink)] dark:text-slate-100">{st.title}</span>
-                                        </div>
-                                    ))}
+                                    {entry.steps.map((st) => {
+                                        const effectiveStatus =
+                                            st.status === 'in_progress' && entry.isWorking === false ? 'failed' : st.status
+                                        return (
+                                            <div key={st.id} className="flex items-start gap-2 text-xs">
+                                                {effectiveStatus === 'completed' ? (
+                                                    <CheckCircle2 size={13} className="text-[#0f9d74] mt-0.5 shrink-0" />
+                                                ) : effectiveStatus === 'in_progress' ? (
+                                                    <ShilpiSpinner size={13} className="mt-0.5" />
+                                                ) : effectiveStatus === 'failed' ? (
+                                                    <AlertCircle size={13} className="text-[#e5484d] mt-0.5 shrink-0" />
+                                                ) : (
+                                                    <Circle size={13} className="text-[var(--ink-3)] mt-0.5 shrink-0" />
+                                                )}
+                                                <span className="leading-snug text-[var(--ink)] dark:text-slate-100">{st.title}</span>
+                                            </div>
+                                        )
+                                    })}
                                 </div>
                                 {onApprovePlan && status === 'planning' && (
                                     <button
@@ -1805,12 +2463,91 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     onDrop={(e) => {
                         void handleComposerDrop(e)
                     }}
-                    className={`rounded-2xl border bg-white dark:bg-[#191b27] shadow-sm transition-colors ${
+                    className={`relative rounded-2xl border bg-white dark:bg-[#191b27] shadow-sm transition-colors ${
                         isDraggingOver
                             ? 'border-[#5b46e8] ring-2 ring-[#5b46e8]/25 bg-[#5b46e8]/[0.03]'
                             : 'border-black/[0.10] dark:border-white/[0.12] focus-within:border-[#5b46e8]/60'
                     }`}
                 >
+                    {/* @mention / /slash autocomplete popover */}
+                    <MentionSlashPopover
+                        ref={popoverRef}
+                        mode={composerTrigger?.mode ?? null}
+                        query={composerTrigger?.query ?? ''}
+                        mentionItems={mentionItems}
+                        slashCommands={slashCommands}
+                        onSelectMention={handleSelectMention}
+                        onSelectSlash={handleSelectSlash}
+                        onOpenSavePrompt={handleOpenSavePrompt}
+                        onDeleteSavedPrompt={handleDeleteSavedPrompt}
+                        onClose={() => setComposerTrigger(null)}
+                    />
+
+                    {/* Inline Save Custom Prompt drawer */}
+                    {showSavePromptModal && (
+                        <div className="absolute bottom-[calc(100%+4px)] left-0 right-0 z-50 rounded-xl border border-black/[0.12] dark:border-white/[0.14] bg-white dark:bg-[#1d1f2e] shadow-xl p-3 flex flex-col gap-2">
+                            <div className="flex items-center justify-between">
+                                <span className="text-[11px] font-semibold text-[var(--ink)] dark:text-white">
+                                    Save Custom /Slash Prompt
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowSavePromptModal(false)}
+                                    className="p-0.5 rounded text-[var(--ink-3)] hover:text-[var(--ink)]"
+                                >
+                                    <X size={12} />
+                                </button>
+                            </div>
+                            <div className="grid grid-cols-2 gap-1.5">
+                                <input
+                                    type="text"
+                                    value={newPromptCommand}
+                                    onChange={(e) => setNewPromptCommand(e.target.value)}
+                                    placeholder="/my-command"
+                                    className="px-2 py-1 rounded-lg border border-black/[0.10] dark:border-white/[0.12] bg-transparent text-[11px] font-mono text-[var(--ink)] dark:text-white focus:outline-none focus:border-[#5b46e8]"
+                                />
+                                <input
+                                    type="text"
+                                    value={newPromptLabel}
+                                    onChange={(e) => setNewPromptLabel(e.target.value)}
+                                    placeholder="Label (optional)"
+                                    className="px-2 py-1 rounded-lg border border-black/[0.10] dark:border-white/[0.12] bg-transparent text-[11px] text-[var(--ink)] dark:text-white focus:outline-none focus:border-[#5b46e8]"
+                                />
+                            </div>
+                            <input
+                                type="text"
+                                value={newPromptDesc}
+                                onChange={(e) => setNewPromptDesc(e.target.value)}
+                                placeholder="Short description (optional)"
+                                className="px-2 py-1 rounded-lg border border-black/[0.10] dark:border-white/[0.12] bg-transparent text-[11px] text-[var(--ink)] dark:text-white focus:outline-none focus:border-[#5b46e8]"
+                            />
+                            <textarea
+                                value={newPromptTemplate}
+                                onChange={(e) => setNewPromptTemplate(e.target.value)}
+                                rows={3}
+                                placeholder="Prompt template (supports {{selection_or_file}}, {{problems}}, {{diff}}, {{terminal}})"
+                                className="px-2 py-1 rounded-lg border border-black/[0.10] dark:border-white/[0.12] bg-transparent text-[11px] font-mono text-[var(--ink)] dark:text-white focus:outline-none focus:border-[#5b46e8] resize-none"
+                            />
+                            <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowSavePromptModal(false)}
+                                    className="px-2.5 py-1 rounded-lg text-[11px] text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10"
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleSavePromptSubmit}
+                                    disabled={!newPromptCommand.trim() || !newPromptTemplate.trim()}
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[#5b46e8] text-white hover:bg-[#4c38d4] disabled:opacity-40"
+                                >
+                                    Save Prompt
+                                </button>
+                            </div>
+                        </div>
+                    )}
+
                     {isDraggingOver && (
                         <div className="mx-3 mt-2 px-2.5 py-1 rounded-lg bg-[#5b46e8]/10 border border-dashed border-[#5b46e8]/45 text-[11px] font-medium text-[#5b46e8] dark:text-[#a792ff] flex items-center gap-1.5 pointer-events-none">
                             <Paperclip size={11} />
@@ -1862,8 +2599,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     <textarea
                         ref={composerInputRef}
                         value={input}
-                        onChange={(e) => setInput(e.target.value)}
+                        onChange={handleComposerChange}
                         onKeyDown={handleKeyDown}
+                        onClick={(e) => refreshTriggerAtCursor(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+                        onKeyUp={(e) => refreshTriggerAtCursor(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
                         onPaste={handleComposerPaste}
                         onDragOver={(e) => {
                             if (isFileDropEvent(e)) {
@@ -1881,7 +2620,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         placeholder={
                             isBusy
                                 ? 'Shilpi is working…'
-                                : 'Ask Shilpi to write, edit, or run code… (paste or drop images/files)'
+                                : 'Ask Shilpi… Type @ to mention files/context, / for commands'
                         }
                         rows={2}
                         className="w-full resize-none px-3.5 pt-2.5 pb-1.5 text-[12.5px] text-[var(--ink)] dark:text-slate-100 placeholder:text-[var(--ink-3)] focus:outline-none bg-transparent leading-relaxed"
@@ -1947,64 +2686,318 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         <X size={11} />
                                     </button>
                                 </div>
-                            ) : (
-                                <>
-                                    <div className="relative flex-1 min-w-0">
-                                        <select
-                                            value={selectedModel}
-                                            onChange={(e) => {
-                                                if (e.target.value === '__custom__') {
-                                                    setCustomModelInput(hasCustomSelected ? selectedModel : '')
-                                                    setCustomModelMode(true)
-                                                    return
-                                                }
-                                                onSelectModel(e.target.value)
-                                            }}
-                                            className="w-full min-w-0 text-[10.5px] font-medium py-1 pl-2 pr-5 rounded-lg bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] border border-transparent focus:border-[#5b46e8]/40 text-[var(--ink-2)] dark:text-slate-300 focus:outline-none appearance-none truncate cursor-pointer transition-colors"
-                                            title="Select working coding model"
-                                        >
-                                            {hasCustomSelected && (
-                                                <option value={selectedModel}>{selectedModel} (Custom)</option>
-                                            )}
-                                            <option value={autoModelOption.id}>
-                                                {autoModelOption.name} · {autoModelOption.capacity || 'Best working model'}
-                                            </option>
-                                            {readyModels.length > 0 && (
-                                                <optgroup label={`Ready & Working (${readyModels.length})`}>
-                                                    {readyModels.map((m) => (
-                                                        <option key={m.id} value={m.id}>
-                                                            {m.name} {m.capacity ? `· ${m.capacity}` : ''}
-                                                        </option>
-                                                    ))}
-                                                </optgroup>
-                                            )}
-                                            {heavyModels.length > 0 && (
-                                                <optgroup label="Installed · Heavy (Slow on low RAM)">
-                                                    {heavyModels.map((m) => (
-                                                        <option key={m.id} value={m.id}>
-                                                            {m.name} {m.capacity ? `· ${m.capacity}` : ''}
-                                                        </option>
-                                                    ))}
-                                                </optgroup>
-                                            )}
-                                            <option value="__custom__">+ Custom model ID...</option>
-                                        </select>
-                                        <ChevronDown size={10} className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] pointer-events-none" />
-                                    </div>
+                            ) : (() => {
+                                const activeMeta = formatModelMeta(activeModel)
+                                const activeTagLabel = activeMeta.isAuto
+                                    ? activeMeta.bracketSpecs
+                                    : [activeMeta.isCloud ? 'Cloud' : 'Local', activeMeta.bracketSpecs]
+                                          .filter(Boolean)
+                                          .join(' · ')
+                                const q = modelSearchQuery.trim().toLowerCase()
+                                const matchesModelSearch = (m: ModelOption, meta: ReturnType<typeof formatModelMeta>) => {
+                                    if (!q) return true
+                                    const hay = `${m.name} ${m.id} ${meta.displayName} ${meta.bracketSpecs} ${m.capacity || ''} ${meta.isCloud ? 'cloud' : 'local'}`.toLowerCase()
+                                    return hay.includes(q)
+                                }
+                                const matchAuto =
+                                    modelFilterTab === 'all' &&
+                                    (!q || 'auto smart route best fit'.includes(q))
+                                const filteredCloud =
+                                    modelFilterTab === 'local'
+                                        ? []
+                                        : cloudModels.filter((m) => matchesModelSearch(m, formatModelMeta(m)))
+                                const filteredLocal =
+                                    modelFilterTab === 'cloud'
+                                        ? []
+                                        : localModels.filter((m) => matchesModelSearch(m, formatModelMeta(m)))
 
-                                    {onRefreshModels && (
+                                const selectAndClosePicker = (modelId: string) => {
+                                    onSelectModel(modelId)
+                                    setShowModelPicker(false)
+                                    setModelSearchQuery('')
+                                }
+
+                                const renderModelRow = (m: ModelOption) => {
+                                    const meta = formatModelMeta(m)
+                                    const isSelected = selectedModel === m.id
+                                    const dotColor = meta.isCloud
+                                        ? 'bg-sky-500'
+                                        : m.heavy
+                                        ? 'bg-amber-500'
+                                        : 'bg-emerald-500'
+                                    const providerLabels: Record<string, string> = {
+                                        anthropic: 'Anthropic API',
+                                        openai: 'OpenAI API',
+                                        gemini: 'Google AI',
+                                        google: 'Google AI',
+                                        huggingface_api: 'Hugging Face API',
+                                        huggingface_local: 'HF Local',
+                                        openrouter: 'OpenRouter',
+                                        deepseek: 'DeepSeek API',
+                                        groq: 'Groq API',
+                                        lm_studio: 'Local Server',
+                                        local_custom: 'Local Server',
+                                        llamacpp_local: 'Local GGUF',
+                                    }
+                                    const providerShort =
+                                        (m.provider && providerLabels[m.provider]) ||
+                                        (m.provider && m.provider.startsWith('custom_') && m.capacity) ||
+                                        (meta.isCloud ? 'Cloud' : 'Offline PC')
+
+                                    return (
+                                        <button
+                                            key={m.id}
+                                            type="button"
+                                            onClick={() => selectAndClosePicker(m.id)}
+                                            className={`model-picker-item w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition-all ${
+                                                isSelected
+                                                    ? 'bg-[#5b46e8]/10 dark:bg-[#5b46e8]/22 ring-1 ring-[#5b46e8]/25'
+                                                    : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                                            }`}
+                                        >
+                                            <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
+                                            <div className="flex-1 min-w-0">
+                                                <div className="flex items-baseline gap-1 min-w-0">
+                                                    <span className="text-[11.5px] font-semibold text-[var(--ink)] dark:text-white truncate shrink-0">
+                                                        {meta.displayName}
+                                                    </span>
+                                                    {meta.bracketSpecs && (
+                                                        <span className="text-[10px] font-mono text-[var(--ink-3)] dark:text-slate-400 truncate">
+                                                            ({meta.bracketSpecs})
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                                                    <span
+                                                        className={`inline-flex items-center gap-1 px-1.5 py-[1px] rounded-md text-[9px] font-medium ${
+                                                            meta.isCloud
+                                                                ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                                                                : m.heavy
+                                                                ? 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
+                                                                : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                                        }`}
+                                                    >
+                                                        {meta.isCloud ? <Cloud size={8.5} /> : <Cpu size={8.5} />}
+                                                        <span>{m.heavy ? 'Heavy · Low RAM' : providerShort}</span>
+                                                    </span>
+                                                    {meta.thinking && (
+                                                        <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-md bg-violet-500/12 text-violet-700 dark:text-violet-300 text-[9px] font-medium">
+                                                            <Brain size={8.5} />
+                                                            <span>Thinking</span>
+                                                        </span>
+                                                    )}
+                                                    {meta.vision && (
+                                                        <span className="px-1.5 py-[1px] rounded-md bg-fuchsia-500/12 text-fuchsia-700 dark:text-fuchsia-300 text-[9px] font-medium">
+                                                            Vision
+                                                        </span>
+                                                    )}
+                                                    {meta.tools && (
+                                                        <span className="px-1.5 py-[1px] rounded-md bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 text-[9px] font-medium">
+                                                            Tools
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            </div>
+                                            {isSelected && <Check size={13} className="text-[#5b46e8] shrink-0" />}
+                                        </button>
+                                    )
+                                }
+
+                                return (
+                                    <div ref={modelPickerRef} className="relative flex-1 min-w-0">
                                         <button
                                             type="button"
-                                            onClick={onRefreshModels}
-                                            disabled={modelsLoading}
-                                            className="p-1 rounded-lg bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] text-[var(--ink-3)] hover:text-[var(--ink)] dark:hover:text-white shrink-0 transition-colors disabled:opacity-50"
-                                            title="Refresh working models"
+                                            onClick={() => {
+                                                setShowModelPicker((p) => !p)
+                                                setModelSearchQuery('')
+                                                setTimeout(() => modelSearchRef.current?.focus(), 60)
+                                            }}
+                                            className="w-full min-w-0 flex items-center gap-1.5 text-[10.5px] py-1 pl-2 pr-5 rounded-lg bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] border border-transparent hover:border-black/[0.07] dark:hover:border-white/[0.08] text-[var(--ink-2)] dark:text-slate-200 focus:outline-none cursor-pointer transition-colors truncate"
+                                            title={`${activeMeta.displayName}${activeTagLabel ? ` (${activeTagLabel})` : ''}`}
                                         >
-                                            <RotateCcw size={10} className={modelsLoading ? 'animate-spin text-[#5b46e8]' : ''} />
+                                            {activeMeta.isAuto ? (
+                                                <Sparkles size={11} className="text-[#5b46e8] shrink-0" />
+                                            ) : activeMeta.isCloud ? (
+                                                <Cloud size={11} className="text-sky-500 shrink-0" />
+                                            ) : (
+                                                <Cpu
+                                                    size={11}
+                                                    className={activeModel.heavy ? 'text-amber-500 shrink-0' : 'text-emerald-500 shrink-0'}
+                                                />
+                                            )}
+                                            <span className="font-semibold text-[var(--ink)] dark:text-white shrink-0">
+                                                {activeMeta.displayName}
+                                            </span>
+                                            {activeTagLabel && (
+                                                <span className="text-[10px] font-mono text-[var(--ink-3)] dark:text-slate-400 truncate">
+                                                    ({activeTagLabel})
+                                                </span>
+                                            )}
                                         </button>
-                                    )}
-                                </>
-                            )}
+                                        <ChevronDown size={10} className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] pointer-events-none" />
+
+                                        {showModelPicker && (
+                                            <div className="model-picker-popover absolute bottom-[calc(100%+8px)] left-[-44px] w-[310px] max-w-[calc(100vw-24px)] max-h-[420px] flex flex-col rounded-2xl border border-black/[0.1] dark:border-white/[0.12] bg-white/95 dark:bg-[#181a24]/95 shadow-2xl z-50 overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-150">
+                                                {/* Search + Cloud/Local Segmented Filter */}
+                                                <div className="p-2.5 pb-2 border-b border-black/[0.06] dark:border-white/[0.08] flex flex-col gap-2">
+                                                    <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-black/[0.04] dark:bg-white/[0.06] border border-transparent focus-within:border-[#5b46e8]/45 transition-colors">
+                                                        <Search size={12} className="text-[var(--ink-3)] shrink-0" />
+                                                        <input
+                                                            ref={modelSearchRef}
+                                                            value={modelSearchQuery}
+                                                            onChange={(e) => setModelSearchQuery(e.target.value)}
+                                                            onKeyDown={(e) => {
+                                                                if (e.key === 'Escape') {
+                                                                    setShowModelPicker(false)
+                                                                    setModelSearchQuery('')
+                                                                }
+                                                            }}
+                                                            placeholder="Search model, 3.8B, thinking, cloud, local..."
+                                                            className="flex-1 min-w-0 text-[11px] bg-transparent text-[var(--ink)] dark:text-white placeholder:text-[var(--ink-3)] focus:outline-none"
+                                                        />
+                                                        {modelSearchQuery && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setModelSearchQuery('')}
+                                                                className="text-[var(--ink-3)] hover:text-[var(--ink)]"
+                                                            >
+                                                                <X size={11} />
+                                                            </button>
+                                                        )}
+                                                    </div>
+
+                                                    <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-black/[0.04] dark:bg-white/[0.06]">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setModelFilterTab('all')}
+                                                            className={`py-1 px-2 rounded-lg text-[10px] font-medium transition-all ${
+                                                                modelFilterTab === 'all'
+                                                                    ? 'bg-white dark:bg-[#262938] text-[var(--ink)] dark:text-white shadow-sm'
+                                                                    : 'text-[var(--ink-3)] hover:text-[var(--ink)] dark:hover:text-white'
+                                                            }`}
+                                                        >
+                                                            All ({usableModels.length})
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setModelFilterTab('cloud')}
+                                                            className={`py-1 px-2 rounded-lg text-[10px] font-medium flex items-center justify-center gap-1 transition-all ${
+                                                                modelFilterTab === 'cloud'
+                                                                    ? 'bg-white dark:bg-[#262938] text-sky-600 dark:text-sky-300 shadow-sm'
+                                                                    : 'text-[var(--ink-3)] hover:text-sky-600 dark:hover:text-sky-300'
+                                                            }`}
+                                                        >
+                                                            <Cloud size={10} />
+                                                            <span>Cloud ({cloudModels.length})</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setModelFilterTab('local')}
+                                                            className={`py-1 px-2 rounded-lg text-[10px] font-medium flex items-center justify-center gap-1 transition-all ${
+                                                                modelFilterTab === 'local'
+                                                                    ? 'bg-white dark:bg-[#262938] text-emerald-600 dark:text-emerald-300 shadow-sm'
+                                                                    : 'text-[var(--ink-3)] hover:text-emerald-600 dark:hover:text-emerald-300'
+                                                            }`}
+                                                        >
+                                                            <Cpu size={10} />
+                                                            <span>Local ({localModels.length})</span>
+                                                        </button>
+                                                    </div>
+                                                </div>
+
+                                                {/* Scrollable List */}
+                                                <div className="flex-1 overflow-y-auto p-1.5 flex flex-col gap-0.5 model-picker-scroll">
+                                                    {matchAuto && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => selectAndClosePicker(autoModelOption.id)}
+                                                            className={`model-picker-item w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition-all ${
+                                                                selectedModel === 'auto'
+                                                                    ? 'bg-[#5b46e8]/10 dark:bg-[#5b46e8]/22 ring-1 ring-[#5b46e8]/25'
+                                                                    : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                                                            }`}
+                                                        >
+                                                            <span className="w-5 h-5 rounded-lg bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff] flex items-center justify-center shrink-0">
+                                                                <Sparkles size={11} />
+                                                            </span>
+                                                            <div className="flex-1 min-w-0">
+                                                                <div className="flex items-baseline gap-1">
+                                                                    <span className="text-[11.5px] font-semibold text-[var(--ink)] dark:text-white">
+                                                                        Auto
+                                                                    </span>
+                                                                    <span className="text-[10px] font-mono text-[var(--ink-3)] dark:text-slate-400">
+                                                                        (Smart Route · Best Fit)
+                                                                    </span>
+                                                                </div>
+                                                                <div className="text-[10px] text-[var(--ink-3)] dark:text-slate-400 truncate">
+                                                                    Picks strongest working Cloud or Local model automatically
+                                                                </div>
+                                                            </div>
+                                                            {selectedModel === 'auto' && <Check size={13} className="text-[#5b46e8] shrink-0" />}
+                                                        </button>
+                                                    )}
+
+                                                    {filteredCloud.length > 0 && (
+                                                        <div className="mt-1 flex flex-col gap-0.5">
+                                                            <div className="px-2.5 pt-1.5 pb-1 flex items-center gap-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                                                                <Cloud size={10} />
+                                                                <span>Cloud Models · Zero Local RAM ({filteredCloud.length})</span>
+                                                            </div>
+                                                            {filteredCloud.map(renderModelRow)}
+                                                        </div>
+                                                    )}
+
+                                                    {filteredLocal.length > 0 && (
+                                                        <div className="mt-1 flex flex-col gap-0.5">
+                                                            <div className="px-2.5 pt-1.5 pb-1 flex items-center gap-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                                                                <Cpu size={10} />
+                                                                <span>Local Models · On Your PC ({filteredLocal.length})</span>
+                                                            </div>
+                                                            {filteredLocal.map(renderModelRow)}
+                                                        </div>
+                                                    )}
+
+                                                    {!matchAuto && filteredCloud.length === 0 && filteredLocal.length === 0 && (
+                                                        <div className="px-3 py-6 text-center text-[11px] text-[var(--ink-3)]">
+                                                            No matching models
+                                                        </div>
+                                                    )}
+                                                </div>
+
+                                                {/* Footer: Custom ID + Refresh */}
+                                                <div className="px-3 py-2 border-t border-black/[0.06] dark:border-white/[0.08] bg-black/[0.015] dark:bg-white/[0.02] flex items-center justify-between gap-2">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setShowModelPicker(false)
+                                                            setModelSearchQuery('')
+                                                            setCustomModelInput(hasCustomSelected ? selectedModel : '')
+                                                            setCustomModelMode(true)
+                                                        }}
+                                                        className="flex items-center gap-1 text-[10.5px] font-medium text-[var(--ink-3)] dark:text-slate-400 hover:text-[#5b46e8] dark:hover:text-[#a792ff] transition-colors"
+                                                    >
+                                                        <Plus size={11} />
+                                                        <span>Custom model ID</span>
+                                                    </button>
+                                                    {onRefreshModels && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                onRefreshModels()
+                                                            }}
+                                                            disabled={modelsLoading}
+                                                            className="flex items-center gap-1 text-[10.5px] text-[var(--ink-3)] dark:text-slate-400 hover:text-[var(--ink)] dark:hover:text-white disabled:opacity-50 transition-colors"
+                                                        >
+                                                            <RotateCcw size={10} className={modelsLoading ? 'animate-spin text-[#5b46e8]' : ''} />
+                                                            <span>{modelsLoading ? 'Refreshing...' : 'Refresh'}</span>
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                )
+                            })()}
                         </div>
 
                         {isBusy ? (

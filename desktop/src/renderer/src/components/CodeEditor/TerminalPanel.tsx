@@ -26,7 +26,8 @@ import {
     Minimize2,
     Globe,
     ExternalLink,
-    Eraser
+    Eraser,
+    Bug
 } from "lucide-react";
 import "xterm/css/xterm.css";
 import { api } from "../../lib/api";
@@ -63,6 +64,13 @@ export interface OutputLogItem {
     timestamp: number;
 }
 
+export interface DebugConsoleEntry {
+    id: string;
+    category: "stdout" | "stderr" | "console" | "input" | "result" | "error" | string;
+    text: string;
+    timestamp: number;
+}
+
 interface DetectedPort {
     port: number;
     url: string;
@@ -91,6 +99,12 @@ interface TerminalPanelProps {
     problems?: ProblemItem[];
     outputLogs?: OutputLogItem[];
     agentLogs?: Array<{ id: string; role: string; content: string; timestamp: number }>;
+    debugLogs?: DebugConsoleEntry[];
+    debugActive?: boolean;
+    onDebugEvaluate?: (expression: string) => Promise<void>;
+    onClearDebugLogs?: () => void;
+    requestedView?: { view: "problems" | "output" | "agent" | "terminal" | "ports" | "debug"; nonce: number } | null;
+    onTerminalOutput?: (recentOutput: string) => void;
 }
 
 const DEFAULT_CWD = "";
@@ -173,11 +187,33 @@ export default function TerminalPanel({
     problems = [],
     outputLogs = [],
     agentLogs = [],
+    debugLogs = [],
+    debugActive = false,
+    onDebugEvaluate,
+    onClearDebugLogs,
+    requestedView = null,
+    onTerminalOutput,
 }: TerminalPanelProps) {
     const isDark = themeMode === "dark";
     const projectKey = (projectId || "default").trim() || "default";
 
-    const [activeView, setActiveView] = useState<"problems" | "output" | "agent" | "terminal" | "ports">("terminal");
+    const [activeView, setActiveView] = useState<"problems" | "output" | "agent" | "terminal" | "ports" | "debug">("terminal");
+    const [debugReplInput, setDebugReplInput] = useState("");
+    const [debugReplHistory, setDebugReplHistory] = useState<string[]>([]);
+    const [debugHistIdx, setDebugHistIdx] = useState<number>(-1);
+    const debugScrollRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+        if (requestedView?.view) {
+            setActiveView(requestedView.view);
+        }
+    }, [requestedView]);
+
+    useEffect(() => {
+        if (activeView === "debug" && debugScrollRef.current) {
+            debugScrollRef.current.scrollTop = debugScrollRef.current.scrollHeight;
+        }
+    }, [debugLogs, activeView]);
     const [selectedOutputChannel, setSelectedOutputChannel] = useState<
         "tasks" | "build" | "main" | "system" | "Neural Workspace"
     >("tasks");
@@ -216,6 +252,27 @@ export default function TerminalPanel({
     allTabsRef.current = allTabs;
     const onOpenFileRef = useRef(onOpenFile);
     onOpenFileRef.current = onOpenFile;
+    const onTerminalOutputRef = useRef(onTerminalOutput);
+    onTerminalOutputRef.current = onTerminalOutput;
+    const recentTermBufferRef = useRef("");
+    const termNotifyTimerRef = useRef<number | null>(null);
+    const appendRecentTerminalText = useCallback((rawChunk: string) => {
+        if (!rawChunk) return;
+        const stripped = rawChunk
+            .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+            .replace(/\x1b\][^\x07]*\x07/g, "")
+            .replace(/\r/g, "");
+        if (!stripped) return;
+        const combined = (recentTermBufferRef.current + stripped).slice(-4000);
+        recentTermBufferRef.current = combined;
+        if (termNotifyTimerRef.current !== null) {
+            window.clearTimeout(termNotifyTimerRef.current);
+        }
+        termNotifyTimerRef.current = window.setTimeout(() => {
+            termNotifyTimerRef.current = null;
+            onTerminalOutputRef.current?.(recentTermBufferRef.current.trim());
+        }, 200);
+    }, []);
     const themeRef = useRef(isDark);
     themeRef.current = isDark;
     const activeProjectKeyRef = useRef(projectKey);
@@ -328,6 +385,7 @@ export default function TerminalPanel({
             if (ptyCleanupsRef.current.has(tabId) || !api?.terminal) return;
             const cleanupData = api.terminal.onData(tabId, (data: string) => {
                 scanTextForPorts(tabProjectId, data);
+                appendRecentTerminalText(data);
                 const rec = termInstances.current.get(tabId);
                 if (rec) {
                     rec.term.write(data);
@@ -822,6 +880,7 @@ export default function TerminalPanel({
                     ? `\x1b[32m[Exited with code 0]\x1b[0m\r\n`
                     : `\x1b[31m[Exited with code ${exitCode}]\x1b[0m\r\n`;
             const formatted = `${cmdLine}${body}${exitLine}`;
+            appendRecentTerminalText(`$ ${String(detail.command)}\n${outStr}\n[Exited with code ${exitCode}]\n`);
 
             const curProjTabs = allTabsRef.current.filter((t) => t.projectId === proj);
             const targetId = activeTabId && curProjTabs.some((t) => t.id === activeTabId)
@@ -847,6 +906,10 @@ export default function TerminalPanel({
     // Clean disposal on component unmount
     useEffect(() => {
         return () => {
+            if (termNotifyTimerRef.current !== null) {
+                window.clearTimeout(termNotifyTimerRef.current);
+                termNotifyTimerRef.current = null;
+            }
             ptyCleanupsRef.current.forEach((fn) => fn());
             ptyCleanupsRef.current.clear();
             termInstances.current.forEach((rec) => {
@@ -941,6 +1004,7 @@ export default function TerminalPanel({
                             [
                                 { id: "problems", label: "Problems", count: problems.length },
                                 { id: "output", label: "Output", count: 0 },
+                                { id: "debug", label: "Debug Console", count: debugLogs.length },
                                 { id: "agent", label: "Agent Log", count: 0 },
                                 { id: "terminal", label: "Terminal", count: 0 },
                                 { id: "ports", label: "Ports", count: detectedPorts.length },
@@ -1177,6 +1241,15 @@ export default function TerminalPanel({
                                 <option value="system">System Events</option>
                                 <option value="Neural Workspace">Neural Workspace</option>
                             </select>
+                        ) : activeView === "debug" ? (
+                            <button
+                                type="button"
+                                onClick={onClearDebugLogs}
+                                className="p-1 rounded-md text-[#6b6780] dark:text-slate-400 hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors shrink-0"
+                                title="Clear Debug Console"
+                            >
+                                <Eraser size={12} />
+                            </button>
                         ) : null}
 
                         <div className="w-px h-3.5 bg-black/[0.10] dark:bg-white/10 mx-0.5 shrink-0" />
@@ -1349,6 +1422,79 @@ export default function TerminalPanel({
                     );
                 })}
             </div>
+
+            {activeView === "debug" && (
+                <div className="flex-1 min-h-0 flex flex-col bg-white dark:bg-[#121319] font-mono text-xs text-[#16151f] dark:text-slate-200">
+                    <div ref={debugScrollRef} className="flex-1 overflow-y-auto p-3 space-y-1">
+                        {debugLogs.length === 0 ? (
+                            <div className="py-8 text-center text-[#6b6780] dark:text-slate-500 space-y-1.5">
+                                <Bug size={20} className="mx-auto opacity-50 text-[#5b46e8] dark:text-[#a78bfa]" />
+                                <div>Debug Console ready</div>
+                                <div className="text-[10.5px] opacity-80">
+                                    Start a Run & Debug session (F5) to stream stdout/stderr and evaluate expressions.
+                                </div>
+                            </div>
+                        ) : (
+                            debugLogs.map((entry) => {
+                                const isErr = entry.category === "stderr" || entry.category === "error";
+                                const isInput = entry.category === "input";
+                                const isResult = entry.category === "result";
+                                return (
+                                    <div
+                                        key={entry.id}
+                                        className={`leading-relaxed whitespace-pre-wrap break-all ${
+                                            isErr
+                                                ? "text-rose-600 dark:text-rose-400"
+                                                : isInput
+                                                ? "text-[#5b46e8] dark:text-[#b4a0ff] font-medium"
+                                                : isResult
+                                                ? "text-emerald-700 dark:text-emerald-300"
+                                                : "text-[#16151f] dark:text-slate-200"
+                                        }`}
+                                    >
+                                        {isInput ? `> ${entry.text}` : entry.text}
+                                    </div>
+                                );
+                            })
+                        )}
+                    </div>
+                    <div className="px-3 py-1.5 border-t border-black/[0.08] dark:border-white/[0.08] flex items-center gap-2 bg-[#fafbfe] dark:bg-[#161722] shrink-0">
+                        <span className="text-[#5b46e8] dark:text-[#a78bfa] font-bold">&gt;</span>
+                        <input
+                            type="text"
+                            value={debugReplInput}
+                            onChange={(e) => setDebugReplInput(e.target.value)}
+                            onKeyDown={(e) => {
+                                if (e.key === "Enter" && debugReplInput.trim()) {
+                                    const expr = debugReplInput.trim();
+                                    setDebugReplHistory((h) => [expr, ...h.slice(0, 49)]);
+                                    setDebugHistIdx(-1);
+                                    setDebugReplInput("");
+                                    void onDebugEvaluate?.(expr);
+                                } else if (e.key === "ArrowUp" && debugReplHistory.length > 0) {
+                                    e.preventDefault();
+                                    const nextIdx = Math.min(debugReplHistory.length - 1, debugHistIdx + 1);
+                                    setDebugHistIdx(nextIdx);
+                                    setDebugReplInput(debugReplHistory[nextIdx] || "");
+                                } else if (e.key === "ArrowDown") {
+                                    e.preventDefault();
+                                    if (debugHistIdx <= 0) {
+                                        setDebugHistIdx(-1);
+                                        setDebugReplInput("");
+                                    } else {
+                                        const nextIdx = debugHistIdx - 1;
+                                        setDebugHistIdx(nextIdx);
+                                        setDebugReplInput(debugReplHistory[nextIdx] || "");
+                                    }
+                                }
+                            }}
+                            disabled={!debugActive}
+                            placeholder={debugActive ? "Evaluate expression in active debug session..." : "Start debugging to evaluate expressions..."}
+                            className="flex-1 bg-transparent text-xs outline-none text-[#16151f] dark:text-white placeholder:text-[#8a879c] disabled:opacity-50"
+                        />
+                    </div>
+                </div>
+            )}
 
             {activeView === "output" && (
                 <div className="flex-1 p-3 overflow-y-auto bg-white dark:bg-[#121319] font-mono text-xs space-y-1 text-[#16151f] dark:text-slate-200">

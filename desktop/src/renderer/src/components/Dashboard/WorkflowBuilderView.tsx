@@ -27,6 +27,7 @@ import { safeSet, safeGet } from '../../lib/safeStorage';
 interface WorkflowBuilderViewProps {
     onClose: () => void;
     isSidebarCollapsed?: boolean;
+    isActive?: boolean;
 }
 
 const createDefaultPage = (): WorkflowPage => ({
@@ -141,7 +142,7 @@ function loadInitialPages(): { pages: WorkflowPage[]; activeId: string } {
     return { pages: [defaultPage], activeId: defaultPage.id };
 }
 
-export default function WorkflowBuilderView({ onClose, isSidebarCollapsed = false }: WorkflowBuilderViewProps) {
+export default function WorkflowBuilderView({ onClose, isSidebarCollapsed = false, isActive = true }: WorkflowBuilderViewProps) {
     // Multi-page state
     const [pages, setPages] = useState<WorkflowPage[]>(() => loadInitialPages().pages);
     const [activePageId, setActivePageId] = useState<string>(() => loadInitialPages().activeId);
@@ -160,12 +161,12 @@ export default function WorkflowBuilderView({ onClose, isSidebarCollapsed = fals
     const logs = activePage.logs;
     const chatMessages = activePage.chatMessages;
 
+    // Track multi-page runs + Setu chat synthesis and report background working state cleanly
+    const [isChatProcessing, setIsChatProcessing] = useState<boolean>(false);
+    const isAnyWorkflowBusy = pages.some((p) => Boolean(p.isRunning)) || isChatProcessing;
     useEffect(() => {
-        window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'workflow', isWorking: isRunning } }));
-        return () => {
-            window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'workflow', isWorking: false } }));
-        };
-    }, [isRunning]);
+        window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'workflow', isWorking: isAnyWorkflowBusy } }));
+    }, [isAnyWorkflowBusy]);
 
     // Granular setters updating active page
     const setNodes = useCallback((action: React.SetStateAction<WorkflowNode[]>) => {
@@ -236,9 +237,6 @@ export default function WorkflowBuilderView({ onClose, isSidebarCollapsed = fals
     const [showConfigDrawer, setShowConfigDrawer] = useState<boolean>(false);
     const [showSavedDrawer, setShowSavedDrawer] = useState<boolean>(false);
     const [savedWorkflows, setSavedWorkflows] = useState<SavedWorkflow[]>([]);
-
-    // Chat processing state
-    const [isChatProcessing, setIsChatProcessing] = useState<boolean>(false);
 
     // Save pages safely to safeStorage on change
     useEffect(() => {
@@ -375,8 +373,15 @@ export default function WorkflowBuilderView({ onClose, isSidebarCollapsed = fals
         setPages(prev => prev.map(p => p.id === pageId ? { ...p, name: newName, hasUnsavedChanges: true } : p));
     }, []);
 
-    // Keyboard Shortcuts: Ctrl+T (New Page), Ctrl+W (Close Page)
     useEffect(() => {
+        if (!isActive) return;
+        const raf = window.requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+        return () => window.cancelAnimationFrame(raf);
+    }, [isActive]);
+
+    // Keyboard Shortcuts: Ctrl+T (New Page), Ctrl+W (Close Page) — active view only
+    useEffect(() => {
+        if (!isActive) return;
         const handleKeyDown = (e: KeyboardEvent) => {
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
                 e.preventDefault();
@@ -392,7 +397,7 @@ export default function WorkflowBuilderView({ onClose, isSidebarCollapsed = fals
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [handleCreatePage, handleClosePage, activePageId]);
+    }, [isActive, handleCreatePage, handleClosePage, activePageId]);
 
     // ── WebSocket subscription for live execution status ──
     useEffect(() => {

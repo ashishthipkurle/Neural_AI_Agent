@@ -32,9 +32,10 @@ import {
 interface TradingTerminalProps {
   onClose: () => void;
   isSidebarCollapsed?: boolean;
+  isActive?: boolean;
 }
 
-export default function TradingTerminal({ onClose, isSidebarCollapsed = false }: TradingTerminalProps) {
+export default function TradingTerminal({ onClose, isSidebarCollapsed = false, isActive = true }: TradingTerminalProps) {
   const [activeTab, setActiveTab] = useState<RightTabId>('SYSTEM');
   const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
   const [isMagnet, setIsMagnet] = useState(false);
@@ -71,6 +72,17 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false }:
     connectWebSocket,
     disconnectWebSocket,
   } = useTradingStore();
+
+  // Emit trading loading status and re-fit charts cleanly when switching back to Kubera
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'trading', isWorking: loading } }));
+  }, [loading]);
+
+  useEffect(() => {
+    if (!isActive) return;
+    const raf = window.requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+    return () => window.cancelAnimationFrame(raf);
+  }, [isActive]);
 
   // Connect WebSocket on mount
   useEffect(() => {

@@ -58,6 +58,11 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
   const lastIndraSigRef = useRef<string>("");
   const next8001ProbeAtRef = useRef<number>(0);
 
+  // Report Indra ('general') background processing status to Sidebar even while user views another agent
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("agent:status", { detail: { agentId: "general", isWorking: isProcessing } }));
+  }, [isProcessing]);
+
   // Fetch Conversations from backend (uses 127.0.0.1 + timeouts + hidden guard so background/dead ports never pile up)
   const fetchConversations = useCallback(async () => {
     if (document.hidden || fetchingConvosRef.current) return;

@@ -33,10 +33,11 @@ import type { GitStatusResult, GitStatusFile, GitBranchesResult } from '../../ty
 
 interface SourceControlSidebarProps {
     rootPath: string | null;
+    workspaceRoots?: string[];
     branchName?: string;
     onClose?: () => void;
-    onOpenDiff?: (filePath: string, staged: boolean) => void;
-    onOpenFile?: (filePath: string) => void;
+    onOpenDiff?: (filePath: string, staged: boolean, repoRoot?: string) => void;
+    onOpenFile?: (filePath: string, repoRoot?: string) => void;
     onBranchChange?: (branch: string) => void;
     onOpenGitGraph?: () => void;
 }
@@ -46,13 +47,22 @@ type SortOption = 'name' | 'path' | 'status';
 type CommitAction = 'commit' | 'commit_push' | 'commit_sync';
 
 export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
-    rootPath,
+    rootPath: propRootPath,
+    workspaceRoots,
     onClose,
     onOpenDiff,
     onOpenFile,
     onBranchChange,
     onOpenGitGraph
 }) => {
+    const repoCandidates = useMemo(() => {
+        const list = workspaceRoots && workspaceRoots.length > 0 ? workspaceRoots : (propRootPath ? [propRootPath] : []);
+        return Array.from(new Set(list.filter(Boolean)));
+    }, [workspaceRoots, propRootPath]);
+    const [selectedRepoRoot, setSelectedRepoRoot] = useState<string | null>(propRootPath);
+    const rootPath = (selectedRepoRoot && repoCandidates.includes(selectedRepoRoot))
+        ? selectedRepoRoot
+        : (repoCandidates[0] || propRootPath);
     const [status, setStatus] = useState<GitStatusResult>({
         isRepo: false,
         branch: '',
@@ -60,7 +70,8 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
         behind: 0,
         staged: [],
         unstaged: [],
-        untracked: []
+        untracked: [],
+        conflicts: []
     });
     const [branches, setBranches] = useState<GitBranchesResult>({
         current: '',
@@ -75,6 +86,7 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
     const [generatingCommit, setGeneratingCommit] = useState(false);
 
     // Accordion fold states
+    const [conflictsExpanded, setConflictsExpanded] = useState(true);
     const [stagedExpanded, setStagedExpanded] = useState(true);
     const [changesExpanded, setChangesExpanded] = useState(true);
 
@@ -96,6 +108,10 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
     const [showRemoteModal, setShowRemoteModal] = useState(false);
     const [remoteUrlInput, setRemoteUrlInput] = useState('');
     const [savingRemote, setSavingRemote] = useState(false);
+    const [worktrees, setWorktrees] = useState<Array<{ worktreePath: string; head: string; branch?: string; isMain: boolean }>>([]);
+    const [worktreesExpanded, setWorktreesExpanded] = useState(false);
+    const [newWorktreeBranch, setNewWorktreeBranch] = useState('');
+    const [busyWorktree, setBusyWorktree] = useState(false);
 
     const originRemote = remotes.find((r) => r.name === 'origin') || remotes[0] || null;
     const formatRemoteRepo = (remoteUrl: string) => {
@@ -167,9 +183,14 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
                     const rRes = await api.git.remotes(rootPath);
                     setRemotes(rRes?.remotes || []);
                 }
+                if (api.git.worktreeList) {
+                    const wtRes = await api.git.worktreeList(rootPath);
+                    setWorktrees(wtRes?.worktrees || []);
+                }
             } else {
                 onBranchChangeRef.current?.('');
                 setRemotes([]);
+                setWorktrees([]);
             }
         } catch (err: any) {
             console.error('Failed to get git status:', err);
@@ -281,6 +302,10 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
     const handleCommit = async (actionOverride?: CommitAction) => {
         const action = actionOverride || commitAction;
         if (!rootPath || !commitMessage.trim() || !api?.git?.commit) return;
+        if ((status.conflicts?.length || 0) > 0) {
+            setErrorMessage('Resolve all merge conflicts before committing.');
+            return;
+        }
 
         // Auto stage if nothing is staged yet
         if (status.staged.length === 0 && (status.unstaged.length > 0 || status.untracked.length > 0)) {
@@ -573,6 +598,7 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
         });
     };
 
+    const sortedConflicts = useMemo(() => sortFileList(status.conflicts || []), [status.conflicts, sortBy]);
     const sortedStaged = useMemo(() => sortFileList(status.staged), [status.staged, sortBy]);
     const sortedUnstaged = useMemo(() => sortFileList(status.unstaged), [status.unstaged, sortBy]);
     const sortedUntracked = useMemo(() => {
@@ -581,7 +607,7 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
     }, [status.untracked, sortBy]);
 
     const totalWorkingChanges = sortedUnstaged.length + sortedUntracked.length;
-    const totalChanges = sortedStaged.length + totalWorkingChanges;
+    const totalChanges = sortedConflicts.length + sortedStaged.length + totalWorkingChanges;
 
     /* ========================= NOT A GIT REPO STATE ========================= */
     if (!status.isRepo) {
@@ -1234,6 +1260,31 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
                 )}
             </div>
 
+            {/* ===================== MULTI-ROOT REPOSITORY SELECTOR ===================== */}
+            {repoCandidates.length > 1 && (
+                <div className="px-2.5 py-1.5 border-b border-[rgba(22,21,40,0.06)] flex items-center gap-1 overflow-x-auto bg-black/[0.015] shrink-0">
+                    {repoCandidates.map((repo) => {
+                        const rName = repo.split(/[\\/]/).pop() || repo;
+                        const active = rootPath === repo;
+                        return (
+                            <button
+                                key={repo}
+                                type="button"
+                                onClick={() => setSelectedRepoRoot(repo)}
+                                title={repo}
+                                className={`px-2 py-0.5 rounded-md text-[10.5px] font-mono shrink-0 transition-colors ${
+                                    active
+                                        ? 'bg-[var(--brand)] text-white font-semibold'
+                                        : 'bg-black/[0.04] hover:bg-black/[0.08] text-[var(--ink-2)]'
+                                }`}
+                            >
+                                {rName}
+                            </button>
+                        );
+                    })}
+                </div>
+            )}
+
             {/* ===================== COMMIT INPUT SECTION ===================== */}
             <div className="p-3 border-b border-[rgba(22,21,40,0.06)] space-y-2 shrink-0">
                 {/* Commit Input Box with Generate button */}
@@ -1373,6 +1424,66 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
                     </div>
                 ) : (
                     <>
+                        {/* ----------------- MERGE CONFLICTS ACCORDION ----------------- */}
+                        {sortedConflicts.length > 0 && (
+                            <div className="rounded-xl border border-amber-500/35 bg-amber-50/60 dark:bg-amber-950/20 overflow-hidden">
+                                <div
+                                    onClick={() => setConflictsExpanded((p) => !p)}
+                                    className="flex items-center justify-between px-2.5 py-1.5 bg-amber-500/10 hover:bg-amber-500/15 cursor-pointer transition-colors"
+                                >
+                                    <div className="flex items-center gap-1.5 text-amber-800 dark:text-amber-300 font-semibold text-[11px]">
+                                        {conflictsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                        <span>Merge Changes</span>
+                                    </div>
+                                    <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-amber-500/20 text-amber-800 dark:text-amber-300 font-semibold font-mono">
+                                        {sortedConflicts.length}
+                                    </span>
+                                </div>
+
+                                {conflictsExpanded && (
+                                    <div className="p-1 space-y-0.5">
+                                        {sortedConflicts.map((file) => {
+                                            const basename = file.path.split(/[\\/]/).pop() || file.path;
+                                            const dirPath = file.path.includes('/') || file.path.includes('\\')
+                                                ? file.path.substring(0, file.path.lastIndexOf(/[\\/]/.exec(file.path)?.[0] || ''))
+                                                : '';
+
+                                            return (
+                                                <div
+                                                    key={`conflict-${file.path}`}
+                                                    onClick={() => (onOpenFile ? onOpenFile(file.path, rootPath || undefined) : onOpenDiff?.(file.path, false, rootPath || undefined))}
+                                                    className="group flex items-center justify-between px-2 py-1 rounded-lg hover:bg-amber-500/10 cursor-pointer transition-colors"
+                                                    title={`Resolve conflicts in ${file.path}`}
+                                                >
+                                                    <div className="flex items-center gap-2 min-w-0 pr-1">
+                                                        {renderFileIcon(file.path)}
+                                                        <span className="text-xs font-semibold text-amber-900 dark:text-amber-200 truncate">{basename}</span>
+                                                        {dirPath && (
+                                                            <span className="text-[10px] text-[var(--ink-3)] truncate opacity-70">
+                                                                {dirPath}
+                                                            </span>
+                                                        )}
+                                                    </div>
+
+                                                    <div className="flex items-center gap-1 shrink-0">
+                                                        <button
+                                                            onClick={(e) => handleStageFile(file.path, e)}
+                                                            className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-black/[0.08] text-[var(--ink-3)] hover:text-[var(--ink)] transition-opacity"
+                                                            title="Mark resolved (git add)"
+                                                            aria-label="Stage resolved file"
+                                                        >
+                                                            <Plus size={11} />
+                                                        </button>
+                                                        <span className="text-[11px] font-bold font-mono text-amber-600 dark:text-amber-400">U</span>
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
                         {/* ----------------- STAGED CHANGES ACCORDION ----------------- */}
                         {sortedStaged.length > 0 && (
                             <div className="rounded-xl border border-[rgba(22,21,40,0.06)] bg-white/40 overflow-hidden">
@@ -1413,7 +1524,7 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
                                             return (
                                                 <div
                                                     key={`staged-${file.path}`}
-                                                    onClick={() => onOpenDiff?.(file.path, true)}
+                                                    onClick={() => onOpenDiff?.(file.path, true, rootPath || undefined)}
                                                     className="group flex items-center justify-between px-2 py-1 rounded-lg hover:bg-black/[0.04] cursor-pointer transition-colors"
                                                     title={`Staged diff: ${file.path}`}
                                                 >
@@ -1495,7 +1606,7 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
                                             return (
                                                 <div
                                                     key={`unstaged-${file.path}`}
-                                                    onClick={() => onOpenDiff?.(file.path, false)}
+                                                    onClick={() => onOpenDiff?.(file.path, false, rootPath || undefined)}
                                                     className="group flex items-center justify-between px-2 py-1 rounded-lg hover:bg-black/[0.04] cursor-pointer transition-colors"
                                                     title={`Click to view diff: ${file.path}`}
                                                 >
@@ -1542,7 +1653,7 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
                                             return (
                                                 <div
                                                     key={`untracked-${file.path}`}
-                                                    onClick={() => onOpenFile ? onOpenFile(file.path) : onOpenDiff?.(file.path, false)}
+                                                    onClick={() => onOpenFile ? onOpenFile(file.path, rootPath || undefined) : onOpenDiff?.(file.path, false, rootPath || undefined)}
                                                     className="group flex items-center justify-between px-2 py-1 rounded-lg hover:bg-black/[0.04] cursor-pointer transition-colors"
                                                     title={`Untracked file: ${file.path}`}
                                                 >
@@ -1582,6 +1693,128 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
                                 )}
                             </div>
                         )}
+
+                        {/* ----------------- GIT WORKTREES ACCORDION ----------------- */}
+                        <div className="rounded-xl border border-[rgba(22,21,40,0.06)] bg-white/40 overflow-hidden mt-2">
+                            <div
+                                onClick={() => setWorktreesExpanded((p) => !p)}
+                                className="flex items-center justify-between px-2.5 py-1.5 bg-black/[0.02] hover:bg-black/[0.04] cursor-pointer transition-colors"
+                            >
+                                <div className="flex items-center gap-1.5 text-[var(--ink)] font-semibold text-[11px]">
+                                    {worktreesExpanded ? <ChevronDown size={12} className="text-[var(--ink-3)]" /> : <ChevronRight size={12} className="text-[var(--ink-3)]" />}
+                                    <GitBranch size={11} className="text-[var(--brand)]" />
+                                    <span>Worktrees</span>
+                                </div>
+                                <span className="text-[10px] font-mono text-[var(--ink-3)]">{worktrees.length}</span>
+                            </div>
+
+                            {worktreesExpanded && (
+                                <div className="p-2 space-y-2 border-t border-[rgba(22,21,40,0.05)]">
+                                    <div className="flex items-center gap-1">
+                                        <input
+                                            type="text"
+                                            value={newWorktreeBranch}
+                                            onChange={(e) => setNewWorktreeBranch(e.target.value)}
+                                            placeholder="branch e.g. feat/worker-1"
+                                            className="flex-1 min-w-0 px-2 py-1 rounded-lg border border-[rgba(22,21,40,0.12)] bg-white text-[11px] font-mono text-[var(--ink)] focus:outline-none focus:border-[var(--brand)]"
+                                        />
+                                        <button
+                                            type="button"
+                                            disabled={!newWorktreeBranch.trim() || busyWorktree}
+                                            onClick={async () => {
+                                                if (!rootPath || !api?.git?.worktreeCreate) return;
+                                                setBusyWorktree(true);
+                                                try {
+                                                    const res = await api.git.worktreeCreate({ rootPath, branchName: newWorktreeBranch.trim() });
+                                                    if (!res.success) setErrorMessage(res.error || 'Failed creating worktree');
+                                                    else {
+                                                        setNewWorktreeBranch('');
+                                                        setInfoMessage(`Worktree created: ${res.worktreePath}`);
+                                                    }
+                                                    await refreshStatus();
+                                                } finally {
+                                                    setBusyWorktree(false);
+                                                }
+                                            }}
+                                            className="px-2 py-1 rounded-lg bg-[var(--brand)] text-white text-[10.5px] font-medium disabled:opacity-40"
+                                        >
+                                            Add
+                                        </button>
+                                    </div>
+
+                                    {worktrees.map((wt) => (
+                                        <div
+                                            key={wt.worktreePath}
+                                            className="rounded-lg border border-[rgba(22,21,40,0.08)] bg-white/70 px-2 py-1.5 text-[11px] space-y-1"
+                                        >
+                                            <div className="flex items-center justify-between gap-1">
+                                                <span className="font-mono font-semibold text-[var(--ink)] truncate">
+                                                    {wt.branch || wt.head.slice(0, 7)}
+                                                </span>
+                                                <span className="text-[9.5px] font-mono px-1 rounded bg-black/[0.05] text-[var(--ink-3)] uppercase">
+                                                    {wt.isMain ? 'Main' : 'Isolated'}
+                                                </span>
+                                            </div>
+                                            <div className="text-[10px] font-mono text-[var(--ink-3)] truncate" title={wt.worktreePath}>
+                                                {wt.worktreePath}
+                                            </div>
+                                            {!wt.isMain && (
+                                                <div className="flex items-center gap-1.5 pt-0.5">
+                                                    {wt.branch && (
+                                                        <button
+                                                            type="button"
+                                                            disabled={busyWorktree}
+                                                            onClick={async () => {
+                                                                if (!rootPath || !api?.git?.worktreeMerge || !wt.branch) return;
+                                                                setBusyWorktree(true);
+                                                                try {
+                                                                    const res = await api.git.worktreeMerge({
+                                                                        rootPath,
+                                                                        worktreePath: wt.worktreePath,
+                                                                        branch: wt.branch,
+                                                                    });
+                                                                    if (!res.success) setErrorMessage(res.error || 'Merge failed');
+                                                                    else setInfoMessage(`Merged ${wt.branch}`);
+                                                                    await refreshStatus();
+                                                                } finally {
+                                                                    setBusyWorktree(false);
+                                                                }
+                                                            }}
+                                                            className="px-1.5 py-0.5 rounded bg-emerald-600/12 text-emerald-700 hover:bg-emerald-600/20 text-[10px] font-medium"
+                                                        >
+                                                            Merge
+                                                        </button>
+                                                    )}
+                                                    <button
+                                                        type="button"
+                                                        disabled={busyWorktree}
+                                                        onClick={async () => {
+                                                            if (!rootPath || !api?.git?.worktreeRemove) return;
+                                                            setBusyWorktree(true);
+                                                            try {
+                                                                const res = await api.git.worktreeRemove({
+                                                                    rootPath,
+                                                                    worktreePath: wt.worktreePath,
+                                                                    branch: wt.branch,
+                                                                    deleteBranch: true,
+                                                                });
+                                                                if (!res.success) setErrorMessage(res.error || 'Remove failed');
+                                                                await refreshStatus();
+                                                            } finally {
+                                                                setBusyWorktree(false);
+                                                            }
+                                                        }}
+                                                        className="px-1.5 py-0.5 rounded bg-rose-600/10 text-rose-700 hover:bg-rose-600/20 text-[10px] font-medium"
+                                                    >
+                                                        Remove
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
                     </>
                 )}
             </div>

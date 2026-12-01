@@ -108,3 +108,64 @@
   box-shadow: 0 0 6px rgba(229, 72, 77, 0.7) !important;
   cursor: pointer !important;
 }
+
+/* Active debug execution line & gutter indicator */
+.obsidian-pro .neural-debug-current-line,
+.neural-code-view .neural-debug-current-line {
+  background: rgba(245, 158, 11, 0.16) !important;
+  border-left: 3px solid #f59e0b !important;
+}
+
+.neural-debug-current-glyph {
+  width: 0 !important;
+  height: 0 !important;
+  border-top: 5px solid transparent !important;
+  border-bottom: 5px solid transparent !important;
+  border-left: 8px solid #f59e0b !important;
+  margin-left: 6px !important;
+  margin-top: 5px !important;
+}
+
+/* Test status gutter indicators */
+.neural-test-pass-glyph {
+  background: #10b981 !important;
+  width: 8px !important;
+  height: 8px !important;
+  border-radius: 2px !important;
+  margin-left: 6px !important;
+  margin-top: 6px !important;
+}
+
+.neural-test-fail-glyph {
+  background: #ef4444 !important;
+  width: 8px !important;
+  height: 8px !important;
+  border-radius: 2px !important;
+  margin-left: 6px !important;
+  margin-top: 6px !important;
+}
+
+/* Git merge conflict inline highlights */
+.obsidian-pro .neural-conflict-current,
+.neural-code-view .neural-conflict-current {
+  background: rgba(16, 185, 129, 0.13) !important;
+  border-left: 3px solid rgba(16, 185, 129, 0.85) !important;
+}
+
+.obsidian-pro .neural-conflict-incoming,
+.neural-code-view .neural-conflict-incoming {
+  background: rgba(99, 102, 241, 0.13) !important;
+  border-left: 3px solid rgba(99, 102, 241, 0.85) !important;
+}
+
+.obsidian-pro .neural-conflict-base,
+.neural-code-view .neural-conflict-base {
+  background: rgba(245, 158, 11, 0.10) !important;
+  border-left: 3px solid rgba(245, 158, 11, 0.7) !important;
+}
+
+.obsidian-pro .neural-conflict-marker,
+.neural-code-view .neural-conflict-marker {
+  background: rgba(148, 163, 184, 0.16) !important;
+  font-weight: 600;
+}

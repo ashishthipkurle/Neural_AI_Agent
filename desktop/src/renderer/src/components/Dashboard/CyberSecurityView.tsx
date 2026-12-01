@@ -18,6 +18,7 @@ interface Message {
 interface CyberSecurityViewProps {
     onClose: () => void;
     isSidebarCollapsed?: boolean;
+    isActive?: boolean;
 }
 
 // ── Quick Ops Categories ──
@@ -97,7 +98,7 @@ const QUICK_OPS = [
     },
 ];
 
-export default function CyberSecurityView({ onClose, isSidebarCollapsed = false }: CyberSecurityViewProps) {
+export default function CyberSecurityView({ onClose, isSidebarCollapsed = false, isActive = true }: CyberSecurityViewProps) {
     const {
         messages, setMessages,
         psOutput, setPsOutput,
@@ -120,6 +121,12 @@ export default function CyberSecurityView({ onClose, isSidebarCollapsed = false 
     const bashRef = useRef<HTMLDivElement>(null);
     const inputRef = useRef<HTMLInputElement>(null);
     const abortRef = useRef<AbortController | null>(null);
+    const isActiveRef = useRef<boolean>(isActive);
+    isActiveRef.current = isActive;
+
+    useEffect(() => {
+        window.dispatchEvent(new CustomEvent('agent:status', { detail: { agentId: 'hacking', isWorking: isProcessing } }));
+    }, [isProcessing]);
 
 
 
@@ -345,7 +352,7 @@ export default function CyberSecurityView({ onClose, isSidebarCollapsed = false 
         } finally {
             setIsProcessing(false);
             abortRef.current = null;
-            setTimeout(() => inputRef.current?.focus(), 50);
+            setTimeout(() => { if (isActiveRef.current) inputRef.current?.focus(); }, 50);
         }
     }, [isProcessing, autoExecuteBlocks]);
 

@@ -5,11 +5,12 @@ import {
     GitBranch,
     Blocks,
     Play,
+    FlaskConical,
     Settings,
     MessageSquareCode
 } from 'lucide-react';
 
-export type ActivityTool = 'explorer' | 'search' | 'git' | 'extensions' | 'agent' | 'settings';
+export type ActivityTool = 'explorer' | 'search' | 'git' | 'debug' | 'testing' | 'extensions' | 'agent' | 'settings';
 
 interface ActivityRailProps {
     activeTool: ActivityTool | null;
@@ -19,6 +20,7 @@ interface ActivityRailProps {
     agentHasPendingPlan?: boolean;
     gitChangeCount?: number;
     extensionUpdateCount?: number;
+    testFailCount?: number;
     onOpenSettings?: () => void;
 }
 
@@ -30,6 +32,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
     agentHasPendingPlan,
     gitChangeCount = 0,
     extensionUpdateCount = 0,
+    testFailCount = 0,
     onOpenSettings
 }) => {
     return (
@@ -113,11 +116,37 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
 
                 {/* Run & Debug */}
                 <button
-                    title="Run & Debug (Coming in Phase 4)"
+                    onClick={() => onSelectTool('debug')}
+                    title="Run & Debug (Ctrl+Shift+D)"
                     aria-label="Run & Debug"
-                    className="w-10 h-10 rounded-[13px] relative flex items-center justify-center text-[#6d6b80]/50 dark:text-[#9a97b0]/50 hover:text-[#6d6b80] cursor-not-allowed group"
+                    className={`w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-all group ${
+                        activeTool === 'debug'
+                            ? 'bg-gradient-to-br from-[#7c5cff] to-[#5838d6] text-white shadow-[0_6px_16px_rgba(124,92,255,0.28)]'
+                            : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-[#f3f2f8] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                    }`}
                 >
                     <Play size={18} strokeWidth={1.8} />
+                </button>
+
+                {/* Testing */}
+                <button
+                    onClick={() => onSelectTool('testing')}
+                    title="Testing"
+                    aria-label="Testing"
+                    className={`activity-rail-btn w-10 h-10 rounded-[13px] relative flex items-center justify-center transition-colors group ${activeTool === 'testing'
+                        ? 'bg-[#7c5cff]/[0.14] text-[#5838d6] dark:text-[#a78bfa]'
+                        : 'text-[#6d6b80] dark:text-[#9a97b0] hover:text-[#16151f] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
+                        }`}
+                >
+                    {activeTool === 'testing' && (
+                        <div className="absolute left-0 top-2 bottom-2 w-[3px] bg-[#7c5cff] rounded-r" />
+                    )}
+                    <FlaskConical size={18} strokeWidth={1.8} className="group-hover:scale-105 transition-transform" />
+                    {testFailCount > 0 && (
+                        <span className="absolute top-1 right-1 px-1 min-w-[14px] h-[14px] rounded-full bg-rose-500 text-white text-[9px] font-mono font-semibold flex items-center justify-center shadow-sm">
+                            {testFailCount}
+                        </span>
+                    )}
                 </button>
             </div>
 
