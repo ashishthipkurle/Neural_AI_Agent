@@ -189,6 +189,55 @@ function findAgentLlmSettingsFile(): string | null {
     return null
 }
 
+function readAgentLlmProviderMetadata(): {
+    modelsByProvider: Record<string, string[]>
+    baseUrlsByProvider: Record<string, string>
+} {
+    const modelsByProvider: Record<string, string[]> = {}
+    const baseUrlsByProvider: Record<string, string> = {}
+    const settingsPath = findAgentLlmSettingsFile()
+    if (!settingsPath) return { modelsByProvider, baseUrlsByProvider }
+    try {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'))
+        const providers: Array<Record<string, any>> = Array.isArray(parsed?.providers) ? parsed.providers : []
+        for (const p of providers) {
+            const pid = String(p?.id || '').trim().toLowerCase()
+            if (!pid) continue
+            if (Array.isArray(p.models)) {
+                modelsByProvider[pid] = p.models.map((m: any) => String(m || '').trim()).filter(Boolean)
+            }
+            if (typeof p.baseUrl === 'string' && p.baseUrl.trim()) {
+                baseUrlsByProvider[pid] = p.baseUrl.trim()
+            }
+        }
+    } catch {
+        // Ignore unreadable metadata fallback
+    }
+    return { modelsByProvider, baseUrlsByProvider }
+}
+
+function normalizeGeminiBaseUrlForAiSdk(rawUrl?: string): string | undefined {
+    const clean = (rawUrl || '').trim().replace(/\/+$/, '')
+    if (!clean) return undefined
+    const root = clean.replace(/\/v\d+(?:alpha|beta)?$/i, '').replace(/\/+$/, '')
+    if (!root || root.toLowerCase() === 'https://generativelanguage.googleapis.com') {
+        return undefined
+    }
+    return `${root}/v1beta`
+}
+
+function buildActiveCloudModelsMap(
+    modelIds: Array<string | undefined>
+): NonNullable<NonNullable<Config['provider']>[string]['models']> {
+    const out: Record<string, { name: string; status: 'active'; tool_call: boolean }> = {}
+    for (const rawId of modelIds) {
+        const id = (rawId || '').trim()
+        if (!id || out[id]) continue
+        out[id] = { name: id, status: 'active', tool_call: true }
+    }
+    return out
+}
+
 function hydrateFullSettings(settings: OpencodeProviderSettings): OpencodeProviderSettings {
     const hydrated = getSecretVault().hydrateProviderSettings(settings)
     const next: OpencodeProviderSettings = { ...hydrated }
@@ -470,13 +519,15 @@ function resolveModelRef(
 function buildOpencodeConfig(
     settings: OpencodeProviderSettings,
     extraOllamaModels: string[] = [],
-    workspaceRoot?: string | null
+    workspaceRoot?: string | null,
+    requestedModelRef?: { providerID: string; modelID: string }
 ): {
     config: Config
     env: Record<string, string>
     configHash: string
 } {
     const provider: NonNullable<Config['provider']> = {}
+    const { modelsByProvider, baseUrlsByProvider } = readAgentLlmProviderMetadata()
 
     const allOllamaIds = Array.from(new Set([...knownOllamaModels, ...extraOllamaModels].filter(Boolean)))
     const ollamaModelsMap: Record<string, { name: string; tool_call: boolean }> = {}
@@ -511,23 +562,84 @@ function buildOpencodeConfig(
         }
     }
 
+    const reqIdFor = (pid: string) => (requestedModelRef?.providerID === pid ? requestedModelRef.modelID : undefined)
+
     if (settings.anthropicKey.trim()) {
-        provider.anthropic = { options: { apiKey: settings.anthropicKey.trim() } }
+        provider.anthropic = {
+            options: { apiKey: settings.anthropicKey.trim() },
+            models: buildActiveCloudModelsMap([
+                'claude-sonnet-4-5',
+                'claude-opus-4-1',
+                'claude-sonnet-4-20250514',
+                'claude-3-7-sonnet-20250219',
+                'claude-3-5-haiku-20241022',
+                ...(modelsByProvider.anthropic || []),
+                reqIdFor('anthropic'),
+            ]),
+        }
     }
     if (settings.openaiKey.trim()) {
-        provider.openai = { options: { apiKey: settings.openaiKey.trim() } }
+        provider.openai = {
+            options: { apiKey: settings.openaiKey.trim() },
+            models: buildActiveCloudModelsMap([
+                'gpt-4.1',
+                'gpt-4o',
+                'o4-mini',
+                'o3-mini',
+                ...(modelsByProvider.openai || []),
+                reqIdFor('openai'),
+            ]),
+        }
     }
     if (settings.geminiKey.trim()) {
-        provider.google = { options: { apiKey: settings.geminiKey.trim() } }
+        const customGeminiBaseUrl = normalizeGeminiBaseUrlForAiSdk(baseUrlsByProvider.gemini)
+        provider.google = {
+            options: {
+                apiKey: settings.geminiKey.trim(),
+                ...(customGeminiBaseUrl ? { baseURL: customGeminiBaseUrl } : {}),
+            },
+            models: buildActiveCloudModelsMap([
+                'gemini-2.5-pro',
+                'gemini-2.5-flash',
+                'gemini-2.5-flash-lite',
+                ...(modelsByProvider.gemini || []),
+                reqIdFor('google'),
+            ]),
+        }
     }
     if (settings.openrouterKey.trim()) {
-        provider.openrouter = { options: { apiKey: settings.openrouterKey.trim() } }
+        provider.openrouter = {
+            options: { apiKey: settings.openrouterKey.trim() },
+            models: buildActiveCloudModelsMap([
+                'anthropic/claude-sonnet-4',
+                'qwen/qwen3-coder',
+                'google/gemini-2.5-pro',
+                ...(modelsByProvider.openrouter || []),
+                reqIdFor('openrouter'),
+            ]),
+        }
     }
     if (settings.deepseekKey.trim()) {
-        provider.deepseek = { options: { apiKey: settings.deepseekKey.trim() } }
+        provider.deepseek = {
+            options: { apiKey: settings.deepseekKey.trim() },
+            models: buildActiveCloudModelsMap([
+                'deepseek-chat',
+                'deepseek-reasoner',
+                ...(modelsByProvider.deepseek || []),
+                reqIdFor('deepseek'),
+            ]),
+        }
     }
     if (settings.groqKey.trim()) {
-        provider.groq = { options: { apiKey: settings.groqKey.trim() } }
+        provider.groq = {
+            options: { apiKey: settings.groqKey.trim() },
+            models: buildActiveCloudModelsMap([
+                'llama-3.3-70b-versatile',
+                'qwen-qwq-32b',
+                ...(modelsByProvider.groq || []),
+                reqIdFor('groq'),
+            ]),
+        }
     }
     if (settings.huggingfaceKey?.trim()) {
         const hfModelsMap: Record<string, { name: string; tool_call: boolean }> = {}
@@ -644,7 +756,8 @@ function allocateFreePort(): Promise<number> {
 
 async function ensureOpencodeServer(
     extraOllamaModels: string[] = [],
-    workspaceRoot?: string | null
+    workspaceRoot?: string | null,
+    requestedModelRef?: { providerID: string; modelID: string }
 ): Promise<{ url: string; client: (dir?: string) => OpencodeClient }> {
     const binPath = resolveOpencodeBinary()
     if (!binPath) {
@@ -653,7 +766,7 @@ async function ensureOpencodeServer(
 
     await refreshOllamaModels(currentSettings.ollamaUrl)
     currentSettings = hydrateFullSettings(currentSettings)
-    const { env, configHash } = buildOpencodeConfig(currentSettings, extraOllamaModels, workspaceRoot)
+    const { env, configHash } = buildOpencodeConfig(currentSettings, extraOllamaModels, workspaceRoot, requestedModelRef)
     const secMgr = getSecurityManager()
     const sandboxedEnv = secMgr.getSandboxEnv(env)
     const secPolicy = secMgr.getPolicy()
@@ -870,10 +983,11 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             )
         }
         if (currentSettings.geminiKey.trim()) {
-            models.push(
-                { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (Google)', tag: 'cloud', provider: 'google' },
-                { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash (Google)', tag: 'cloud', provider: 'google' },
-            )
+            const { modelsByProvider } = readAgentLlmProviderMetadata()
+            const gIds = Array.from(new Set(['gemini-2.5-pro', 'gemini-2.5-flash', ...(modelsByProvider.gemini || [])]))
+            for (const gid of gIds) {
+                models.push({ id: `google/${gid}`, name: `${gid} (Google)`, tag: 'cloud', provider: 'google' })
+            }
         }
         if (currentSettings.openrouterKey.trim()) {
             models.push(
@@ -1013,7 +1127,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
 
         try {
             emitEvent({ runId, type: 'status', phase: 'initializing', text: 'Starting Shilpi 2 engine...' })
-            const { client: makeClient } = await ensureOpencodeServer(extraOllama, payload.workspaceRoot)
+            const { client: makeClient } = await ensureOpencodeServer(extraOllama, payload.workspaceRoot, modelRef)
             const client = makeClient(directory)
 
             const wsKey = workspaceRoot || `scratch:${runId}`
