@@ -304,33 +304,56 @@ export function mergeProviderSettingsIntoUnified(
     };
 }
 
-export function syncProviderSettingsToFrontend(unified: UnifiedLlmSettings): ProviderSettingsConfig {
-    const ocCfg = toOpencodeProviderSettings(unified);
+export async function flushProviderSettingsToBridges(
+    unified: UnifiedLlmSettings,
+    ocCfg?: ProviderSettingsConfig,
+    explicitReplace = false
+): Promise<ProviderSettingsConfig> {
+    const cfg = ocCfg || toOpencodeProviderSettings(unified);
     const secBridge = (window as any)?.electronAPI?.security || (window as any)?.api?.security;
 
     if (secBridge?.setSecret) {
-        // Store provider secrets in OS Keyring rather than leaving plaintext keys in localStorage
         const secretPairs: Array<[string, string | undefined]> = [
-            ['provider:anthropic', ocCfg.anthropicKey],
-            ['provider:openai', ocCfg.openaiKey],
-            ['provider:gemini', ocCfg.geminiKey],
-            ['provider:openrouter', ocCfg.openrouterKey],
-            ['provider:deepseek', ocCfg.deepseekKey],
-            ['provider:groq', ocCfg.groqKey],
-            ['provider:huggingface_api', ocCfg.huggingfaceKey],
-            ['provider:customServer', ocCfg.customServerKey],
+            ['provider:anthropic', cfg.anthropicKey],
+            ['provider:openai', cfg.openaiKey],
+            ['provider:gemini', cfg.geminiKey],
+            ['provider:openrouter', cfg.openrouterKey],
+            ['provider:deepseek', cfg.deepseekKey],
+            ['provider:groq', cfg.groqKey],
+            ['provider:huggingface_api', cfg.huggingfaceKey],
+            ['provider:customServer', cfg.customServerKey],
         ];
+        const tasks: Array<Promise<unknown>> = [];
         for (const [k, v] of secretPairs) {
             if (typeof v === 'string') {
-                void secBridge.setSecret({ key: k, value: v }).catch(() => undefined);
+                tasks.push(Promise.resolve(secBridge.setSecret({ key: k, value: v })).catch(() => undefined));
             }
         }
-        for (const cp of ocCfg.customProviders || []) {
+        for (const cp of cfg.customProviders || []) {
             if (cp?.id && typeof cp.apiKey === 'string') {
-                void secBridge.setSecret({ key: `provider:${cp.id}`, value: cp.apiKey }).catch(() => undefined);
+                tasks.push(Promise.resolve(secBridge.setSecret({ key: `provider:${cp.id}`, value: cp.apiKey })).catch(() => undefined));
             }
         }
+        await Promise.all(tasks);
     }
+
+    const ocBridge = (window as any)?.electronAPI?.opencode || (window as any)?.api?.opencode;
+    if (ocBridge?.setConfig) {
+        await Promise.resolve(
+            ocBridge.setConfig(explicitReplace ? { ...cfg, __explicitReplace: true } : cfg)
+        ).catch(() => undefined);
+    }
+    return cfg;
+}
+
+export function syncProviderSettingsToFrontend(
+    unified: UnifiedLlmSettings,
+    explicitReplace = false
+): ProviderSettingsConfig {
+    const ocCfg = toOpencodeProviderSettings(unified);
+    const secBridge = (window as any)?.electronAPI?.security || (window as any)?.api?.security;
+
+    void flushProviderSettingsToBridges(unified, ocCfg, explicitReplace);
 
     const sanitizedForStorage: ProviderSettingsConfig = secBridge?.setSecret
         ? {
@@ -351,10 +374,6 @@ export function syncProviderSettingsToFrontend(unified: UnifiedLlmSettings): Pro
         localStorage.setItem('codeAgent_provider_settings', JSON.stringify(sanitizedForStorage));
     } catch {
         // ignore storage quota failure
-    }
-    const ocBridge = (window as any)?.electronAPI?.opencode || (window as any)?.api?.opencode;
-    if (ocBridge?.setConfig) {
-        void ocBridge.setConfig(ocCfg).catch(() => undefined);
     }
     window.dispatchEvent(
         new CustomEvent(LLM_SETTINGS_UPDATED_EVENT, {
@@ -416,7 +435,8 @@ export async function fetchUnifiedLlmSettings(): Promise<UnifiedLlmSettings> {
 export async function saveUnifiedLlmSettings(
     settings: UnifiedLlmSettings
 ): Promise<{ ok: boolean; settings: UnifiedLlmSettings; error?: string }> {
-    const ocCfg = syncProviderSettingsToFrontend(settings);
+    const ocCfg = syncProviderSettingsToFrontend(settings, true);
+    await flushProviderSettingsToBridges(settings, ocCfg, true);
     try {
         const res = await fetch(`${API_BASE}/api/settings/llm`, {
             method: 'PUT',
@@ -425,7 +445,8 @@ export async function saveUnifiedLlmSettings(
         });
         const data = await res.json().catch(() => null);
         if (res.ok && data?.ok && data?.settings) {
-            syncProviderSettingsToFrontend(data.settings);
+            const finalOc = syncProviderSettingsToFrontend(data.settings, true);
+            await flushProviderSettingsToBridges(data.settings, finalOc, true);
             return { ok: true, settings: data.settings };
         }
         return {

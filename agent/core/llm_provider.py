@@ -290,6 +290,13 @@ def _normalize_v1_url(raw_url: str, fallback: str = "") -> str:
     return f"{clean}/v1"
 
 
+def _strip_trailing_api_version(raw_url: str, fallback: str) -> str:
+    """Normalize root API URLs by removing accidental trailing /v1 or /v1beta suffixes."""
+    clean = (raw_url or fallback or "").strip().rstrip("/")
+    clean = _re.sub(r"/v\d+(?:alpha|beta)?$", "", clean, flags=_re.IGNORECASE).rstrip("/")
+    return clean or fallback.rstrip("/")
+
+
 def is_vision_capable_model(provider: str, model_name: str) -> bool:
     """Return True if the provider/model can accept multimodal image inputs natively."""
     low = (model_name or "").lower()
@@ -1384,7 +1391,7 @@ async def test_provider_connection(provider_cfg: Dict[str, Any]) -> Dict[str, An
             if driver == "anthropic":
                 if not api_key:
                     return {"ok": False, "message": "Anthropic API key is required.", "latency_ms": 0, "models": []}
-                url = (base_url or "https://api.anthropic.com").rstrip("/")
+                url = _strip_trailing_api_version(base_url, "https://api.anthropic.com")
                 resp = await client.get(
                     f"{url}/v1/models",
                     headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
@@ -1400,8 +1407,8 @@ async def test_provider_connection(provider_cfg: Dict[str, Any]) -> Dict[str, An
             if driver == "gemini":
                 if not api_key:
                     return {"ok": False, "message": "Gemini API key is required.", "latency_ms": 0, "models": []}
-                url = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
-                resp = await client.get(f"{url}/v1beta/models", params={"key": api_key})
+                url = _strip_trailing_api_version(base_url, "https://generativelanguage.googleapis.com")
+                resp = await client.get(f"{url}/v1beta/models", headers={"x-goog-api-key": api_key})
                 ms = int((_time.monotonic() - t0) * 1000)
                 if resp.status_code == 200:
                     found = [

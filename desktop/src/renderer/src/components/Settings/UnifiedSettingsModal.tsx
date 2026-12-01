@@ -27,6 +27,10 @@ import {
     Clock,
     Wifi,
     FolderSync,
+    ExternalLink,
+    RotateCcw,
+    ChevronDown,
+    ChevronRight,
 } from 'lucide-react';
 import { ProtocolsTab, ContextTab } from './ProtocolsContextTabs';
 import { SecurityTab } from './SecurityTab';
@@ -187,6 +191,54 @@ const HF_SUGGESTED_MODELS = [
     'Qwen/Qwen2.5-VL-7B-Instruct',
 ];
 
+const BUILTIN_CLOUD_UX_META: Record<
+    string,
+    { defaultUrl: string; keyPortalUrl: string; keyPortalLabel: string; hint: string }
+> = {
+    openai: {
+        defaultUrl: 'https://api.openai.com/v1',
+        keyPortalUrl: 'https://platform.openai.com/api-keys',
+        keyPortalLabel: 'Get OpenAI Key',
+        hint: 'Official endpoint & starter models are pre-filled — paste your API key and click Test & Fetch.',
+    },
+    anthropic: {
+        defaultUrl: 'https://api.anthropic.com',
+        keyPortalUrl: 'https://console.anthropic.com/settings/keys',
+        keyPortalLabel: 'Get Anthropic Key',
+        hint: 'Official endpoint & starter models are pre-filled — paste your API key and click Test & Fetch.',
+    },
+    gemini: {
+        defaultUrl: 'https://generativelanguage.googleapis.com',
+        keyPortalUrl: 'https://aistudio.google.com/api-keys',
+        keyPortalLabel: 'Get Gemini Key',
+        hint: 'Google AI Studio only gives your API key — Sutra already fills the endpoint and starter models.',
+    },
+    openrouter: {
+        defaultUrl: 'https://openrouter.ai/api/v1',
+        keyPortalUrl: 'https://openrouter.ai/keys',
+        keyPortalLabel: 'Get OpenRouter Key',
+        hint: 'Endpoint & starter models are pre-filled — paste your API key and click Test & Fetch.',
+    },
+    deepseek: {
+        defaultUrl: 'https://api.deepseek.com/v1',
+        keyPortalUrl: 'https://platform.deepseek.com/api_keys',
+        keyPortalLabel: 'Get DeepSeek Key',
+        hint: 'Endpoint & starter models are pre-filled — paste your API key and click Test & Fetch.',
+    },
+    groq: {
+        defaultUrl: 'https://api.groq.com/openai/v1',
+        keyPortalUrl: 'https://console.groq.com/keys',
+        keyPortalLabel: 'Get Groq Key',
+        hint: 'Endpoint & starter models are pre-filled — paste your API key and click Test & Fetch.',
+    },
+    huggingface_api: {
+        defaultUrl: 'https://router.huggingface.co/v1',
+        keyPortalUrl: 'https://huggingface.co/settings/tokens',
+        keyPortalLabel: 'Get HF Token',
+        hint: 'Endpoint & starter models are pre-filled — paste your Hugging Face token and click Test & Fetch.',
+    },
+};
+
 export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
     open,
     onClose,
@@ -205,6 +257,7 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
     const [saveStatus, setSaveStatus] = useState<{ ok: boolean; msg: string } | null>(null);
     const [showSecrets, setShowSecrets] = useState(false);
     const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult & { testing?: boolean }>>({});
+    const [expandedProxyUrlIds, setExpandedProxyUrlIds] = useState<Record<string, boolean>>({});
     const [pullTag, setPullTag] = useState('');
     const [pullStatus, setPullStatus] = useState<{ loading: boolean; msg: string; ok?: boolean } | null>(null);
 
@@ -423,7 +476,13 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
         const isHfApi = p.driver === 'huggingface_api';
         const isHfLocal = p.driver === 'huggingface_local';
         const isGguf = p.driver === 'llamacpp';
-        const showUrl = true;
+        const cloudMeta = p.kind === 'cloud' && p.isBuiltin ? BUILTIN_CLOUD_UX_META[p.id] : undefined;
+        const normalizedUrl = (p.baseUrl || '').trim().replace(/\/+$/, '');
+        const hasCustomCloudUrl = Boolean(
+            cloudMeta && normalizedUrl && normalizedUrl.toLowerCase() !== cloudMeta.defaultUrl.toLowerCase()
+        );
+        const showUrl = !cloudMeta || Boolean(expandedProxyUrlIds[p.id]) || hasCustomCloudUrl;
+        const hasGeminiVersionSuffix = p.driver === 'gemini' && /\/v1(?:beta)?$/i.test(normalizedUrl);
         const urlLabel = isGguf
             ? 'Local .gguf File Path'
             : isHfLocal
@@ -478,7 +537,7 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                             ) : (
                                 <Zap size={11} className="text-[#7c5cff]" />
                             )}
-                            <span>{p.driver === 'openai_compatible' || isOllama ? 'Test & Fetch' : 'Test'}</span>
+                            <span>{isHfLocal || isGguf ? 'Test' : 'Test & Fetch'}</span>
                         </button>
 
                         {!p.isBuiltin && (
@@ -526,6 +585,47 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                     </div>
                 )}
 
+                {cloudMeta && (
+                    <div className="mb-2.5 flex items-center justify-between gap-2 flex-wrap rounded-xl bg-black/[0.025] dark:bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">
+                        <span>{cloudMeta.hint}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                            <a
+                                href={cloudMeta.keyPortalUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-[#5838d6] dark:text-[#a78bfa] hover:underline"
+                            >
+                                <span>{cloudMeta.keyPortalLabel}</span>
+                                <ExternalLink size={10} />
+                            </a>
+                            <button
+                                type="button"
+                                onClick={() =>
+                                    setExpandedProxyUrlIds((prev) => ({
+                                        ...prev,
+                                        [p.id]: !showUrl,
+                                    }))
+                                }
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[10.5px] text-[#16151f] dark:text-[#f3f2f8] hover:border-[#7c5cff]"
+                            >
+                                {showUrl ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+                                <span>{showUrl ? 'Hide proxy URL' : 'Custom proxy URL'}</span>
+                            </button>
+                            {hasCustomCloudUrl && (
+                                <button
+                                    type="button"
+                                    onClick={() => updateProvider(p.id, { baseUrl: cloudMeta.defaultUrl })}
+                                    title={`Reset to ${cloudMeta.defaultUrl}`}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10.5px] hover:bg-amber-500/25"
+                                >
+                                    <RotateCcw size={10} />
+                                    <span>Reset URL</span>
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                     {showUrl && (
                         <label className="block">
@@ -541,15 +641,31 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                                         ? 'D:\\models\\qwen2.5-coder-7b.Q4_K_M.gguf'
                                         : isHfLocal
                                           ? 'auto'
-                                          : 'http://127.0.0.1:11434'
+                                          : cloudMeta
+                                            ? cloudMeta.defaultUrl
+                                            : 'http://127.0.0.1:11434'
                                 }
                                 className={inputCls}
                             />
+                            {hasGeminiVersionSuffix && (
+                                <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-amber-700 dark:text-amber-300">
+                                    <span>Sutra adds /v1beta automatically — omit trailing /v1beta here.</span>
+                                    {cloudMeta && (
+                                        <button
+                                            type="button"
+                                            onClick={() => updateProvider(p.id, { baseUrl: cloudMeta.defaultUrl })}
+                                            className="underline font-medium shrink-0"
+                                        >
+                                            Use official URL
+                                        </button>
+                                    )}
+                                </div>
+                            )}
                         </label>
                     )}
 
                     {showKey && (
-                        <label className="block">
+                        <label className={`block ${!showUrl ? 'sm:col-span-2' : ''}`}>
                             <span className="text-[11px] font-medium text-[#16151f] dark:text-[#f3f2f8] block mb-1">
                                 {isHfApi
                                     ? 'Hugging Face Token (hf_...)'
@@ -569,14 +685,22 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                                         enabled: val.trim() ? true : p.enabled,
                                     });
                                 }}
-                                placeholder={isHfApi ? 'hf_...' : p.kind === 'local' ? 'local' : 'sk-...'}
+                                placeholder={
+                                    isHfApi
+                                        ? 'hf_...'
+                                        : p.driver === 'gemini'
+                                          ? 'AQ... or AIza...'
+                                          : p.kind === 'local'
+                                            ? 'local'
+                                            : 'sk-...'
+                                }
                                 className={inputCls}
                             />
                         </label>
                     )}
 
                     {!isOllama && (
-                        <label className={`block ${showUrl && showKey ? 'sm:col-span-2' : ''}`}>
+                        <label className={`block ${(showUrl && showKey) || (!showUrl && showKey) ? 'sm:col-span-2' : ''}`}>
                             <span className="text-[11px] font-medium text-[#16151f] dark:text-[#f3f2f8] block mb-1">
                                 {isHfLocal
                                     ? 'Hugging Face Repo IDs or Local Folders (comma-separated)'

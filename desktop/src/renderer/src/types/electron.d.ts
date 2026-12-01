@@ -130,7 +130,7 @@ export interface OpencodeProviderSettings {
 }
 
 export interface OpencodeAPI {
-    setConfig: (settings: Partial<OpencodeProviderSettings>) => Promise<{ ok: boolean }>
+    setConfig: (settings: Partial<OpencodeProviderSettings> & { __explicitReplace?: boolean }) => Promise<{ ok: boolean }>
     getStatus: () => Promise<{ binaryFound: boolean; binaryPath: string | null; running: boolean; serverUrl: string | null }>
     models: (settings?: Partial<OpencodeProviderSettings>) => Promise<{
         ok: boolean

@@ -98,6 +98,166 @@ let serverProcess: ChildProcess | null = null
 let serverUrl: string | null = null
 let serverConfigHash: string | null = null
 let serverStartPromise: Promise<string> | null = null
+const recentServerLogs: string[] = []
+
+const SECRET_SETTINGS_FIELDS = [
+    'anthropicKey',
+    'openaiKey',
+    'geminiKey',
+    'openrouterKey',
+    'deepseekKey',
+    'groqKey',
+    'huggingfaceKey',
+    'customServerKey',
+] as const
+
+function pushServerLogChunk(rawChunk: string): void {
+    const clean = (rawChunk || '')
+        .replace(/\b(AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9._-]{12,}|hf_[A-Za-z0-9_-]{12,})/g, '[REDACTED_KEY]')
+    for (const ln of clean.split(/\r?\n/)) {
+        const t = ln.trim()
+        if (!t) continue
+        recentServerLogs.push(t.slice(0, 400))
+        if (recentServerLogs.length > 40) recentServerLogs.shift()
+    }
+}
+
+function mergeProviderSettingsSafe(
+    base: OpencodeProviderSettings,
+    incoming?: Partial<OpencodeProviderSettings> | null,
+    explicitReplace = false
+): OpencodeProviderSettings {
+    if (!incoming) return { ...base }
+    const next: OpencodeProviderSettings = { ...base }
+    if (typeof incoming.ollamaUrl === 'string' && (explicitReplace || incoming.ollamaUrl.trim())) {
+        next.ollamaUrl = incoming.ollamaUrl
+    }
+    if (typeof incoming.customServerUrl === 'string' && (explicitReplace || incoming.customServerUrl.trim())) {
+        next.customServerUrl = incoming.customServerUrl
+    }
+    if (typeof incoming.customModels === 'string' && (explicitReplace || incoming.customModels.trim())) {
+        next.customModels = incoming.customModels
+    }
+    if (typeof incoming.huggingfaceModels === 'string' && (explicitReplace || incoming.huggingfaceModels.trim())) {
+        next.huggingfaceModels = incoming.huggingfaceModels
+    }
+    for (const field of SECRET_SETTINGS_FIELDS) {
+        const val = incoming[field]
+        if (typeof val === 'string' && (explicitReplace || val.trim().length > 0)) {
+            next[field] = val
+        }
+    }
+    if (Array.isArray(incoming.customProviders)) {
+        const prevById = new Map((base.customProviders || []).map((cp) => [cp.id, cp]))
+        next.customProviders = incoming.customProviders.map((cp) => {
+            if (!cp || typeof cp !== 'object') return cp
+            const prev = prevById.get(cp.id)
+            if (!explicitReplace && !cp.apiKey?.trim() && prev?.apiKey?.trim()) {
+                return { ...cp, apiKey: prev.apiKey }
+            }
+            return cp
+        })
+    }
+    return next
+}
+
+function findAgentLlmSettingsFile(): string | null {
+    const candidates = [
+        path.join(process.cwd(), 'agent', 'data', 'llm_settings.json'),
+        path.join(process.cwd(), '..', 'agent', 'data', 'llm_settings.json'),
+        path.join(__dirname, '..', '..', '..', '..', 'agent', 'data', 'llm_settings.json'),
+    ]
+    try {
+        const appPath = app.getAppPath()
+        candidates.push(
+            path.join(appPath, 'agent', 'data', 'llm_settings.json'),
+            path.join(appPath, '..', 'agent', 'data', 'llm_settings.json'),
+            path.join(appPath, '..', '..', 'agent', 'data', 'llm_settings.json')
+        )
+    } catch {
+        // Ignore outside full Electron lifecycle
+    }
+    for (const cand of candidates) {
+        try {
+            if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+                return cand
+            }
+        } catch {
+            // Ignore unreadable candidate
+        }
+    }
+    return null
+}
+
+function hydrateFullSettings(settings: OpencodeProviderSettings): OpencodeProviderSettings {
+    const hydrated = getSecretVault().hydrateProviderSettings(settings)
+    const next: OpencodeProviderSettings = { ...hydrated }
+
+    const settingsPath = findAgentLlmSettingsFile()
+    if (settingsPath) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'))
+            const providers: Array<Record<string, any>> = Array.isArray(parsed?.providers) ? parsed.providers : []
+            const byId = new Map(providers.filter((p) => p?.id).map((p) => [String(p.id), p]))
+            const keyMap: Array<[string, (typeof SECRET_SETTINGS_FIELDS)[number]]> = [
+                ['anthropic', 'anthropicKey'],
+                ['openai', 'openaiKey'],
+                ['gemini', 'geminiKey'],
+                ['openrouter', 'openrouterKey'],
+                ['deepseek', 'deepseekKey'],
+                ['groq', 'groqKey'],
+                ['huggingface_api', 'huggingfaceKey'],
+            ]
+            for (const [pid, field] of keyMap) {
+                const entry = byId.get(pid)
+                if (!next[field]?.trim() && entry && entry.enabled !== false && typeof entry.apiKey === 'string' && entry.apiKey.trim()) {
+                    next[field] = entry.apiKey.trim()
+                }
+            }
+            const ollamaEntry = byId.get('ollama')
+            if (!next.ollamaUrl?.trim() && typeof ollamaEntry?.baseUrl === 'string' && ollamaEntry.baseUrl.trim()) {
+                next.ollamaUrl = ollamaEntry.baseUrl.trim()
+            }
+            const lmEntry = byId.get('lm_studio')
+            if (lmEntry && lmEntry.enabled !== false) {
+                if (!next.customServerUrl?.trim() && typeof lmEntry.baseUrl === 'string') {
+                    next.customServerUrl = lmEntry.baseUrl.trim()
+                }
+                if (!next.customServerKey?.trim() && typeof lmEntry.apiKey === 'string' && lmEntry.apiKey.trim()) {
+                    next.customServerKey = lmEntry.apiKey.trim()
+                }
+                if (!next.customModels?.trim() && Array.isArray(lmEntry.models) && lmEntry.models.length > 0) {
+                    next.customModels = lmEntry.models.join(', ')
+                }
+            }
+        } catch {
+            // Ignore malformed llm_settings.json fallback
+        }
+    }
+
+    if (!next.geminiKey?.trim()) {
+        next.geminiKey = (process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim()
+    }
+    if (!next.anthropicKey?.trim()) {
+        next.anthropicKey = (process.env.ANTHROPIC_API_KEY || '').trim()
+    }
+    if (!next.openaiKey?.trim()) {
+        next.openaiKey = (process.env.OPENAI_API_KEY || '').trim()
+    }
+    if (!next.openrouterKey?.trim()) {
+        next.openrouterKey = (process.env.OPENROUTER_API_KEY || '').trim()
+    }
+    if (!next.deepseekKey?.trim()) {
+        next.deepseekKey = (process.env.DEEPSEEK_API_KEY || '').trim()
+    }
+    if (!next.groqKey?.trim()) {
+        next.groqKey = (process.env.GROQ_API_KEY || '').trim()
+    }
+    if (!next.huggingfaceKey?.trim()) {
+        next.huggingfaceKey = (process.env.HF_TOKEN || process.env.HUGGINGFACE_API_KEY || '').trim()
+    }
+    return next
+}
 
 const sessionByWorkspace = new Map<string, string>()
 const activeRuns = new Map<string, ActiveRunState>()
@@ -492,6 +652,7 @@ async function ensureOpencodeServer(
     }
 
     await refreshOllamaModels(currentSettings.ollamaUrl)
+    currentSettings = hydrateFullSettings(currentSettings)
     const { env, configHash } = buildOpencodeConfig(currentSettings, extraOllamaModels, workspaceRoot)
     const secMgr = getSecurityManager()
     const sandboxedEnv = secMgr.getSandboxEnv(env)
@@ -511,8 +672,9 @@ async function ensureOpencodeServer(
 
     if (!serverStartPromise) {
         const listenPort = await allocateFreePort()
+        recentServerLogs.length = 0
         serverStartPromise = new Promise<string>((resolve, reject) => {
-            const args = ['serve', '--hostname=127.0.0.1', `--port=${listenPort}`, '--pure']
+            const args = ['serve', '--hostname=127.0.0.1', `--port=${listenPort}`, '--pure', '--print-logs', '--log-level=WARN']
             const proc = spawn(binPath, args, {
                 env: sandboxedEnv,
                 windowsHide: true,
@@ -535,8 +697,9 @@ async function ensureOpencodeServer(
             }, 15000)
 
             const onChunk = (chunk: Buffer) => {
-                if (settled) return
                 const text = chunk.toString()
+                pushServerLogChunk(text)
+                if (settled) return
                 output += text
                 const lines = output.split(/\r?\n/)
                 for (const line of lines) {
@@ -652,8 +815,10 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
     }
 
     ipcMain.removeHandler('opencode:setConfig')
-    ipcMain.handle('opencode:setConfig', async (_, partial: Partial<OpencodeProviderSettings>) => {
-        currentSettings = getSecretVault().hydrateProviderSettings({ ...currentSettings, ...(partial || {}) })
+    ipcMain.handle('opencode:setConfig', async (_, partial: Partial<OpencodeProviderSettings> & { __explicitReplace?: boolean }) => {
+        const explicitReplace = Boolean(partial?.__explicitReplace)
+        currentSettings = mergeProviderSettingsSafe(currentSettings, partial, explicitReplace)
+        currentSettings = hydrateFullSettings(currentSettings)
         return { ok: true }
     })
 
@@ -670,8 +835,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
 
     ipcMain.removeHandler('opencode:models')
     ipcMain.handle('opencode:models', async (_, partial?: Partial<OpencodeProviderSettings>) => {
-        if (partial) currentSettings = { ...currentSettings, ...partial }
-        currentSettings = getSecretVault().hydrateProviderSettings(currentSettings)
+        if (partial) currentSettings = mergeProviderSettingsSafe(currentSettings, partial, false)
+        currentSettings = hydrateFullSettings(currentSettings)
         const binPath = resolveOpencodeBinary()
         const ollamaTags = await refreshOllamaModels(currentSettings.ollamaUrl)
         const models: Array<{ id: string; name: string; tag: 'local' | 'cloud'; provider: string }> = []
@@ -785,9 +950,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
     ipcMain.handle('opencode:run', async (_, payload: OpencodeRunPayload) => {
         const { runId } = payload
         if (payload.providerSettings) {
-            currentSettings = { ...currentSettings, ...payload.providerSettings }
+            currentSettings = mergeProviderSettingsSafe(currentSettings, payload.providerSettings, false)
         }
-        currentSettings = getSecretVault().hydrateProviderSettings(currentSettings)
         if (payload.apiKey && payload.provider) {
             const p = payload.provider.toLowerCase()
             if (p === 'anthropic') currentSettings.anthropicKey = payload.apiKey
@@ -798,6 +962,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             if (p === 'groq') currentSettings.groqKey = payload.apiKey
             if (p === 'huggingface_api' || p === 'huggingface') currentSettings.huggingfaceKey = payload.apiKey
         }
+        currentSettings = hydrateFullSettings(currentSettings)
 
         await refreshOllamaModels(currentSettings.ollamaUrl)
         const modelRef = resolveModelRef(payload.modelName, currentSettings, payload.provider)
@@ -1254,6 +1419,12 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 { signal: runState.abortController.signal }
             )
 
+            const promptErrPre: any = promptRes.error
+            const infoErrPre: any = (promptRes.data?.info as any)?.error
+            if (!sessionErrorMessage && (promptErrPre || infoErrPre)) {
+                await new Promise((r) => setTimeout(r, 80))
+            }
+
             sseActive = false
             runState.abortController.abort()
             await eventConsumer.catch(() => undefined)
@@ -1286,10 +1457,19 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 (infoErrorObj ? (infoErrorObj?.data?.message || infoErrorObj?.message || infoErrorObj?.name || 'Shilpi 2 model call failed') : null)
 
             if (resolvedError) {
-                const errStr = String(resolvedError)
+                let errStr = String(resolvedError)
+                if (/unexpected server error|session.*not found|messagedecodeerror|unknown.?error/i.test(errStr)) {
+                    sessionByWorkspace.delete(wsKey)
+                    if (!sessionErrorMessage && recentServerLogs.length > 0) {
+                        const errLines = recentServerLogs.filter((l) => /ERROR|error=|failed|ModelNotFound/i.test(l)).slice(-3)
+                        if (errLines.length > 0) {
+                            errStr = `${errStr} (${errLines.join(' | ').slice(0, 260)})`
+                        }
+                    }
+                }
                 const shouldFallback = Boolean(
                     payload.autoFallback &&
-                    /does not support tools|tool.*not support|more system memory|insufficient memory|not found|404|connect|refused/i.test(errStr)
+                    /does not support tools|tool.*not support|more system memory|insufficient memory|unexpected server error|unknown.?error|server error|model not found|provider.*error|not found|404|connect|refused|econn|enotfound|etimedout/i.test(errStr)
                 )
                 if (shouldFallback) {
                     return { ok: false, fallbackToClassic: true, error: errStr }
@@ -1300,7 +1480,6 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     code: /more system memory|insufficient memory/i.test(errStr) ? 507 : 500,
                     title: /more system memory|insufficient memory/i.test(errStr) ? 'Insufficient system memory' : 'Shilpi 2 Error',
                     message: errStr,
-                    suggested_model: 'phi3:mini',
                 })
                 return { ok: false, error: errStr }
             }

@@ -2165,9 +2165,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                     )}
                                     <div className="flex items-center gap-1.5">
                                         <span className="text-[10px] text-[var(--ink-3)]">Try:</span>
-                                        {(readyModels.length > 0 ? readyModels : modelOptions)
-                                            .filter((m) => !m.retired && m.id !== 'auto' && m.id !== err.suggestedModel)
-                                            .slice(0, 2)
+                                        {(() => {
+                                            const activeBare = (selectedModel || '')
+                                                .toLowerCase()
+                                                .replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '')
+                                            const seenBare = new Set<string>(activeBare ? [activeBare] : [])
+                                            return (readyModels.length > 0 ? readyModels : modelOptions)
+                                                .filter((m) => {
+                                                    if (m.retired || m.id === 'auto' || m.id === err.suggestedModel) return false
+                                                    const bare = m.id
+                                                        .toLowerCase()
+                                                        .replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '')
+                                                    if (bare && seenBare.has(bare)) return false
+                                                    if (activeBare.startsWith('gemini-') && bare.startsWith('gemini-')) return false
+                                                    if (bare) seenBare.add(bare)
+                                                    return true
+                                                })
+                                                .slice(0, 2)
+                                        })()
                                             .map((m) => (
                                                 <button
                                                     key={m.id}
@@ -2191,15 +2206,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         <div className="mt-1.5 p-2 rounded-lg bg-black/[0.03] dark:bg-black/30 text-[10px] font-mono text-[var(--ink-2)] dark:text-slate-300 flex flex-col gap-1 overflow-x-auto">
                                             <div>Status: {err.code || 500}</div>
                                             <div className="text-rose-600 dark:text-rose-400">{err.raw || err.message}</div>
-                                            <div className="pt-1 flex items-center justify-between">
-                                                <span>ollama pull {err.suggestedModel || 'phi3:mini'}</span>
-                                                <button
-                                                    onClick={() => copyText(`ollama pull ${err.suggestedModel || 'phi3:mini'}`, idx)}
-                                                    className="p-1 hover:text-[var(--ink)]"
-                                                >
-                                                    {copiedIndex === idx ? <Check size={11} /> : <Copy size={11} />}
-                                                </button>
-                                            </div>
+                                            {err.suggestedModel && !/^(auto|google|gemini|anthropic|openai|openrouter|deepseek|groq|huggingface_api)[/:]?/i.test(err.suggestedModel) && !/^(gemini-|claude-|gpt-|o[134]-)/i.test(err.suggestedModel) && (
+                                                <div className="pt-1 flex items-center justify-between">
+                                                    <span>ollama pull {err.suggestedModel}</span>
+                                                    <button
+                                                        onClick={() => copyText(`ollama pull ${err.suggestedModel}`, idx)}
+                                                        className="p-1 hover:text-[var(--ink)]"
+                                                    >
+                                                        {copiedIndex === idx ? <Check size={11} /> : <Copy size={11} />}
+                                                    </button>
+                                                </div>
+                                            )}
                                         </div>
                                     )}
                                 </div>

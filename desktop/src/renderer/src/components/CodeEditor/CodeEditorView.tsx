@@ -187,8 +187,19 @@ function pickFallbackSuggestion(
     failedModelId: string,
     errMessage: string,
     backendSuggested?: string
-): string {
+): string | undefined {
     const failedLow = (failedModelId || '').trim().toLowerCase();
+    const failedBare = failedLow.replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '');
+    const failedMeta = models.find(
+        (m) =>
+            m.id.toLowerCase() === failedLow ||
+            m.id.toLowerCase().replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '') === failedBare
+    );
+    const failedWasCloud =
+        failedMeta?.tag === 'cloud' ||
+        /^(google|gemini|anthropic|openai|openrouter|deepseek|groq)[/:]/i.test(failedLow) ||
+        /^(gemini-|claude-|gpt-|o[134]-)/i.test(failedBare);
+
     const availMatch = (errMessage || '').match(/available\s*\(\s*([\d.]+)\s*GiB/i);
     const availGib = availMatch ? parseFloat(availMatch[1]) : null;
     const fitsAvail = (modelId: string, m?: ModelOption): boolean => {
@@ -202,10 +213,13 @@ function pickFallbackSuggestion(
         return !m?.heavy;
     };
 
-    if (backendSuggested && backendSuggested.trim().toLowerCase() !== failedLow) {
-        const matched = models.find((m) => m.id.toLowerCase() === backendSuggested.trim().toLowerCase());
-        if (fitsAvail(backendSuggested, matched)) return backendSuggested;
-    }
+    const isSameFailedTarget = (id: string): boolean => {
+        const low = id.trim().toLowerCase();
+        const bare = low.replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '');
+        if (low === failedLow || (failedBare && bare === failedBare)) return true;
+        if (failedBare.startsWith('gemini-') && bare.startsWith('gemini-')) return true;
+        return false;
+    };
 
     const cleanPool = models.filter(
         (m) =>
@@ -214,13 +228,24 @@ function pickFallbackSuggestion(
             m.available !== false &&
             !m.retired &&
             !m.visionOnly &&
-            m.id.toLowerCase() !== failedLow
+            !isSameFailedTarget(m.id)
     );
+
+    if (backendSuggested && !isSameFailedTarget(backendSuggested)) {
+        const matched = cleanPool.find((m) => m.id.toLowerCase() === backendSuggested.trim().toLowerCase());
+        if (matched && fitsAvail(backendSuggested, matched)) return matched.id;
+    }
+
     const fitting = cleanPool.filter((m) => fitsAvail(m.id, m));
     const pool = fitting.length > 0 ? fitting : cleanPool;
-    const preferred = pool.find((m) => /qwen2\.5|phi3|cloud/i.test(m.id)) || pool[0];
-    if (preferred) return preferred.id;
-    return failedLow.includes('phi3') || (availGib != null && availGib < 2.0) ? 'qwen2.5:1.5b' : 'phi3:mini';
+    const preferred = failedWasCloud
+        ? pool.find((m) => m.tag === 'cloud' || /coder|qwen2\.5|claude|gpt|deepseek/i.test(m.id)) ||
+          pool.find((m) => !/phi3/i.test(m.id)) ||
+          pool[0]
+        : pool.find((m) => /coder|qwen2\.5|cloud/i.test(m.id)) ||
+          pool.find((m) => /phi3/i.test(m.id)) ||
+          pool[0];
+    return preferred?.id;
 }
 
 interface FileNode {
@@ -6997,7 +7022,7 @@ USER REQUEST: ${originalMessage}`,
                 api_key: cfg.openaiKey || undefined,
             };
         }
-        if (low.startsWith('google/') || low.startsWith('google:') || low.startsWith('gemini/') || low.startsWith('gemini:')) {
+        if (low.startsWith('google/') || low.startsWith('google:') || low.startsWith('gemini/') || low.startsWith('gemini:') || low.startsWith('gemini-')) {
             return {
                 model_name: raw.replace(/^(google|gemini)[/:]/i, ''),
                 provider: 'gemini',
@@ -7011,7 +7036,7 @@ USER REQUEST: ${originalMessage}`,
                 api_key: cfg.openrouterKey || undefined,
             };
         }
-        if (low.startsWith('deepseek/') || low.startsWith('deepseek:')) {
+        if (low.startsWith('deepseek/') || low.startsWith('deepseek:') || (low.startsWith('deepseek-') && !raw.includes(':'))) {
             return {
                 model_name: raw.replace(/^deepseek[/:]/i, ''),
                 provider: 'deepseek',
