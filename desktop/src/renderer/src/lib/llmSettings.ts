@@ -158,7 +158,7 @@ export function createDefaultUnifiedLlmSettings(): UnifiedLlmSettings {
                 enabled: false,
                 baseUrl: 'https://generativelanguage.googleapis.com',
                 apiKey: '',
-                models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+                models: ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.1-pro-preview', 'gemini-2.5-pro'],
                 isBuiltin: true,
                 description: 'Google Gemini AI Studio API.',
             },

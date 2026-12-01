@@ -177,6 +177,14 @@ const workspaceAPI = {
         ipcRenderer.invoke('workspace:openWorkspaceFile'),
     saveWorkspaceFile: (params: { roots: string[]; name?: string }) =>
         ipcRenderer.invoke('workspace:saveWorkspaceFile', params),
+    inspectRemoteEnvironment: (params?: { workspaceRoot?: string | null; sshTarget?: string }) =>
+        ipcRenderer.invoke('workspace:inspectRemoteEnvironment', params),
+    listRemoteProfiles: () =>
+        ipcRenderer.invoke('workspace:listRemoteProfiles'),
+    saveRemoteProfile: (params: any) =>
+        ipcRenderer.invoke('workspace:saveRemoteProfile', params),
+    deleteRemoteProfile: (id: string) =>
+        ipcRenderer.invoke('workspace:deleteRemoteProfile', id),
     onIpcLog: (callback: (record: any) => void): (() => void) => {
         const handler = (_: any, record: any) => callback(record)
         ipcRenderer.on('workspace:ipcLog', handler)

@@ -99,6 +99,17 @@ const webAPI: Partial<ElectronAPI> = {
         setActiveRoot: async () => ({ success: true, workspaceId: null }),
         openWorkspaceFile: async () => null,
         saveWorkspaceFile: async () => ({ success: false }),
+        inspectRemoteEnvironment: async (params?: { workspaceRoot?: string | null }) => ({
+            workspaceRoot: params?.workspaceRoot || null,
+            devContainer: { found: false },
+            wslPath: null,
+            dockerAvailable: false,
+            wslAvailable: false,
+            wslDistros: [],
+        }),
+        listRemoteProfiles: async () => [],
+        saveRemoteProfile: async (params: any) => ({ ok: true, profile: params }),
+        deleteRemoteProfile: async () => ({ ok: true }),
         onIpcLog: () => () => { }
     },
     agent: {

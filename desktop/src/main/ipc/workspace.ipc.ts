@@ -1,9 +1,16 @@
-import { BrowserWindow, dialog, IpcMain } from 'electron'
+import { app, BrowserWindow, dialog, IpcMain } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import crypto from 'crypto'
 import { detectProjectFeatures, DetectedProjectInfo } from '../services/projectDetector'
 import { parseJsonc } from '../utils/jsonc'
+import {
+    buildSshRemoteCommands,
+    inspectRemoteEnvironment,
+    parseSshTarget,
+    RemoteProfilesStore,
+    type RemoteWorkspaceProfile,
+} from '../services/remoteWorkspace'
 
 export interface BuildStampInfo {
     commit: string
@@ -270,5 +277,65 @@ export function registerWorkspaceIpc(ipcMain: IpcMain): void {
         const content = serializeCodeWorkspaceContent(roots || [], picked.filePath)
         await fs.promises.writeFile(picked.filePath, content, 'utf-8')
         return { success: true, filePath: picked.filePath }
+    })
+
+    // Inspect Dev Container, WSL, and SSH remote workspace context
+    ipcMain.removeHandler('workspace:inspectRemoteEnvironment')
+    ipcMain.handle(
+        'workspace:inspectRemoteEnvironment',
+        async (_, params?: { workspaceRoot?: string | null; sshTarget?: string }) => {
+            return inspectRemoteEnvironment(params?.workspaceRoot ?? currentActiveRoot, params?.sshTarget)
+        }
+    )
+
+    const getProfilesStore = () => {
+        let baseDir = path.join(process.cwd(), '.shilpi')
+        try {
+            baseDir = path.join(app.getPath('userData'), 'remote')
+        } catch {
+            // fallback outside full Electron runtime
+        }
+        return new RemoteProfilesStore(baseDir)
+    }
+
+    ipcMain.removeHandler('workspace:listRemoteProfiles')
+    ipcMain.handle('workspace:listRemoteProfiles', async () => {
+        return getProfilesStore().list()
+    })
+
+    ipcMain.removeHandler('workspace:saveRemoteProfile')
+    ipcMain.handle(
+        'workspace:saveRemoteProfile',
+        async (
+            _,
+            input: Omit<RemoteWorkspaceProfile, 'id' | 'createdAt'> & { id?: string; sshTarget?: string }
+        ) => {
+            let parsedFields: Partial<RemoteWorkspaceProfile> = {}
+            if (input.kind === 'ssh' && input.sshTarget?.trim()) {
+                const target = parseSshTarget(input.sshTarget)
+                parsedFields = {
+                    host: target.host,
+                    user: target.user,
+                    port: target.port,
+                    remotePath: target.remotePath || input.remotePath || '~',
+                }
+            }
+            const profile = getProfilesStore().save({ ...input, ...parsedFields })
+            const commands =
+                profile.kind === 'ssh' && profile.host
+                    ? buildSshRemoteCommands({
+                          host: profile.host,
+                          user: profile.user,
+                          port: profile.port,
+                          remotePath: profile.remotePath,
+                      })
+                    : undefined
+            return { ok: true, profile, commands }
+        }
+    )
+
+    ipcMain.removeHandler('workspace:deleteRemoteProfile')
+    ipcMain.handle('workspace:deleteRemoteProfile', async (_, id: string) => {
+        return { ok: getProfilesStore().delete(id) }
     })
 }

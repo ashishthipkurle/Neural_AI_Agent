@@ -328,7 +328,7 @@ export function buildParityMarkdown({ ipcRows, settingRows, commandRows, uiSumma
 
     const phaseMatrix = [
         ['0', 'Environment Bootstrap & Clean Setup', 'Complete', '`scripts/bootstrap.sh`, `scripts/bootstrap.ps1`', '`phaseK.test.ts`'],
-        ['1', 'Inventories & Core IDE Features (LSP, DAP, Testing, Notebooks)', 'Complete', '`generate-inventories.mjs`, `LspManager.ts`, `DapManager.ts`, `testing.ipc.ts`, `workspace.ipc.ts`, `NotebookEditor.tsx`', '`phaseA.test.ts`, `phaseK.test.ts`, `phaseL.test.ts`'],
+        ['1', 'Inventories & Core IDE Features (LSP, DAP, Testing, Notebooks)', 'Complete', '`generate-inventories.mjs`, `LspManager.ts`, `DapManager.ts`, `testing.ipc.ts`, `workspace.ipc.ts`, `remoteWorkspace.ts`, `NotebookEditor.tsx`', '`phaseA.test.ts`, `phaseK.test.ts`, `phaseL.test.ts`, `phaseM.test.ts`'],
         ['2', 'Open VSX Marketplace, VSIX Sideloading & Extension Themes', 'Complete', '`extensions.ipc.ts` (`sideloadVsixPackage`), `ExtensionsPanel.tsx`, `monacoThemes.ts`', '`phaseK.test.ts`, `phaseL.test.ts`'],
         ['3', 'Open Alternatives Documentation', 'Complete', '`docs/DECISIONS.md`', '`phaseK.test.ts`'],
         ['4', 'Shared Agent Daemon & Multi-Provider LLM', 'Complete', '`agent/api_server.py`, `agent/acp_server.py`, `llmSettings.ts`', '`phaseC.test.ts`, `phaseH.test.ts`'],
@@ -343,7 +343,7 @@ export function buildParityMarkdown({ ipcRows, settingRows, commandRows, uiSumma
         ['13', 'Recurring Scheduling & Voice Pipeline', 'Complete', '`AgentScheduler.ts`, `AutomationTab.tsx`, `VoiceOverlay.tsx`', '`phaseG.test.ts`'],
         ['14', 'Standalone CLI, SDKs & External Editor ACP Extension', 'Complete', '`cli/shilpi.mjs`, `agent/cli.py`, `shilpi_sdk.py`, `shilpiSdk.ts`, `extensions/vscode-shilpi-acp/`', '`phaseH.test.ts`, `phaseK.test.ts`'],
         ['15', 'Standalone Agent & Dashboard Views', 'Complete', '`Dashboard/*`, `AgentChatView.tsx`, `AgentManagerModal.tsx` (integrated inside Shilpi app)', '`phaseE.test.ts`'],
-        ['16', 'Remote Control Server & Device Pairing UI', 'Complete', '`RemoteControlServer.ts`, `RemoteControlTab.tsx`', '`phaseH.test.ts`'],
+        ['16', 'Remote Control Server, Device Pairing, WSL/SSH & Dev Containers', 'Complete', '`RemoteControlServer.ts`, `RemoteControlTab.tsx`, `remoteWorkspace.ts`, `workspace.ipc.ts`', '`phaseH.test.ts`, `phaseM.test.ts`'],
         ['17', 'Lifecycle Hooks, Ed25519 Signed Plugins & MCP Registry', 'Complete', '`HooksManager.ts`, `PluginsManager.ts`, `PluginsRegistryTab.tsx`', '`phaseG.test.ts`'],
         ['18', 'Enterprise Governance (Managed Policy, SSO, Audit Export, Retention)', 'Complete', '`SecurityManager.ts`, `security.ipc.ts`, `SecurityTab.tsx`', '`phaseK.test.ts`'],
         ['19', 'Dedicated Settings UI & Config Importer', 'Complete', '`UnifiedSettingsModal.tsx`, `MigrationImporter.ts`, `MigrateTab.tsx`', '`phaseI.test.ts`'],

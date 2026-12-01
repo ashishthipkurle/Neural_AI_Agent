@@ -924,6 +924,69 @@ export interface ElectronAPI {
         setActiveRoot: (rootPath: string | string[] | null) => Promise<{ success: boolean; workspaceId: string | null }>
         openWorkspaceFile?: () => Promise<{ filePath?: string; name?: string; roots: string[]; error?: string } | null>
         saveWorkspaceFile?: (params: { roots: string[]; name?: string }) => Promise<{ success: boolean; filePath?: string }>
+        inspectRemoteEnvironment?: (params?: { workspaceRoot?: string | null; sshTarget?: string }) => Promise<{
+            workspaceRoot: string | null;
+            devContainer: {
+                found: boolean;
+                configPath?: string;
+                config?: {
+                    name?: string;
+                    image?: string;
+                    dockerFile?: string;
+                    workspaceFolder?: string;
+                    remoteUser?: string;
+                    forwardPorts: Array<number | string>;
+                    remoteEnv: Record<string, string>;
+                    postCreateCommand?: string | string[] | Record<string, string | string[]>;
+                    vscodeExtensions: string[];
+                };
+                error?: string;
+            };
+            wslPath: {
+                isWsl: boolean;
+                distro?: string;
+                posixPath?: string;
+                windowsUncPath?: string;
+                mountedWindowsPath?: string;
+                mountedWslPath?: string;
+            } | null;
+            dockerAvailable: boolean;
+            dockerVersion?: string;
+            wslAvailable: boolean;
+            wslDistros: string[];
+            sshExampleCommands?: {
+                headlessRun: string;
+                acpTunnel: string;
+                remotePair: string;
+            };
+        }>
+        listRemoteProfiles?: () => Promise<Array<{
+            id: string;
+            name: string;
+            kind: 'ssh' | 'wsl' | 'devcontainer';
+            host?: string;
+            user?: string;
+            port?: number;
+            distro?: string;
+            remotePath: string;
+            createdAt: number;
+        }>>
+        saveRemoteProfile?: (params: {
+            id?: string;
+            name: string;
+            kind: 'ssh' | 'wsl' | 'devcontainer';
+            sshTarget?: string;
+            host?: string;
+            user?: string;
+            port?: number;
+            distro?: string;
+            remotePath: string;
+        }) => Promise<{
+            ok: boolean;
+            profile: any;
+            commands?: { headlessRun: string; acpTunnel: string; remotePair: string };
+        }>
+        deleteRemoteProfile?: (id: string) => Promise<{ ok: boolean }>
         onIpcLog?: (callback: (record: any) => void) => (() => void)
     }
     agent: {

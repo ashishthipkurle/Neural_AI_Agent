@@ -420,7 +420,7 @@ function resolveModelRef(
     if (!raw || raw.toLowerCase() === 'auto') {
         if (settings.anthropicKey) return { providerID: 'anthropic', modelID: 'claude-sonnet-4-5' }
         if (settings.openaiKey) return { providerID: 'openai', modelID: 'gpt-4.1' }
-        if (settings.geminiKey) return { providerID: 'google', modelID: 'gemini-2.5-pro' }
+        if (settings.geminiKey) return { providerID: 'google', modelID: 'gemini-3.8-flash' }
         if (settings.openrouterKey) return { providerID: 'openrouter', modelID: 'anthropic/claude-sonnet-4' }
         if (settings.deepseekKey) return { providerID: 'deepseek', modelID: 'deepseek-chat' }
         if (settings.groqKey) return { providerID: 'groq', modelID: 'llama-3.3-70b-versatile' }
@@ -599,6 +599,9 @@ function buildOpencodeConfig(
                 ...(customGeminiBaseUrl ? { baseURL: customGeminiBaseUrl } : {}),
             },
             models: buildActiveCloudModelsMap([
+                'gemini-3.8-flash',
+                'gemini-3.7-flash',
+                'gemini-3.1-pro-preview',
                 'gemini-2.5-pro',
                 'gemini-2.5-flash',
                 'gemini-2.5-flash-lite',
@@ -984,7 +987,15 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
         }
         if (currentSettings.geminiKey.trim()) {
             const { modelsByProvider } = readAgentLlmProviderMetadata()
-            const gIds = Array.from(new Set(['gemini-2.5-pro', 'gemini-2.5-flash', ...(modelsByProvider.gemini || [])]))
+            const gIds = Array.from(
+                new Set([
+                    'gemini-3.8-flash',
+                    'gemini-3.7-flash',
+                    'gemini-3.1-pro-preview',
+                    'gemini-2.5-pro',
+                    ...(modelsByProvider.gemini || []),
+                ])
+            )
             for (const gid of gIds) {
                 models.push({ id: `google/${gid}`, name: `${gid} (Google)`, tag: 'cloud', provider: 'google' })
             }

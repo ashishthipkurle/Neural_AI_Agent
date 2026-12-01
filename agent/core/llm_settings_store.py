@@ -160,7 +160,7 @@ def default_provider_entries(llm_yaml: Optional[Dict[str, Any]] = None) -> List[
             "enabled": bool(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
             "baseUrl": "https://generativelanguage.googleapis.com",
             "apiKey": str(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""),
-            "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+            "models": ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-2.5-pro"],
             "isBuiltin": True,
             "description": "Google Gemini AI Studio API.",
         },
@@ -333,6 +333,11 @@ def merge_llm_settings(base: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[s
             incoming_ids.add(norm["id"])
             if norm["id"] in by_id:
                 merged_p = {**by_id[norm["id"]], **norm}
+                if (
+                    norm["id"] == "gemini"
+                    and merged_p.get("models") == ["gemini-2.5-pro", "gemini-2.5-flash"]
+                ):
+                    merged_p["models"] = list(by_id["gemini"]["models"])
                 if not merged_p.get("description") and by_id[norm["id"]].get("description"):
                     merged_p["description"] = by_id[norm["id"]]["description"]
                 rebuilt.append(merged_p)

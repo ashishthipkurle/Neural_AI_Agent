@@ -1310,7 +1310,12 @@ async def discover_coding_models(
                     seen.add(oid)
                     discovered.append({"id": oid, "name": label, "provider": "openai", "driver": "openai", "tag": "cloud", "vision": oid == "gpt-4o", "tools": True, "thinking": is_thinking_capable_model("openai", oid), "capacity": "OpenAI API", "installed": True, "available": True, "heavy": False})
         if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or llm_cfg.get("gemini_api_key"):
-            for gid, label in [("gemini-2.5-pro", "Gemini 2.5 Pro"), ("gemini-2.5-flash", "Gemini 2.5 Flash")]:
+            for gid, label in [
+                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+                ("gemini-3.7-flash", "Gemini 3.7 Flash"),
+                ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
+                ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+            ]:
                 if gid not in seen:
                     seen.add(gid)
                     discovered.append({"id": gid, "name": label, "provider": "gemini", "driver": "gemini", "tag": "cloud", "vision": True, "tools": True, "thinking": is_thinking_capable_model("gemini", gid), "capacity": "Google AI API", "installed": True, "available": True, "heavy": False})
@@ -1459,8 +1464,9 @@ async def pick_best_auto_coding_model(
             "kimi-k2.5",
             "claude-sonnet-4",
             "gpt-4o",
+            "gemini-3.8-flash",
+            "gemini-3.1-pro",
             "gemini-2.5-pro",
-            "gemini-2.5-flash",
             "qwen2.5-vl",
             "llava",
         )
@@ -1481,8 +1487,10 @@ async def pick_best_auto_coding_model(
         "gpt-4.1",
         "gpt-4o",
         "o3-mini",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.1-pro",
         "gemini-2.5-pro",
-        "gemini-2.5-flash",
         "qwen3-coder",
         "qwen2.5-coder-32b",
         "deepseek-reasoner",

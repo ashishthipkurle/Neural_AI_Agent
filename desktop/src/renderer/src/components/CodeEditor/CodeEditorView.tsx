@@ -42,7 +42,7 @@ import { openTab, closeTab, closeOtherTabs, closeTabsToRight, reorderTabs, markT
 import { registerMonacoThemes, convertVsCodeThemeToMonaco, sanitizeExtensionThemeId } from '../../theme/monacoThemes';
 import type { ThemeMode } from '../../theme/tokens';
 import type { AgentStatus, AgentEngineMode, AgentPlanningMode, ProviderSettingsConfig, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
-import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS, forkChatSession } from './codeAgentTypes';
+import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS, forkChatSession, pickFallbackSuggestion } from './codeAgentTypes';
 import { NotebookEditor } from './NotebookEditor';
 import { api } from '../../lib/api';
 import {
@@ -180,72 +180,6 @@ function haltTurnProgress(
                 : 1,
         ...(opts?.summary !== undefined ? { summary: opts.summary } : {}),
     };
-}
-
-function pickFallbackSuggestion(
-    models: ModelOption[],
-    failedModelId: string,
-    errMessage: string,
-    backendSuggested?: string
-): string | undefined {
-    const failedLow = (failedModelId || '').trim().toLowerCase();
-    const failedBare = failedLow.replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '');
-    const failedMeta = models.find(
-        (m) =>
-            m.id.toLowerCase() === failedLow ||
-            m.id.toLowerCase().replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '') === failedBare
-    );
-    const failedWasCloud =
-        failedMeta?.tag === 'cloud' ||
-        /^(google|gemini|anthropic|openai|openrouter|deepseek|groq)[/:]/i.test(failedLow) ||
-        /^(gemini-|claude-|gpt-|o[134]-)/i.test(failedBare);
-
-    const availMatch = (errMessage || '').match(/available\s*\(\s*([\d.]+)\s*GiB/i);
-    const availGib = availMatch ? parseFloat(availMatch[1]) : null;
-    const fitsAvail = (modelId: string, m?: ModelOption): boolean => {
-        if (m?.tag === 'cloud') return true;
-        if (availGib != null && availGib > 0) {
-            if (typeof m?.sizeGb === 'number' && m.sizeGb > 0) {
-                return m.sizeGb <= availGib * 0.95;
-            }
-            if (availGib < 1.9 && /phi3/i.test(modelId)) return false;
-        }
-        return !m?.heavy;
-    };
-
-    const isSameFailedTarget = (id: string): boolean => {
-        const low = id.trim().toLowerCase();
-        const bare = low.replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '');
-        if (low === failedLow || (failedBare && bare === failedBare)) return true;
-        if (failedBare.startsWith('gemini-') && bare.startsWith('gemini-')) return true;
-        return false;
-    };
-
-    const cleanPool = models.filter(
-        (m) =>
-            m.id !== 'auto' &&
-            m.installed !== false &&
-            m.available !== false &&
-            !m.retired &&
-            !m.visionOnly &&
-            !isSameFailedTarget(m.id)
-    );
-
-    if (backendSuggested && !isSameFailedTarget(backendSuggested)) {
-        const matched = cleanPool.find((m) => m.id.toLowerCase() === backendSuggested.trim().toLowerCase());
-        if (matched && fitsAvail(backendSuggested, matched)) return matched.id;
-    }
-
-    const fitting = cleanPool.filter((m) => fitsAvail(m.id, m));
-    const pool = fitting.length > 0 ? fitting : cleanPool;
-    const preferred = failedWasCloud
-        ? pool.find((m) => m.tag === 'cloud' || /coder|qwen2\.5|claude|gpt|deepseek/i.test(m.id)) ||
-          pool.find((m) => !/phi3/i.test(m.id)) ||
-          pool[0]
-        : pool.find((m) => /coder|qwen2\.5|cloud/i.test(m.id)) ||
-          pool.find((m) => /phi3/i.test(m.id)) ||
-          pool[0];
-    return preferred?.id;
 }
 
 interface FileNode {

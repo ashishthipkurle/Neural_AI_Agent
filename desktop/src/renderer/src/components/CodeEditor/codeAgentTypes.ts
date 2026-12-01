@@ -81,7 +81,7 @@ export const AVAILABLE_MODELS: ModelOption[] = [
     { id: 'qwen2.5:1.5b', name: 'Qwen 2.5', tag: 'local', provider: 'ollama', params: '1.5B', capacity: 'Ultra-Light' },
     { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4', tag: 'cloud', provider: 'anthropic', vision: true, tools: true, thinking: true, capacity: 'Anthropic API' },
     { id: 'gpt-4o', name: 'GPT-4o', tag: 'cloud', provider: 'openai', vision: true, tools: true, capacity: 'OpenAI API' },
-    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', tag: 'cloud', provider: 'gemini', vision: true, tools: true, thinking: true, capacity: 'Google AI API' },
+    { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', tag: 'cloud', provider: 'gemini', vision: true, tools: true, thinking: true, capacity: 'Google AI API' },
 ]
 
 export interface ImageAttachment {
@@ -249,4 +249,104 @@ export function forkChatSession(
         contextFiles: source.contextFiles ? [...source.contextFiles] : undefined,
         model: source.model,
     }
+}
+
+/**
+ * Select the best fallback model suggestion when a coding run fails,
+ * honoring explicit Google/provider upgrade hints (e.g. `models/gemini-3.8-flash`)
+ * and temporary 503 overload retries onto sibling active models.
+ */
+export function pickFallbackSuggestion(
+    models: ModelOption[],
+    failedModelId: string,
+    errMessage: string,
+    backendSuggested?: string
+): string | undefined {
+    const failedLow = (failedModelId || '').trim().toLowerCase()
+    const failedBare = failedLow.replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '')
+    const failedMeta = models.find(
+        (m) =>
+            m.id.toLowerCase() === failedLow ||
+            m.id.toLowerCase().replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '') === failedBare
+    )
+    const failedWasCloud =
+        failedMeta?.tag === 'cloud' ||
+        /^(google|gemini|anthropic|openai|openrouter|deepseek|groq)[/:]/i.test(failedLow) ||
+        /^(gemini-|claude-|gpt-|o[134]-|gemma-)/i.test(failedBare)
+
+    // Honor explicit provider upgrade recommendations like "update your code to use models/gemini-3.8-flash"
+    const upgradeMatch =
+        (errMessage || '').match(/(?:update your code to use|use)\s+models\/([a-z0-9][a-z0-9._:/-]{2,})/i) ||
+        (errMessage || '').match(/\btry\s+([a-z0-9]+(?:[-/:.][a-z0-9._-]+)+)/i) ||
+        (errMessage || '').match(/Did you mean:\s*([a-z0-9][a-z0-9._:/-]{2,})/i)
+    if (upgradeMatch && upgradeMatch[1]) {
+        const recRaw = upgradeMatch[1].replace(/[.,?;:]+$/, '').trim()
+        const recBare = recRaw.replace(/^(models|google|gemini)[/:]/i, '').toLowerCase()
+        if (recBare && recBare !== failedBare) {
+            const catalogMatch = models.find(
+                (m) =>
+                    !m.retired &&
+                    m.installed !== false &&
+                    m.available !== false &&
+                    (m.id.toLowerCase() === recBare || m.id.toLowerCase().endsWith(`/${recBare}`))
+            )
+            return catalogMatch ? catalogMatch.id : recRaw.replace(/^models\//i, '')
+        }
+    }
+
+    const availMatch = (errMessage || '').match(/available\s*\(\s*([\d.]+)\s*GiB/i)
+    const availGib = availMatch ? parseFloat(availMatch[1]) : null
+    const fitsAvail = (modelId: string, m?: ModelOption): boolean => {
+        if (m?.tag === 'cloud') return true
+        if (availGib != null && availGib > 0) {
+            if (typeof m?.sizeGb === 'number' && m.sizeGb > 0) {
+                return m.sizeGb <= availGib * 0.95
+            }
+            if (availGib < 1.9 && /phi3/i.test(modelId)) return false
+        }
+        return !m?.heavy
+    }
+
+    const isTransientOverload = /high demand|temporarily unavailable|overloaded|503|rate limit|429/i.test(errMessage || '')
+
+    const isSameFailedTarget = (id: string): boolean => {
+        const low = id.trim().toLowerCase()
+        const bare = low.replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '')
+        if (low === failedLow || (failedBare && bare === failedBare)) return true
+        // When key/auth failed for Gemini 2.5 legacy, allow Gemini 3.x replacements; only exclude identical family if auth itself failed
+        if (/invalid|unauthorized|401|403/i.test(errMessage || '') && failedBare.startsWith('gemini-') && bare.startsWith('gemini-')) {
+            return true
+        }
+        if (!isTransientOverload && /^gemini-2\./i.test(failedBare) && /^gemini-2\./i.test(bare)) {
+            return true
+        }
+        return false
+    }
+
+    const cleanPool = models.filter(
+        (m) =>
+            m.id !== 'auto' &&
+            m.installed !== false &&
+            m.available !== false &&
+            !m.retired &&
+            !m.visionOnly &&
+            !isSameFailedTarget(m.id)
+    )
+
+    if (backendSuggested && !isSameFailedTarget(backendSuggested)) {
+        const matched = cleanPool.find((m) => m.id.toLowerCase() === backendSuggested.trim().toLowerCase())
+        if (matched && fitsAvail(backendSuggested, matched)) return matched.id
+    }
+
+    const fitting = cleanPool.filter((m) => fitsAvail(m.id, m))
+    const pool = fitting.length > 0 ? fitting : cleanPool
+    const preferred = failedWasCloud
+        ? pool.find((m) => m.tag === 'cloud' && /gemini-3\.8|gemini-3\.7|claude|gpt|deepseek/i.test(m.id)) ||
+          pool.find((m) => m.tag === 'cloud' || /coder|qwen2\.5|claude|gpt|deepseek/i.test(m.id)) ||
+          pool.find((m) => !/phi3/i.test(m.id)) ||
+          pool[0]
+        : pool.find((m) => /coder|qwen2\.5|cloud/i.test(m.id)) ||
+          pool.find((m) => /phi3/i.test(m.id)) ||
+          pool[0]
+    return preferred?.id
 }

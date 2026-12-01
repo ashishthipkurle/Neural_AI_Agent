@@ -14,6 +14,8 @@ import {
     Terminal,
     Trash2,
     Wifi,
+    Box,
+    Plus,
 } from 'lucide-react';
 import type { PairedDeviceRecord, RemoteConnectionInfo } from '../../types/electron';
 
@@ -22,7 +24,7 @@ interface RemoteControlTabProps {
     inputCls: string;
 }
 
-export const RemoteControlTab: React.FC<RemoteControlTabProps> = ({ inputCls }) => {
+export const RemoteControlTab: React.FC<RemoteControlTabProps> = ({ workspaceRoot, inputCls }) => {
     const [status, setStatus] = useState<RemoteConnectionInfo | null>(null);
     const [bindHost, setBindHost] = useState<'127.0.0.1' | '0.0.0.0'>('127.0.0.1');
     const [portInput, setPortInput] = useState('8787');
@@ -30,6 +32,10 @@ export const RemoteControlTab: React.FC<RemoteControlTabProps> = ({ inputCls }) 
     const [pairingCode, setPairingCode] = useState<{ code: string; expiresAt: number } | null>(null);
     const [copiedKey, setCopiedKey] = useState<string | null>(null);
     const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+    const [remoteEnv, setRemoteEnv] = useState<any>(null);
+    const [remoteProfiles, setRemoteProfiles] = useState<any[]>([]);
+    const [sshTargetInput, setSshTargetInput] = useState('dev@server:/workspace/repo');
+    const [sshCommands, setSshCommands] = useState<{ headlessRun: string; acpTunnel: string; remotePair: string } | null>(null);
 
     const flash = (ok: boolean, text: string) => {
         setNotice({ ok, text });
@@ -64,8 +70,25 @@ export const RemoteControlTab: React.FC<RemoteControlTabProps> = ({ inputCls }) 
         }
     }, []);
 
+    const refreshRemoteEnvironment = useCallback(async () => {
+        const wsApi = (window.electronAPI || window.api)?.workspace;
+        if (!wsApi?.inspectRemoteEnvironment) return;
+        try {
+            const [envInfo, profs] = await Promise.all([
+                wsApi.inspectRemoteEnvironment({ workspaceRoot: workspaceRoot || null, sshTarget: sshTargetInput }),
+                wsApi.listRemoteProfiles ? wsApi.listRemoteProfiles() : Promise.resolve([]),
+            ]);
+            setRemoteEnv(envInfo);
+            if (envInfo?.sshExampleCommands) setSshCommands(envInfo.sshExampleCommands);
+            setRemoteProfiles(Array.isArray(profs) ? profs : []);
+        } catch {
+            // non-fatal remote environment probe failure
+        }
+    }, [workspaceRoot, sshTargetInput]);
+
     useEffect(() => {
         void refresh();
+        void refreshRemoteEnvironment();
         const remote = (window.electronAPI || window.api)?.remote;
         if (!remote?.onEvent) return;
         return remote.onEvent((ev) => {
@@ -73,7 +96,32 @@ export const RemoteControlTab: React.FC<RemoteControlTabProps> = ({ inputCls }) 
                 void refresh();
             }
         });
-    }, [refresh]);
+    }, [refresh, refreshRemoteEnvironment]);
+
+    const handleSaveSshProfile = async () => {
+        const wsApi = (window.electronAPI || window.api)?.workspace;
+        if (!wsApi?.saveRemoteProfile || !sshTargetInput.trim()) return;
+        try {
+            const res = await wsApi.saveRemoteProfile({
+                name: sshTargetInput.trim(),
+                kind: 'ssh',
+                sshTarget: sshTargetInput.trim(),
+                remotePath: '~/workspace',
+            });
+            if (res?.commands) setSshCommands(res.commands);
+            await refreshRemoteEnvironment();
+            flash(true, 'Saved SSH remote workspace profile.');
+        } catch (err: any) {
+            flash(false, err?.message || 'Invalid SSH target format.');
+        }
+    };
+
+    const handleDeleteRemoteProfile = async (id: string) => {
+        const wsApi = (window.electronAPI || window.api)?.workspace;
+        if (!wsApi?.deleteRemoteProfile) return;
+        await wsApi.deleteRemoteProfile(id);
+        await refreshRemoteEnvironment();
+    };
 
     const handleToggleServer = async () => {
         const remote = (window.electronAPI || window.api)?.remote;
@@ -409,6 +457,137 @@ export const RemoteControlTab: React.FC<RemoteControlTabProps> = ({ inputCls }) 
                         </span>
                     </div>
                 </div>
+            </div>
+
+            {/* Dev Containers, WSL & SSH Workspaces */}
+            <div className="rounded-xl border border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] bg-[#f7f7fc] dark:bg-[#1e1d30] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-[13px]">
+                        <Box size={14} className="text-[#7c5cff]" />
+                        <span>Dev Containers, WSL &amp; SSH Workspaces</span>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={() => void refreshRemoteEnvironment()}
+                        className="text-[11px] text-[#5e5d74] dark:text-[#9896b0] hover:text-[#7c5cff] flex items-center gap-1"
+                    >
+                        <RefreshCw size={11} />
+                        <span>Probe</span>
+                    </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                    <div className="rounded-lg p-2.5 bg-white dark:bg-[#151422] border border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] space-y-1">
+                        <div className="font-medium flex items-center justify-between">
+                            <span>Dev Container</span>
+                            <span className={remoteEnv?.dockerAvailable ? 'text-emerald-600 dark:text-emerald-400 text-[10px]' : 'text-[#5e5d74] dark:text-[#9896b0] text-[10px]'}>
+                                {remoteEnv?.dockerAvailable ? 'Docker Ready' : 'Docker Offline'}
+                            </span>
+                        </div>
+                        {remoteEnv?.devContainer?.found && remoteEnv.devContainer.config ? (
+                            <div className="text-[10.5px] text-[#5e5d74] dark:text-[#9896b0] space-y-0.5 font-mono">
+                                <div className="truncate text-[#161528] dark:text-[#eef0f8]">
+                                    {remoteEnv.devContainer.config.name || remoteEnv.devContainer.config.image || 'devcontainer.json'}
+                                </div>
+                                {remoteEnv.devContainer.config.forwardPorts?.length > 0 && (
+                                    <div>Ports: {remoteEnv.devContainer.config.forwardPorts.join(', ')}</div>
+                                )}
+                                {remoteEnv.devContainer.config.vscodeExtensions?.length > 0 && (
+                                    <div>Extensions: {remoteEnv.devContainer.config.vscodeExtensions.length}</div>
+                                )}
+                            </div>
+                        ) : (
+                            <div className="text-[10.5px] text-[#5e5d74] dark:text-[#9896b0]">
+                                No `.devcontainer/devcontainer.json` in current workspace.
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="rounded-lg p-2.5 bg-white dark:bg-[#151422] border border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] space-y-1">
+                        <div className="font-medium flex items-center justify-between">
+                            <span>WSL Path Mapping</span>
+                            <span className="text-[10px] text-[#5e5d74] dark:text-[#9896b0]">
+                                {remoteEnv?.wslAvailable ? `${remoteEnv.wslDistros?.length || 0} distro(s)` : 'Local OS'}
+                            </span>
+                        </div>
+                        {remoteEnv?.wslPath?.mountedWslPath ? (
+                            <div className="text-[10.5px] font-mono text-[#5e5d74] dark:text-[#9896b0] truncate" title={remoteEnv.wslPath.mountedWslPath}>
+                                WSL: {remoteEnv.wslPath.mountedWslPath}
+                            </div>
+                        ) : remoteEnv?.wslPath?.posixPath ? (
+                            <div className="text-[10.5px] font-mono text-[#5e5d74] dark:text-[#9896b0] truncate" title={remoteEnv.wslPath.posixPath}>
+                                POSIX: {remoteEnv.wslPath.posixPath}
+                            </div>
+                        ) : (
+                            <div className="text-[10.5px] text-[#5e5d74] dark:text-[#9896b0]">
+                                Open a folder or UNC `\\wsl$` path to map cross-OS roots.
+                            </div>
+                        )}
+                    </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                    <input
+                        type="text"
+                        value={sshTargetInput}
+                        onChange={(e) => setSshTargetInput(e.target.value)}
+                        placeholder="user@host:/path/to/repo"
+                        className={inputCls}
+                    />
+                    <button
+                        type="button"
+                        onClick={() => void handleSaveSshProfile()}
+                        className="px-3 py-1.5 rounded-lg text-[11px] font-medium bg-[#7c5cff] hover:bg-[#6a48f0] text-white flex items-center gap-1 shrink-0"
+                    >
+                        <Plus size={12} />
+                        <span>Save SSH</span>
+                    </button>
+                </div>
+
+                {sshCommands && (
+                    <div className="space-y-1 text-[10.5px] font-mono">
+                        <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-white dark:bg-[#151422] border border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)]">
+                            <span className="truncate">{sshCommands.headlessRun}</span>
+                            <button
+                                type="button"
+                                onClick={() => void copyText('sshHeadless', sshCommands.headlessRun)}
+                                className="text-[#7c5cff] hover:underline shrink-0 font-sans"
+                            >
+                                {copiedKey === 'sshHeadless' ? 'Copied' : 'Copy'}
+                            </button>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-white dark:bg-[#151422] border border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)]">
+                            <span className="truncate">{sshCommands.acpTunnel}</span>
+                            <button
+                                type="button"
+                                onClick={() => void copyText('sshAcp', sshCommands.acpTunnel)}
+                                className="text-[#7c5cff] hover:underline shrink-0 font-sans"
+                            >
+                                {copiedKey === 'sshAcp' ? 'Copied' : 'Copy ACP'}
+                            </button>
+                        </div>
+                    </div>
+                )}
+
+                {remoteProfiles.length > 0 && (
+                    <div className="space-y-1 pt-1">
+                        {remoteProfiles.slice(0, 4).map((rp) => (
+                            <div
+                                key={rp.id}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-white dark:bg-[#151422] border border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] text-[11px]"
+                            >
+                                <span className="font-mono truncate">{rp.name}</span>
+                                <button
+                                    type="button"
+                                    onClick={() => void handleDeleteRemoteProfile(rp.id)}
+                                    className="text-red-500 hover:underline text-[10.5px] shrink-0"
+                                >
+                                    Remove
+                                </button>
+                            </div>
+                        ))}
+                    </div>
+                )}
             </div>
         </div>
     );

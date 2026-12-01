@@ -1217,8 +1217,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             className="w-full h-full bg-[#fafbfe] dark:bg-[#141320] flex flex-col justify-between shrink-0 select-none overflow-hidden"
         >
             {/* 1. Minimalist Header */}
-            <div className="h-11 px-3.5 border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-2 min-w-0">
+            <div className="h-11 px-3 border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-1.5 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                     <span className="w-6 h-6 rounded-lg bg-[#5b46e8]/[0.11] dark:bg-[#7c5cff]/20 text-[#5b46e8] dark:text-[#9a82ff] flex items-center justify-center shrink-0">
                         <Sparkles size={13} />
                     </span>
@@ -1226,34 +1226,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         Shilpi
                     </span>
                     {isBusy ? (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#5b46e8]/[0.10] text-[#5b46e8] dark:text-[#a792ff] flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-[#5b46e8]/[0.10] text-[#5b46e8] dark:text-[#a792ff] flex items-center gap-1 shrink-0 whitespace-nowrap">
                             <span className="w-1.5 h-1.5 rounded-full bg-[#5b46e8] dark:bg-[#9a82ff] animate-pulse" />
                             Working
                         </span>
                     ) : status === 'error' ? (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center gap-1 shrink-0 whitespace-nowrap">
                             <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
                             Issue
                         </span>
                     ) : (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 flex items-center gap-1 shrink-0 whitespace-nowrap">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                             Ready
                         </span>
                     )}
                 </div>
 
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex items-center justify-end gap-0.5 min-w-0 flex-1">
                     {sessions && sessions.length > 0 && (
-                        <div className="relative" ref={sessionDropdownRef}>
+                        <div className="relative min-w-0" ref={sessionDropdownRef}>
                             <button
                                 onClick={() => setShowSessionDropdown((prev) => !prev)}
-                                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.04] dark:hover:bg-white/[0.07] transition-colors max-w-[120px]"
-                                title="Switch chat"
+                                className="flex items-center gap-1 px-1.5 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.04] dark:hover:bg-white/[0.07] transition-colors max-w-[82px]"
+                                title={activeSession?.title ? `Switch chat (${activeSession.title})` : 'Switch chat'}
                             >
                                 <MessageSquare size={11} className="text-[var(--ink-3)] shrink-0" />
                                 <span className="truncate">{activeSession?.title || 'Chat 1'}</span>
-                                <ChevronDown size={11} className="text-[var(--ink-3)] shrink-0" />
+                                <ChevronDown size={10} className="text-[var(--ink-3)] shrink-0" />
                             </button>
 
                             {showSessionDropdown && (
@@ -1356,7 +1356,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             type="button"
                             onClick={onToggleBrowser}
                             title="Toggle Embedded Browser Subagent Pane"
-                            className={`px-2 py-1 rounded-lg text-[10.5px] font-medium flex items-center gap-1 transition-colors ${
+                            className={`px-1.5 py-1 rounded-lg text-[10.5px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
                                 isBrowserOpen
                                     ? 'bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff]'
                                     : 'text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07]'
@@ -1372,7 +1372,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             type="button"
                             onClick={onOpenManager}
                             title="Open Multi-Agent Manager & Parallel Git Worktrees"
-                            className="px-2 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-1 transition-colors"
+                            className="px-1.5 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-1 shrink-0 transition-colors"
                         >
                             <Users size={11} className={managedAgentNeedsApproval ? 'text-amber-500 animate-pulse' : 'text-[#5b46e8] dark:text-[#a792ff]'} />
                             <span>Agents</span>
@@ -1395,7 +1395,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             type="button"
                             onClick={() => onOpenArtifacts()}
                             title="View Artifacts, Plans, Walkthroughs & Inline Review History"
-                            className="px-2 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-1 transition-colors"
+                            className="px-1.5 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-1 shrink-0 transition-colors"
                         >
                             <History size={11} className="text-[#5b46e8] dark:text-[#a792ff]" />
                             <span>Artifacts</span>
@@ -1410,7 +1410,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     <button
                         onClick={onNewChat}
                         title="New Chat"
-                        className="p-1.5 rounded-lg text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] transition-colors"
+                        className="p-1 rounded-lg text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] shrink-0 transition-colors"
                     >
                         <Plus size={14} />
                     </button>
@@ -2177,7 +2177,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                         .toLowerCase()
                                                         .replace(/^(google|gemini|ollama|openai|anthropic|openrouter|deepseek|groq)[/:]/i, '')
                                                     if (bare && seenBare.has(bare)) return false
-                                                    if (activeBare.startsWith('gemini-') && bare.startsWith('gemini-')) return false
+                                                    if (/^gemini-2\./i.test(activeBare) && /^gemini-2\./i.test(bare)) return false
                                                     if (bare) seenBare.add(bare)
                                                     return true
                                                 })
@@ -2206,7 +2206,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         <div className="mt-1.5 p-2 rounded-lg bg-black/[0.03] dark:bg-black/30 text-[10px] font-mono text-[var(--ink-2)] dark:text-slate-300 flex flex-col gap-1 overflow-x-auto">
                                             <div>Status: {err.code || 500}</div>
                                             <div className="text-rose-600 dark:text-rose-400">{err.raw || err.message}</div>
-                                            {err.suggestedModel && !/^(auto|google|gemini|anthropic|openai|openrouter|deepseek|groq|huggingface_api)[/:]?/i.test(err.suggestedModel) && !/^(gemini-|claude-|gpt-|o[134]-)/i.test(err.suggestedModel) && (
+                                            {err.suggestedModel && !/^auto$/i.test(err.suggestedModel) && !/^(google|gemini|anthropic|openai|openrouter|deepseek|groq|huggingface_api)[/:]/i.test(err.suggestedModel) && !/^(gemini-|gemma-|claude-|gpt-|o[134]-)/i.test(err.suggestedModel) && !/(:cloud|-cloud)$/i.test(err.suggestedModel) && (
                                                 <div className="pt-1 flex items-center justify-between">
                                                     <span>ollama pull {err.suggestedModel}</span>
                                                     <button
