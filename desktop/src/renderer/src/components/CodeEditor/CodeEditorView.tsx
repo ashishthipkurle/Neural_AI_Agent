@@ -39,10 +39,11 @@ import { AgentManagerModal, type ManagedAgentRun } from './AgentManagerModal';
 import { BrowserPane } from './BrowserPane';
 import { extractPlanBlock, buildApprovedPlanPrompt } from './artifactHelpers';
 import { openTab, closeTab, closeOtherTabs, closeTabsToRight, reorderTabs, markTabModified } from './tabManager';
-import { registerMonacoThemes } from '../../theme/monacoThemes';
+import { registerMonacoThemes, convertVsCodeThemeToMonaco, sanitizeExtensionThemeId } from '../../theme/monacoThemes';
 import type { ThemeMode } from '../../theme/tokens';
 import type { AgentStatus, AgentEngineMode, AgentPlanningMode, ProviderSettingsConfig, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
-import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS } from './codeAgentTypes';
+import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS, forkChatSession } from './codeAgentTypes';
+import { NotebookEditor } from './NotebookEditor';
 import { api } from '../../lib/api';
 import {
     LLM_SETTINGS_UPDATED_EVENT,
@@ -915,6 +916,31 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
 
     const [activeSidebarTab, setActiveSidebarTab] = useState<'explorer' | 'search' | 'git' | 'debug' | 'testing' | 'extensions'>('explorer');
     const [installedExtensions, setInstalledExtensions] = useState<any[]>([]);
+    const [customMonacoThemeId, setCustomMonacoThemeId] = useState<string | null>(() => {
+        try { return localStorage.getItem('neural_custom_monaco_theme') || null; } catch { return null; }
+    });
+    const [notebookRawModeFiles, setNotebookRawModeFiles] = useState<Record<string, boolean>>({});
+
+    const applyExtensionTheme = useCallback(async (extensionId: string, themePath: string, label: string) => {
+        try {
+            const rawTheme = await api?.extensions?.getTheme?.({ extensionId, themePath });
+            if (!rawTheme) return;
+            const monacoTheme = convertVsCodeThemeToMonaco(rawTheme);
+            const id = sanitizeExtensionThemeId(extensionId, label);
+            const m = monacoApiRef.current || monaco;
+            m.editor.defineTheme(id, monacoTheme);
+            monaco.editor.defineTheme(id, monacoTheme);
+            m.editor.setTheme(id);
+            monaco.editor.setTheme(id);
+            setCustomMonacoThemeId(id);
+            try {
+                localStorage.setItem('neural_custom_monaco_theme', id);
+                localStorage.setItem('neural_custom_monaco_theme_payload', JSON.stringify({ id, theme: monacoTheme }));
+            } catch {}
+        } catch (err) {
+            console.warn('[extensions] Failed to apply extension theme:', err);
+        }
+    }, []);
 
     const refreshExtensions = useCallback(async () => {
         try {
@@ -1681,6 +1707,29 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             return next;
         });
     }, [activeProjectPageId, initialActivePage?.id, activeSessionId]);
+
+    const handleForkSession = useCallback((sessionId: string) => {
+        const source = chatSessions.find(s => s.id === sessionId);
+        if (!source) return;
+        const snapshotSource =
+            sessionId === activeSessionId
+                ? { ...source, timeline }
+                : source;
+        const forked = forkChatSession(snapshotSource, chatSessions.length);
+        setChatSessions(prev => {
+            const updatedCurrent = prev.map(s =>
+                s.id === activeSessionId ? { ...s, timeline, updatedAt: Date.now() } : s
+            );
+            const next = [...updatedCurrent, forked];
+            const pageId = activeProjectPageId || initialActivePage?.id;
+            if (pageId) {
+                saveProjectChatSessions(pageId, next, forked.id);
+            }
+            return next;
+        });
+        setActiveSessionId(forked.id);
+        setTimeline(forked.timeline);
+    }, [chatSessions, activeSessionId, timeline, activeProjectPageId, initialActivePage?.id]);
     const [askBeforeEditing, setAskBeforeEditing] = useState<boolean>(true);
     const preEditSnapshotsRef = useRef<Map<string, { content: string; isNew: boolean }>>(new Map());
 
@@ -1717,15 +1766,26 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         };
     }, [tabContextMenu]);
 
-    // Register monaco themes
+    // Register monaco themes (built-in Neural Dark/Light + persisted extension theme)
     useEffect(() => {
         try {
             registerMonacoThemes(monaco);
+            const savedPayloadRaw = localStorage.getItem('neural_custom_monaco_theme_payload');
+            if (customMonacoThemeId && savedPayloadRaw) {
+                try {
+                    const parsed = JSON.parse(savedPayloadRaw);
+                    if (parsed?.id === customMonacoThemeId && parsed?.theme) {
+                        monaco.editor.defineTheme(customMonacoThemeId, parsed.theme);
+                        monaco.editor.setTheme(customMonacoThemeId);
+                        return;
+                    }
+                } catch {}
+            }
             monaco.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
         } catch (e) {
             console.warn('Failed to define neural themes:', e);
         }
-    }, [themeMode]);
+    }, [themeMode, customMonacoThemeId]);
 
     // IMPORTANT: No auto-save-to-disk in this editor subsystem.
     // Buffer changes remain in Monaco until user explicitly saves/applies.
@@ -1743,7 +1803,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 void onGoToFileRef.current?.(filePath, line, column);
             },
         });
-        m.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
+        m.editor.setTheme(customMonacoThemeId || (themeMode === 'dark' ? 'neural-dark' : 'neural-light'));
         markerDisposableRef.current?.dispose();
         markerDisposableRef.current = m.editor.onDidChangeMarkers(() => {
             syncMonacoMarkers(m);
@@ -1763,7 +1823,10 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         });
         editor.layout();
         inlineProviderDisposableRef.current?.dispose();
-        inlineProviderDisposableRef.current = registerInlineCompletionProvider(editor);
+        inlineProviderDisposableRef.current = registerInlineCompletionProvider(editor, {
+            getFilePath: () => activeFileRef.current,
+            getModelName: () => selectedLlmModelRef.current,
+        });
 
         editor.onDidChangeCursorPosition((e) => {
             setCursorPos({ line: e.position.lineNumber, column: e.position.column });
@@ -5065,13 +5128,21 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             id: 'theme:light',
             title: 'Theme: Switch to Neural Light',
             category: 'Preferences',
-            action: () => setThemeMode('light')
+            action: () => {
+                setCustomMonacoThemeId(null);
+                try { localStorage.removeItem('neural_custom_monaco_theme'); } catch {}
+                setThemeMode('light');
+            }
         },
         {
             id: 'theme:dark',
             title: 'Theme: Switch to Neural Dark',
             category: 'Preferences',
-            action: () => setThemeMode('dark')
+            action: () => {
+                setCustomMonacoThemeId(null);
+                try { localStorage.removeItem('neural_custom_monaco_theme'); } catch {}
+                setThemeMode('dark');
+            }
         },
         {
             id: 'preferences:settings',
@@ -5224,6 +5295,19 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                             } else if (cmd.command.toLowerCase().includes('graph')) {
                                 setShowGitGraph(true);
                             }
+                        }
+                    });
+                }
+            }
+            if (ext.contributes?.themes && Array.isArray(ext.contributes.themes)) {
+                for (const th of ext.contributes.themes) {
+                    if (!th?.path || !th?.label) continue;
+                    baseCmds.push({
+                        id: `ext-theme:${ext.id}:${th.label}`,
+                        title: `Theme: ${th.label} (${ext.displayName || ext.name})`,
+                        category: 'Preferences',
+                        action: () => {
+                            void applyExtensionTheme(ext.id, th.path, th.label);
                         }
                     });
                 }
@@ -9626,10 +9710,12 @@ USER REQUEST: ${originalMessage}`,
                                         original={openFiles.find(f => f.path === effectiveActiveFile)?.diffOriginal || ''}
                                         modified={openFiles.find(f => f.path === effectiveActiveFile)?.diffModified || ''}
                                         language={getLanguage((openFiles.find(f => f.path === effectiveActiveFile)?.name || '').replace(/^Diff:\s*/i, ''))}
-                                        theme={themeMode === 'dark' ? 'neural-dark' : 'neural-light'}
+                                        theme={customMonacoThemeId || (themeMode === 'dark' ? 'neural-dark' : 'neural-light')}
                                         beforeMount={(monacoInstance) => {
                                             registerMonacoThemes(monacoInstance);
-                                            monacoInstance.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
+                                            if (!customMonacoThemeId) {
+                                                monacoInstance.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
+                                            }
                                         }}
                                         options={{
                                             readOnly: true,
@@ -9733,10 +9819,12 @@ USER REQUEST: ${originalMessage}`,
                                             defaultLanguage={getLanguage(effectiveActiveFile)}
                                             defaultValue={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
                                             value={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
-                                            theme={themeMode === 'dark' ? 'neural-dark' : 'neural-light'}
+                                            theme={customMonacoThemeId || (themeMode === 'dark' ? 'neural-dark' : 'neural-light')}
                                             beforeMount={(monacoInstance) => {
                                                 registerMonacoThemes(monacoInstance);
-                                                monacoInstance.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
+                                                if (!customMonacoThemeId) {
+                                                    monacoInstance.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
+                                                }
                                             }}
                                             onMount={handleEditorDidMount}
                                             onValidate={() => {
@@ -9790,6 +9878,42 @@ USER REQUEST: ${originalMessage}`,
                                                 tabCompletion: 'on'
                                             }}
                                         />
+                                        {effectiveActiveFile?.toLowerCase().endsWith('.ipynb') && (
+                                            !notebookRawModeFiles[effectiveActiveFile] ? (
+                                                <div className="absolute inset-0 z-20">
+                                                    <NotebookEditor
+                                                        filePath={effectiveActiveFile}
+                                                        content={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
+                                                        onChangeContent={(nextContent) => handleEditorChange(nextContent)}
+                                                        onSwitchToRawJson={() =>
+                                                            setNotebookRawModeFiles((prev) => ({
+                                                                ...prev,
+                                                                [effectiveActiveFile]: true,
+                                                            }))
+                                                        }
+                                                        onRunCellInTerminal={async (code) => {
+                                                            const runFn = (window.electronAPI || window.api)?.tasks?.runNotebookCell;
+                                                            if (!runFn) return 'Notebook cell runner unavailable';
+                                                            const res = await runFn({ code, cwd: rootPath });
+                                                            return res.output;
+                                                        }}
+                                                    />
+                                                </div>
+                                            ) : (
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        setNotebookRawModeFiles((prev) => ({
+                                                            ...prev,
+                                                            [effectiveActiveFile]: false,
+                                                        }))
+                                                    }
+                                                    className="absolute top-3 right-6 z-30 px-2.5 py-1 rounded-lg bg-[#5b46e8] text-white text-[11px] font-medium shadow-md"
+                                                >
+                                                    Open Notebook Cells
+                                                </button>
+                                            )
+                                        )}
                                         {activeMergeConflicts.length > 0 && effectiveActiveFile && (
                                             <>
                                                 <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
@@ -10239,6 +10363,7 @@ USER REQUEST: ${originalMessage}`,
                             onSelectSession={handleSelectSession}
                             onDeleteSession={handleDeleteSession}
                             onRenameSession={handleRenameSession}
+                            onForkSession={handleForkSession}
                             onKeepChanges={handleKeepChanges}
                             onUndoChanges={handleUndoChanges}
                             onAcceptFile={handleAcceptSingleFile}

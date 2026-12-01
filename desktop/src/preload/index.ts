@@ -138,7 +138,9 @@ const agentAPI = {
 // Tasks API
 const tasksAPI = {
     detect: (rootPath: string) =>
-        ipcRenderer.invoke('tasks:detect', rootPath)
+        ipcRenderer.invoke('tasks:detect', rootPath),
+    runNotebookCell: (params: { code: string; cwd?: string | null; timeoutMs?: number }) =>
+        ipcRenderer.invoke('tasks:runNotebookCell', params)
 }
 
 // Extensions API

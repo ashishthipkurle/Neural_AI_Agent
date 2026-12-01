@@ -103,3 +103,67 @@ export function registerMonacoThemes(monacoInstance: any) {
     monacoInstance.editor.defineTheme('neural-light', NEURAL_LIGHT_MONACO_THEME);
     monacoInstance.editor.defineTheme('neural-dark', NEURAL_DARK_MONACO_THEME);
 }
+
+function normalizeMonacoHex(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const hex = raw.trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(hex) || /^[0-9a-fA-F]{8}$/.test(hex)) {
+        return hex;
+    }
+    if (/^[0-9a-fA-F]{3}$/.test(hex)) {
+        return hex.split('').map((c) => c + c).join('');
+    }
+    return undefined;
+}
+
+export function sanitizeExtensionThemeId(extensionId: string, label: string): string {
+    const slug = `${extensionId}-${label}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+    return `ext-${slug || 'custom'}`;
+}
+
+export function convertVsCodeThemeToMonaco(themeJson: any): editor.IStandaloneThemeData {
+    const rawType = String(themeJson?.type || themeJson?.uiTheme || 'dark').toLowerCase();
+    const isLight = rawType.includes('light') || rawType === 'vs';
+    const base: 'vs' | 'vs-dark' = isLight ? 'vs' : 'vs-dark';
+
+    const rules: editor.ITokenThemeRule[] = [];
+    const tokenColors = Array.isArray(themeJson?.tokenColors) ? themeJson.tokenColors : [];
+    for (const tc of tokenColors) {
+        if (!tc || typeof tc !== 'object' || !tc.settings) continue;
+        const fg = normalizeMonacoHex(tc.settings.foreground);
+        const bg = normalizeMonacoHex(tc.settings.background);
+        const fontStyle = typeof tc.settings.fontStyle === 'string' ? tc.settings.fontStyle : undefined;
+        const scopes = Array.isArray(tc.scope)
+            ? tc.scope
+            : typeof tc.scope === 'string'
+            ? tc.scope.split(',').map((s: string) => s.trim())
+            : [''];
+        for (const scope of scopes) {
+            if (!scope && !fg && !bg && !fontStyle) continue;
+            const rule: editor.ITokenThemeRule = { token: String(scope || '') };
+            if (fg) rule.foreground = fg;
+            if (bg) rule.background = bg;
+            if (fontStyle) rule.fontStyle = fontStyle;
+            rules.push(rule);
+        }
+    }
+
+    const colors: Record<string, string> = {};
+    if (themeJson?.colors && typeof themeJson.colors === 'object') {
+        for (const [k, v] of Object.entries(themeJson.colors)) {
+            if (typeof v === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(v.trim())) {
+                colors[k] = v.trim();
+            }
+        }
+    }
+
+    return {
+        base,
+        inherit: true,
+        rules,
+        colors,
+    };
+}

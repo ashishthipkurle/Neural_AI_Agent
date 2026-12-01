@@ -1,6 +1,8 @@
 import { IpcMain } from 'electron'
+import { execFile } from 'child_process'
 import fs from 'fs'
 import path from 'path'
+import { getSecurityManager } from './security.ipc'
 
 export interface DetectedTask {
     id: string
@@ -108,4 +110,51 @@ export function registerTasksHandlers(ipcMain: IpcMain): void {
     ipcMain.handle('tasks:detect', async (_, rootPath: string): Promise<DetectedTask[]> => {
         return detectWorkspaceTasks(rootPath)
     })
+
+    ipcMain.handle(
+        'tasks:runNotebookCell',
+        async (
+            _,
+            params: { code: string; cwd?: string | null; timeoutMs?: number }
+        ): Promise<{ ok: boolean; output: string; exitCode: number }> => {
+            const code = String(params?.code || '')
+            if (!code.trim()) {
+                return { ok: true, output: '', exitCode: 0 }
+            }
+            const cwd = params?.cwd && fs.existsSync(params.cwd) ? params.cwd : process.cwd()
+            const sec = getSecurityManager()
+            if (!sec.isWorkspaceTrusted(cwd)) {
+                return {
+                    ok: false,
+                    output: 'Blocked: trust workspace in Security settings before executing notebook cells.',
+                    exitCode: 1,
+                }
+            }
+
+            const pythonCmd = process.platform === 'win32' ? 'python' : 'python3'
+            const timeoutMs = Math.min(30_000, Math.max(1000, params?.timeoutMs ?? 15_000))
+            const env = sec.getSandboxEnv(process.env)
+
+            return await new Promise((resolve) => {
+                execFile(
+                    pythonCmd,
+                    ['-u', '-c', code],
+                    { cwd, timeout: timeoutMs, env, maxBuffer: 1024 * 1024 },
+                    (err, stdout, stderr) => {
+                        const combined = [stdout, stderr].filter(Boolean).join('\n').trim()
+                        if (err) {
+                            const codeNum = typeof (err as any).code === 'number' ? (err as any).code : 1
+                            resolve({
+                                ok: false,
+                                output: combined || err.message || 'Execution failed',
+                                exitCode: codeNum,
+                            })
+                            return
+                        }
+                        resolve({ ok: true, output: combined || '(no output)', exitCode: 0 })
+                    }
+                )
+            })
+        }
+    )
 }

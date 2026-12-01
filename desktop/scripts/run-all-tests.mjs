@@ -9,7 +9,7 @@ const desktopDir = path.resolve(__dirname, '..');
 const args = new Set(process.argv.slice(2));
 const includeLive = args.has('--live');
 
-const PHASES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'];
+const PHASES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
 const results = [];
 
 const env = {

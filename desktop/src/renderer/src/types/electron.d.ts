@@ -905,6 +905,7 @@ export interface ElectronAPI {
     }
     tasks?: {
         detect: (rootPath: string) => Promise<DetectedTask[]>
+        runNotebookCell?: (params: { code: string; cwd?: string | null; timeoutMs?: number }) => Promise<{ ok: boolean; output: string; exitCode: number }>
     }
     extensions?: {
         list: (workspaceRoot?: string) => Promise<ExtensionItem[]>

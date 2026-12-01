@@ -199,3 +199,54 @@ export interface AgentChatSession {
     contextFiles?: string[]
     model?: string
 }
+
+/**
+ * Filter chat sessions by title or message content (case-insensitive).
+ */
+export function filterChatSessions(sessions: AgentChatSession[], query: string): AgentChatSession[] {
+    const trimmed = String(query || '').trim().toLowerCase()
+    if (!trimmed) return sessions
+    return sessions.filter((s) => {
+        if ((s.title || '').toLowerCase().includes(trimmed)) return true
+        return (s.timeline || []).some(
+            (t) =>
+                (t.content && t.content.toLowerCase().includes(trimmed)) ||
+                (t.summary && t.summary.toLowerCase().includes(trimmed))
+        )
+    })
+}
+
+/**
+ * Deep-clone an existing chat session (optionally up to a turn ID) into a fresh fork.
+ */
+export function forkChatSession(
+    source: AgentChatSession,
+    existingCount: number,
+    options?: { upToEntryId?: string; nowMs?: number; newId?: string }
+): AgentChatSession {
+    const now = options?.nowMs ?? Date.now()
+    const rawTimeline = Array.isArray(source.timeline) ? source.timeline : []
+    let sliced = rawTimeline
+    if (options?.upToEntryId) {
+        const idx = rawTimeline.findIndex((t) => t.id === options.upToEntryId)
+        if (idx >= 0) sliced = rawTimeline.slice(0, idx + 1)
+    }
+    const clonedTimeline: TimelineEntry[] = sliced.map((entry) => ({
+        ...entry,
+        isWorking: false,
+        steps: entry.steps ? entry.steps.map((st) => ({ ...st })) : undefined,
+        tools: entry.tools ? entry.tools.map((tl) => ({ ...tl })) : undefined,
+        fileChanges: entry.fileChanges ? entry.fileChanges.map((fc) => ({ ...fc })) : undefined,
+        preTurnFiles: entry.preTurnFiles ? entry.preTurnFiles.map((f) => ({ ...f })) : undefined,
+    }))
+    const baseTitle = (source.title || `Chat ${existingCount}`).replace(/\s*\(Fork(?:\s+\d+)?\)$/i, '').trim()
+    return {
+        id: options?.newId || `session-${now}-${Math.random().toString(36).slice(2, 7)}`,
+        title: `${baseTitle} (Fork)`,
+        createdAt: now,
+        updatedAt: now,
+        timeline: clonedTimeline,
+        contextFiles: source.contextFiles ? [...source.contextFiles] : undefined,
+        model: source.model,
+    }
+}

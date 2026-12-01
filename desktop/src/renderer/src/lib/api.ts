@@ -57,7 +57,8 @@ const webAPI: Partial<ElectronAPI> = {
             { id: 'npm:build', name: 'npm run build', command: 'npm run build', source: 'npm' },
             { id: 'npm:dev', name: 'npm run dev', command: 'npm run dev', source: 'npm' },
             { id: 'npm:test', name: 'npm run test', command: 'npm run test', source: 'npm' }
-        ]
+        ],
+        runNotebookCell: async () => ({ ok: false, output: 'Notebook execution requires Electron desktop mode', exitCode: 1 })
     },
     extensions: {
         list: async () => [],

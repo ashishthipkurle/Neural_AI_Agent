@@ -1439,7 +1439,7 @@ async def run_terminal_command(request: TerminalRequest):
 intent_classifier = CodingIntentClassifier()
 
 class CopilotRequest(BaseModel):
-    file_content: str
+    file_content: str = ""
     cursor_line: int = 1
     cursor_column: int = 1  # 1-based
     language: str = "plaintext"
@@ -1447,6 +1447,8 @@ class CopilotRequest(BaseModel):
     selection: Optional[str] = None
     user_input: Optional[str] = None  # Instructions or questions
     model_name: Optional[str] = None
+    prefix: Optional[str] = None
+    suffix: Optional[str] = None
 
 class PatchDetail(BaseModel):
     file_path: str
@@ -1599,18 +1601,22 @@ async def copilot_suggest(request: CopilotRequest):
         kind="suggest",
     )
 
-    lines = (request.file_content or "").splitlines()
-    cur_line_idx = max(0, min(max(len(lines), 1) - 1, request.cursor_line - 1))
-    start_line = max(0, cur_line_idx - 20)
-    end_line = min(len(lines), cur_line_idx + 5)
-    prefix_lines = lines[start_line:cur_line_idx]
-    current_line = lines[cur_line_idx] if lines else ""
-    col_idx = max(0, request.cursor_column - 1)
-    prefix_cur = current_line[:col_idx]
-    suffix_cur = current_line[col_idx:]
-    suffix_lines = lines[cur_line_idx + 1:end_line] if lines else []
-    full_prefix = "\n".join(prefix_lines + [prefix_cur])
-    full_suffix = "\n".join([suffix_cur] + suffix_lines)
+    if request.prefix is not None or request.suffix is not None:
+        full_prefix = request.prefix or ""
+        full_suffix = request.suffix or ""
+    else:
+        lines = (request.file_content or "").splitlines()
+        cur_line_idx = max(0, min(max(len(lines), 1) - 1, request.cursor_line - 1))
+        start_line = max(0, cur_line_idx - 20)
+        end_line = min(len(lines), cur_line_idx + 5)
+        prefix_lines = lines[start_line:cur_line_idx]
+        current_line = lines[cur_line_idx] if lines else ""
+        col_idx = max(0, request.cursor_column - 1)
+        prefix_cur = current_line[:col_idx]
+        suffix_cur = current_line[col_idx:]
+        suffix_lines = lines[cur_line_idx + 1:end_line] if lines else []
+        full_prefix = "\n".join(prefix_lines + [prefix_cur])
+        full_suffix = "\n".join([suffix_cur] + suffix_lines)
 
     from agent.core.llm_provider import resolve_provider_connection, ainvoke_llm_chat
     conn = resolve_provider_connection(full_cfg, model_name=coding_model, role="coding")

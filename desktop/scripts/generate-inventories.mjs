@@ -328,13 +328,13 @@ export function buildParityMarkdown({ ipcRows, settingRows, commandRows, uiSumma
 
     const phaseMatrix = [
         ['0', 'Environment Bootstrap & Clean Setup', 'Complete', '`scripts/bootstrap.sh`, `scripts/bootstrap.ps1`', '`phaseK.test.ts`'],
-        ['1', 'Inventories & Core IDE Features', 'Complete', '`generate-inventories.mjs`, `LspManager.ts`, `DapManager.ts`, `testing.ipc.ts`, `workspace.ipc.ts`', '`phaseA.test.ts`, `phaseK.test.ts`'],
-        ['2', 'Open VSX Marketplace & VSIX Sideloading', 'Complete', '`extensions.ipc.ts` (`sideloadVsixPackage`), `ExtensionsPanel.tsx`', '`phaseK.test.ts`'],
+        ['1', 'Inventories & Core IDE Features (LSP, DAP, Testing, Notebooks)', 'Complete', '`generate-inventories.mjs`, `LspManager.ts`, `DapManager.ts`, `testing.ipc.ts`, `workspace.ipc.ts`, `NotebookEditor.tsx`', '`phaseA.test.ts`, `phaseK.test.ts`, `phaseL.test.ts`'],
+        ['2', 'Open VSX Marketplace, VSIX Sideloading & Extension Themes', 'Complete', '`extensions.ipc.ts` (`sideloadVsixPackage`), `ExtensionsPanel.tsx`, `monacoThemes.ts`', '`phaseK.test.ts`, `phaseL.test.ts`'],
         ['3', 'Open Alternatives Documentation', 'Complete', '`docs/DECISIONS.md`', '`phaseK.test.ts`'],
         ['4', 'Shared Agent Daemon & Multi-Provider LLM', 'Complete', '`agent/api_server.py`, `agent/acp_server.py`, `llmSettings.ts`', '`phaseC.test.ts`, `phaseH.test.ts`'],
         ['5', 'ACP Client + MCP Servers', 'Complete', '`McpManager.ts`, `AcpManager.ts`, `ProtocolsContextTabs.tsx`', '`phaseC.test.ts`'],
-        ['6', 'Editor UX: Diffs, @Mentions, Code Actions, Checkpoints', 'Complete', '`AgentPanel.tsx`, `CodeEditorView.tsx`, `CheckpointUI.tsx`, `mentionSlashTypes.ts`', '`phaseB.test.ts`'],
-        ['7', 'Inline Intelligence (FIM, Ctrl+K Edit, Next Edit)', 'Complete', '`InlineCompletionProvider.tsx`, `InlineEditWidget.tsx`, `NextEditPanel.tsx`', '`phaseB.test.ts`'],
+        ['6', 'Editor UX: Diffs, @Mentions, Code Actions, Checkpoints, Search & Fork', 'Complete', '`AgentPanel.tsx`, `CodeEditorView.tsx`, `CheckpointUI.tsx`, `mentionSlashTypes.ts`, `forkChatSession`', '`phaseB.test.ts`, `phaseL.test.ts`'],
+        ['7', 'Inline Intelligence (FIM Debounce/Cache/Cancel, Ctrl+K Edit, Next Edit)', 'Complete', '`inlineCompletionEngine.ts`, `InlineCompletionProvider.tsx`, `InlineEditWidget.tsx`, `NextEditPanel.tsx`', '`phaseB.test.ts`, `phaseL.test.ts`'],
         ['8', 'Context Engine: Rules, Skills, Knowledge', 'Complete', '`ContextEngine.ts`, `protocolsAndContext.ipc.ts`', '`phaseC.test.ts`'],
         ['9', 'Planning Mode, Artifacts & Inline Comments', 'Complete', '`ArtifactManager.ts`, `ArtifactViewerModal.tsx`, `PlanPanel.tsx`', '`phaseD.test.ts`'],
         ['10', 'Permissions, Vault, Sandbox & Injection Guard', 'Complete', '`SecurityManager.ts`, `SecretVault.ts`, `prompt_guard.py`, `SecurityTab.tsx`', '`phaseE.test.ts`'],
@@ -348,7 +348,7 @@ export function buildParityMarkdown({ ipcRows, settingRows, commandRows, uiSumma
         ['18', 'Enterprise Governance (Managed Policy, SSO, Audit Export, Retention)', 'Complete', '`SecurityManager.ts`, `security.ipc.ts`, `SecurityTab.tsx`', '`phaseK.test.ts`'],
         ['19', 'Dedicated Settings UI & Config Importer', 'Complete', '`UnifiedSettingsModal.tsx`, `MigrationImporter.ts`, `MigrateTab.tsx`', '`phaseI.test.ts`'],
         ['20', 'Cross-Platform Packaging, Launchers & CI Matrix', 'Complete', '`.github/workflows/ci-release.yml`, `launch-electron.mjs`, `force-restart.bat`, `start-all.bat`', '`phaseJ.test.ts`, `phaseK.test.ts`'],
-        ['21', 'Automated Inventories, E2E Budget & Verification Harness', 'Complete', '`generate-inventories.mjs`, `run-all-tests.mjs`, `phaseK.test.ts`', '`phaseK.test.ts`'],
+        ['21', 'Automated Inventories, E2E Budget & Maintenance Rebase Routine', 'Complete', '`generate-inventories.mjs`, `scripts/rebase-upstream.sh`, `run-all-tests.mjs`, `phaseK.test.ts`, `phaseL.test.ts`', '`phaseK.test.ts`, `phaseL.test.ts`'],
     ];
 
     const lines = [

@@ -1,58 +1,71 @@
-
 import * as monaco from 'monaco-editor';
+import {
+    createDebouncedFimController,
+    createDefaultDaemonFimFetcher,
+} from './inlineCompletionEngine';
 
-export function registerInlineCompletionProvider(editor: monaco.editor.IStandaloneCodeEditor) {
+export interface InlineCompletionProviderOptions {
+    getFilePath?: () => string | null;
+    getModelName?: () => string | null;
+    debounceMs?: number;
+}
+
+export function registerInlineCompletionProvider(
+    _editor: monaco.editor.IStandaloneCodeEditor,
+    options?: InlineCompletionProviderOptions
+) {
+    const controller = createDebouncedFimController({
+        debounceMs: options?.debounceMs ?? 220,
+        fetcher: createDefaultDaemonFimFetcher('http://localhost:8000/api/copilot/suggest'),
+    });
+
     const provider = monaco.languages.registerInlineCompletionsProvider('*', {
-        provideInlineCompletions: async (model, position, context, token) => {
+        provideInlineCompletions: async (model, position, _context, token) => {
             try {
                 if (token?.isCancellationRequested) return { items: [] };
-                // Simple debounce happens naturally by network latency + user typing speed
-                // For production, a real debouncer wrapper is better, but this works for proof of concept
-                const response = await fetch('http://localhost:8000/api/copilot/suggest', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
+
+                const text = await controller.requestCompletion(
+                    {
+                        filePath: options?.getFilePath?.() || model.uri?.fsPath || model.uri?.path || null,
+                        fileContent: model.getValue(),
+                        cursorLine: position.lineNumber,
+                        cursorColumn: position.column,
+                        language: model.getLanguageId(),
+                        modelName: options?.getModelName?.() || null,
                     },
-                    body: JSON.stringify({
-                        file_content: model.getValue(),
-                        cursor_line: position.lineNumber,
-                        cursor_column: position.column,
-                        language: model.getLanguageId()
-                    })
-                });
+                    token
+                );
 
-                if (!response.ok) return { items: [] };
+                if (token?.isCancellationRequested || !text) {
+                    return { items: [] };
+                }
 
-                if (token?.isCancellationRequested) return { items: [] };
-
-                const data = await response.json();
-
-                if (token?.isCancellationRequested) return { items: [] };
-
-                if (data.suggestions && data.suggestions.length > 0) {
-                    const text = data.suggestions[0].text;
-                    return {
-                        items: [{
+                return {
+                    items: [
+                        {
                             insertText: text,
                             range: new monaco.Range(
                                 position.lineNumber,
                                 position.column,
                                 position.lineNumber,
                                 position.column
-                            )
-                        }]
-                    };
-                }
-            } catch (e) {
-                console.error("Copilot suggest error:", e);
+                            ),
+                        },
+                    ],
+                };
+            } catch {
+                return { items: [] };
             }
-
-            return { items: [] };
         },
         disposeInlineCompletions: () => {
-            // No resources to dispose.
-        }
+            controller.cancelPending();
+        },
     });
 
-    return provider;
+    return {
+        dispose: () => {
+            controller.cancelPending();
+            provider.dispose();
+        },
+    };
 }

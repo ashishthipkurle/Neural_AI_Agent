@@ -194,7 +194,8 @@ security:verifyAudit,handle,desktop/src/main/ipc/security.ipc.ts,84,true
 system:openApp,handle,desktop/src/main/ipc/system.ipc.ts,52,true
 system:openUrl,handle,desktop/src/main/ipc/system.ipc.ts,76,true
 system:runCommand,handle,desktop/src/main/ipc/system.ipc.ts,19,true
-tasks:detect,handle,desktop/src/main/ipc/tasks.ipc.ts,108,true
+tasks:detect,handle,desktop/src/main/ipc/tasks.ipc.ts,110,true
+tasks:runNotebookCell,handle,desktop/src/main/ipc/tasks.ipc.ts,114,true
 terminal:availableShells,handle,desktop/src/main/ipc/terminal.ipc.ts,10,true
 terminal:create,handle,desktop/src/main/ipc/terminal.ipc.ts,15,true
 terminal:dispose,on,desktop/src/main/ipc/terminal.ipc.ts,78,false

@@ -53,7 +53,8 @@ import {
     ToolCallItem,
     ImageAttachment,
     ContextFileAttachment,
-    PendingCommandApproval
+    PendingCommandApproval,
+    filterChatSessions
 } from './codeAgentTypes'
 import type { PatchEntry } from './editor-core/types'
 import { safeCopyToClipboard } from '../../lib/clipboard'
@@ -137,6 +138,7 @@ interface AgentPanelProps {
     onSelectSession?: (sessionId: string) => void
     onDeleteSession?: (sessionId: string) => void
     onRenameSession?: (sessionId: string, newTitle: string) => void
+    onForkSession?: (sessionId: string) => void
     problems?: Array<{ filePath: string; line: number; message: string; severity: string }>
     gitDiffFiles?: string[]
     terminalLastOutput?: string
@@ -501,6 +503,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     onSelectSession,
     onDeleteSession,
     onRenameSession,
+    onForkSession,
     problems = [],
     gitDiffFiles = [],
     terminalLastOutput = '',
@@ -528,6 +531,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const [expandedTurnFiles, setExpandedTurnFiles] = useState<Record<string, boolean>>({})
     const [changesTrayOpen, setChangesTrayOpen] = useState(true)
     const [showSessionDropdown, setShowSessionDropdown] = useState(false)
+    const [sessionSearchQuery, setSessionSearchQuery] = useState('')
     const [customModelMode, setCustomModelMode] = useState(false)
     const [customModelInput, setCustomModelInput] = useState('')
     const [showModelPicker, setShowModelPicker] = useState(false)
@@ -1253,12 +1257,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             </button>
 
                             {showSessionDropdown && (
-                                <div className="absolute right-0 top-full mt-1.5 w-60 rounded-xl bg-white dark:bg-[#1e2030] shadow-xl border border-black/[0.09] dark:border-white/10 p-1.5 z-50 text-xs">
+                                <div className="absolute right-0 top-full mt-1.5 w-64 rounded-xl bg-white dark:bg-[#1e2030] shadow-xl border border-black/[0.09] dark:border-white/10 p-1.5 z-50 text-xs">
                                     <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[var(--ink-3)] uppercase border-b border-black/[0.06] dark:border-white/10 flex items-center justify-between">
                                         <span>Chats ({sessions.length})</span>
                                         <button
                                             onClick={() => {
                                                 setShowSessionDropdown(false)
+                                                setSessionSearchQuery('')
                                                 onNewChat()
                                             }}
                                             className="text-[#5b46e8] dark:text-indigo-300 hover:underline flex items-center gap-0.5 lowercase font-medium"
@@ -1266,8 +1271,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                             <Plus size={10} /> new
                                         </button>
                                     </div>
-                                    <div className="max-h-48 overflow-y-auto py-1 space-y-0.5">
-                                        {sessions.map((s) => {
+                                    <div className="px-1.5 py-1.5 border-b border-black/[0.06] dark:border-white/10">
+                                        <div className="relative flex items-center">
+                                            <Search size={11} className="absolute left-2 text-[var(--ink-3)] pointer-events-none" />
+                                            <input
+                                                type="text"
+                                                value={sessionSearchQuery}
+                                                onChange={(e) => setSessionSearchQuery(e.target.value)}
+                                                onClick={(e) => e.stopPropagation()}
+                                                placeholder="Search chats..."
+                                                className="w-full pl-6 pr-2 py-1 rounded-lg bg-black/[0.04] dark:bg-white/[0.06] text-[11px] text-[var(--ink)] dark:text-slate-200 placeholder:text-[var(--ink-3)] outline-none focus:ring-1 focus:ring-[#5b46e8]/40"
+                                            />
+                                        </div>
+                                    </div>
+                                    <div className="max-h-52 overflow-y-auto py-1 space-y-0.5">
+                                        {filterChatSessions(sessions, sessionSearchQuery).map((s) => {
                                             const isCurr = s.id === (activeSessionId || activeSession?.id)
                                             const msgCount = (s.timeline || []).filter((t) => t.role === 'user').length
                                             return (
@@ -1276,6 +1294,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                     onClick={() => {
                                                         onSelectSession?.(s.id)
                                                         setShowSessionDropdown(false)
+                                                        setSessionSearchQuery('')
                                                     }}
                                                     className={`group flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer transition-colors ${
                                                         isCurr
@@ -1291,6 +1310,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                         <span className="text-[10px] text-[var(--ink-3)] font-mono">
                                                             {msgCount}
                                                         </span>
+                                                        {onForkSession && (
+                                                            <button
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation()
+                                                                    onForkSession(s.id)
+                                                                    setShowSessionDropdown(false)
+                                                                    setSessionSearchQuery('')
+                                                                }}
+                                                                title="Fork conversation"
+                                                                className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[var(--ink-3)] hover:text-[#5b46e8] transition-opacity"
+                                                            >
+                                                                <Copy size={11} />
+                                                            </button>
+                                                        )}
                                                         {sessions.length > 1 && onDeleteSession && (
                                                             <button
                                                                 onClick={(e) => {
@@ -1307,6 +1340,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                 </div>
                                             )
                                         })}
+                                        {filterChatSessions(sessions, sessionSearchQuery).length === 0 && (
+                                            <div className="px-2.5 py-2 text-[11px] text-[var(--ink-3)] text-center">
+                                                No matching chats
+                                            </div>
+                                        )}
                                     </div>
                                 </div>
                             )}
