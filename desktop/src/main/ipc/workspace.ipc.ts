@@ -1,8 +1,9 @@
-import { IpcMain } from 'electron'
+import { BrowserWindow, dialog, IpcMain } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import crypto from 'crypto'
 import { detectProjectFeatures, DetectedProjectInfo } from '../services/projectDetector'
+import { parseJsonc } from '../utils/jsonc'
 
 export interface BuildStampInfo {
     commit: string
@@ -87,8 +88,12 @@ export function getWorkspaceId(rootPath: string): string {
     return crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 12)
 }
 
-export function setActiveWorkspaceDiagnostics(root: string | null): void {
-    if (!root) {
+export function setActiveWorkspaceDiagnostics(rootInput: string | string[] | null): void {
+    const rawList = Array.isArray(rootInput) ? rootInput : (rootInput ? [rootInput] : [])
+    const normalizedRoots = Array.from(
+        new Set(rawList.filter((r) => typeof r === 'string' && r.trim().length > 0).map((r) => normalizeWorkspacePath(r)))
+    )
+    if (normalizedRoots.length === 0) {
         currentActiveRoot = null
         currentWorkspaceId = null
         currentSandboxRoots = []
@@ -96,13 +101,14 @@ export function setActiveWorkspaceDiagnostics(root: string | null): void {
         currentGitRoot = null
         return
     }
-    currentActiveRoot = normalizeWorkspacePath(root)
+    currentActiveRoot = normalizedRoots[0]
     currentWorkspaceId = getWorkspaceId(currentActiveRoot)
-    currentSandboxRoots = [currentActiveRoot]
+    currentSandboxRoots = normalizedRoots
     currentAgentBoundRoot = currentActiveRoot
 
     // Check git root
     try {
+        currentGitRoot = null
         let checkDir = currentActiveRoot
         while (checkDir && checkDir !== path.parse(checkDir).root) {
             if (fs.existsSync(path.join(checkDir, '.git'))) {
@@ -115,11 +121,33 @@ export function setActiveWorkspaceDiagnostics(root: string | null): void {
         currentGitRoot = null
     }
 
-    console.log(`[workspace:${currentWorkspaceId}] Active workspace set to: ${currentActiveRoot} (Git: ${currentGitRoot || 'none'})`)
+    console.log(`[workspace:${currentWorkspaceId}] Active workspace roots (${normalizedRoots.length}): ${normalizedRoots.join(', ')} (Git: ${currentGitRoot || 'none'})`)
 }
 
 export function updateTerminalCwdDiagnostics(cwds: string[]): void {
     activeTerminalCwds = cwds
+}
+
+export function parseCodeWorkspaceContent(rawJson: string, baseDir: string, checkExists = true): string[] {
+    const parsed = parseJsonc<any>(rawJson)
+    const folders = Array.isArray(parsed?.folders) ? parsed.folders : []
+    return folders
+        .map((f: any) => (typeof f === 'string' ? f : f?.path))
+        .filter((p: any): p is string => typeof p === 'string' && p.trim().length > 0)
+        .map((p: string) => normalizeWorkspacePath(path.isAbsolute(p) ? p : path.resolve(baseDir, p)))
+        .filter((p: string) => !checkExists || fs.existsSync(p))
+}
+
+export function serializeCodeWorkspaceContent(roots: string[], workspaceFilePath: string): string {
+    const wsDir = path.dirname(workspaceFilePath)
+    const payload = {
+        folders: (roots || []).map((r) => {
+            const rel = path.relative(wsDir, r)
+            return { path: rel && !rel.startsWith('..') ? rel.replace(/\\/g, '/') : r }
+        }),
+        settings: {},
+    }
+    return JSON.stringify(payload, null, 2)
 }
 
 export function registerWorkspaceIpc(ipcMain: IpcMain): void {
@@ -197,9 +225,50 @@ export function registerWorkspaceIpc(ipcMain: IpcMain): void {
         }
     })
 
-    // Notify workspace change from renderer
-    ipcMain.handle('workspace:setActiveRoot', async (_, rootPath: string | null) => {
+    // Notify workspace change from renderer (single or multi-root)
+    ipcMain.handle('workspace:setActiveRoot', async (_, rootPath: string | string[] | null) => {
         setActiveWorkspaceDiagnostics(rootPath)
         return { success: true, workspaceId: currentWorkspaceId }
+    })
+
+    // Open a .code-workspace file and resolve its folder paths
+    ipcMain.handle('workspace:openWorkspaceFile', async (event) => {
+        const win = BrowserWindow.fromWebContents(event.sender)
+        if (!win) return null
+        const picked = await dialog.showOpenDialog(win, {
+            title: 'Open Workspace from File (.code-workspace)',
+            filters: [{ name: 'VS Code Workspace', extensions: ['code-workspace', 'json'] }],
+            properties: ['openFile'],
+        })
+        if (picked.canceled || !picked.filePaths[0]) return null
+        const filePath = picked.filePaths[0]
+        try {
+            const raw = await fs.promises.readFile(filePath, 'utf-8')
+            const baseDir = path.dirname(filePath)
+            const resolvedRoots = parseCodeWorkspaceContent(raw, baseDir, true)
+            return {
+                filePath,
+                name: path.basename(filePath, path.extname(filePath)),
+                roots: resolvedRoots,
+            }
+        } catch (err: any) {
+            return { error: err?.message || 'Failed to parse workspace file', roots: [] }
+        }
+    })
+
+    // Save current multi-root workspace to a .code-workspace file
+    ipcMain.handle('workspace:saveWorkspaceFile', async (event, { roots, name }: { roots: string[]; name?: string }) => {
+        const win = BrowserWindow.fromWebContents(event.sender)
+        if (!win) return { success: false }
+        const defaultName = `${(name || 'workspace').replace(/[\\/:*?"<>|]/g, '_')}.code-workspace`
+        const picked = await dialog.showSaveDialog(win, {
+            title: 'Save Workspace As',
+            defaultPath: roots[0] ? path.join(path.dirname(roots[0]), defaultName) : defaultName,
+            filters: [{ name: 'VS Code Workspace', extensions: ['code-workspace'] }],
+        })
+        if (picked.canceled || !picked.filePath) return { success: false }
+        const content = serializeCodeWorkspaceContent(roots || [], picked.filePath)
+        await fs.promises.writeFile(picked.filePath, content, 'utf-8')
+        return { success: true, filePath: picked.filePath }
     })
 }

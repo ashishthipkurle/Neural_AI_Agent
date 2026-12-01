@@ -9,9 +9,11 @@ declare module 'ws' {
         static CLOSED: number;
         static CLOSING: number;
         static CONNECTING: number;
+        constructor(address: string | URL, options?: any);
         readyState: number;
         on(event: string, callback: (...args: any[]) => void): void;
         send(data: any): void;
         close(): void;
     }
+    export default WebSocket;
 }

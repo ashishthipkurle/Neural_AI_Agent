@@ -20,6 +20,17 @@ import { registerAgentHandlers } from './ipc/agent.ipc'
 import { registerSystemHandlers } from './ipc/system.ipc'
 import { registerExtensionsHandlers } from './ipc/extensions.ipc'
 import { registerWorkspaceIpc } from './ipc/workspace.ipc'
+import { registerLspHandlers, stopAllLspServers } from './ipc/lsp.ipc'
+import { registerDebugHandlers, stopDebugSession } from './ipc/debug.ipc'
+import { registerTestingHandlers, stopAllTestRuns } from './ipc/testing.ipc'
+import { registerOpencodeHandlers, stopOpencodeServer } from './ipc/opencode.ipc'
+import { registerProtocolsAndContextHandlers, stopAllProtocols } from './ipc/protocolsAndContext.ipc'
+import { registerArtifactHandlers } from './ipc/artifacts.ipc'
+import { registerSecurityHandlers } from './ipc/security.ipc'
+import { registerBrowserHandlers, stopBrowserServices } from './ipc/browser.ipc'
+import { registerAutomationAndPluginHandlers, stopAutomationServices } from './ipc/automationAndPlugins.ipc'
+import { registerRemoteHandlers, stopRemoteServices } from './ipc/remote.ipc'
+import { registerMigrationHandlers } from './ipc/migration.ipc'
 
 console.log('DEBUG: Main process starting...')
 
@@ -407,6 +418,17 @@ app.whenReady().then(() => {
     registerSystemHandlers(ipcMain, mainWindow)
     registerExtensionsHandlers(ipcMain)
     registerWorkspaceIpc(ipcMain)
+    registerLspHandlers(ipcMain, mainWindow)
+    registerDebugHandlers(ipcMain, mainWindow)
+    registerTestingHandlers(ipcMain, mainWindow)
+    registerOpencodeHandlers(ipcMain, mainWindow)
+    registerProtocolsAndContextHandlers(ipcMain, mainWindow)
+    registerArtifactHandlers(ipcMain)
+    registerSecurityHandlers(ipcMain)
+    registerBrowserHandlers(ipcMain, mainWindow)
+    registerAutomationAndPluginHandlers(ipcMain, mainWindow)
+    registerRemoteHandlers(ipcMain, mainWindow)
+    registerMigrationHandlers(ipcMain)
 
     app.on('activate', function () {
         if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -420,6 +442,14 @@ app.whenReady().then(() => {
         globalShortcut.unregisterAll()
         ptyManager.disposeAll()
         terminalServer.stop()
+        stopOpencodeServer()
+        stopAllLspServers()
+        stopDebugSession()
+        stopAllTestRuns()
+        stopAllProtocols()
+        void stopBrowserServices()
+        stopAutomationServices()
+        void stopRemoteServices()
     })
 })
 

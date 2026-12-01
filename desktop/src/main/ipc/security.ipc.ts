@@ -1,0 +1,89 @@
+import { app, safeStorage, type IpcMain } from 'electron';
+import path from 'node:path';
+import { SecretVault } from '../security/SecretVault';
+import { SecurityManager, type SecurityPolicyConfig } from '../security/SecurityManager';
+
+let vaultSingleton: SecretVault | null = null;
+let securitySingleton: SecurityManager | null = null;
+
+function securityBaseDir(): string {
+    return path.join(app.getPath('userData'), 'shilpi-security');
+}
+
+export function getSecretVault(): SecretVault {
+    if (!vaultSingleton) {
+        vaultSingleton = new SecretVault(securityBaseDir(), safeStorage);
+    }
+    return vaultSingleton;
+}
+
+export function getSecurityManager(): SecurityManager {
+    if (!securitySingleton) {
+        securitySingleton = new SecurityManager(securityBaseDir());
+    }
+    return securitySingleton;
+}
+
+export function registerSecurityHandlers(ipcMain: IpcMain): void {
+    const vault = getSecretVault();
+    const sec = getSecurityManager();
+
+    ipcMain.handle('security:getPolicy', async () => sec.getPolicy());
+    ipcMain.handle('security:savePolicy', async (_, patch: Partial<SecurityPolicyConfig>) =>
+        sec.savePolicy(patch)
+    );
+    ipcMain.handle('security:isWorkspaceTrusted', async (_, workspaceRoot?: string | null) =>
+        sec.isWorkspaceTrusted(workspaceRoot)
+    );
+    ipcMain.handle(
+        'security:setWorkspaceTrusted',
+        async (_, params: { workspaceRoot: string; trusted: boolean }) =>
+            sec.setWorkspaceTrusted(params.workspaceRoot, params.trusted)
+    );
+    ipcMain.handle(
+        'security:evaluateCommand',
+        async (_, params: { command: string; workspaceRoot?: string | null }) =>
+            sec.evaluateTerminalCommand(params.command, params.workspaceRoot)
+    );
+    ipcMain.handle(
+        'security:scanInjection',
+        async (_, params: { text: string; source?: string; sessionId?: string }) =>
+            sec.scanOutputForInjection(params.text, params.source || 'tool_output', params.sessionId)
+    );
+    ipcMain.handle('security:evaluateBrowserUrl', async (_, url: string) =>
+        sec.evaluateBrowserUrl(url)
+    );
+    ipcMain.handle('security:allowBrowserHost', async (_, hostOrUrl: string) =>
+        sec.allowBrowserHost(hostOrUrl)
+    );
+    ipcMain.handle('security:listAudit', async (_, limit?: number) => sec.listAuditEntries(limit));
+    ipcMain.handle('security:verifyAudit', async () => sec.verifyAuditIntegrity());
+    ipcMain.handle(
+        'security:appendAudit',
+        async (
+            _,
+            input: {
+                actor: string;
+                sessionId?: string;
+                workspaceRoot?: string;
+                action: string;
+                target: string;
+                decision: string;
+                detail?: string;
+            }
+        ) => sec.appendAudit(input)
+    );
+
+    // OS Keyring Vault
+    ipcMain.handle('security:vaultStatus', async () => ({
+        keyringAvailable: vault.isOsKeyringAvailable(),
+        secrets: vault.listSecretMeta(),
+    }));
+    ipcMain.handle('security:setSecret', async (_, params: { key: string; value: string }) =>
+        vault.setSecret(params.key, params.value)
+    );
+    ipcMain.handle('security:getAllSecrets', async () => vault.getAllSecrets());
+    ipcMain.handle('security:deleteSecret', async (_, key: string) => ({
+        ok: vault.deleteSecret(key),
+    }));
+}

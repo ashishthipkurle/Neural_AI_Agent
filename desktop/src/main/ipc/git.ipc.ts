@@ -20,6 +20,7 @@ export interface GitStatusResult {
     staged: GitStatusFile[]
     unstaged: GitStatusFile[]
     untracked: { path: string }[]
+    conflicts?: GitStatusFile[]
 }
 
 export interface GitDiffResult {
@@ -34,6 +35,64 @@ export interface GitBranchesResult {
     remote: string[]
 }
 
+export interface GitWorktreeInfo {
+    worktreePath: string
+    head: string
+    branch?: string
+    isMain: boolean
+    isBare?: boolean
+    locked?: boolean
+    prunable?: boolean
+}
+
+/** Pure parser for `git worktree list --porcelain` */
+export function parseGitWorktreeList(output: string): GitWorktreeInfo[] {
+    const blocks = (output || '')
+        .replace(/\r\n/g, '\n')
+        .split(/\n{2,}/)
+        .map((b) => b.trim())
+        .filter(Boolean)
+
+    const items: GitWorktreeInfo[] = []
+    blocks.forEach((block, idx) => {
+        let worktreePath = ''
+        let head = ''
+        let branch: string | undefined
+        let isBare = false
+        let locked = false
+        let prunable = false
+
+        for (const rawLine of block.split('\n')) {
+            const line = rawLine.trim()
+            if (line.startsWith('worktree ')) {
+                worktreePath = line.slice('worktree '.length).trim()
+            } else if (line.startsWith('HEAD ')) {
+                head = line.slice('HEAD '.length).trim()
+            } else if (line.startsWith('branch ')) {
+                branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '')
+            } else if (line === 'bare') {
+                isBare = true
+            } else if (line === 'locked' || line.startsWith('locked ')) {
+                locked = true
+            } else if (line === 'prunable' || line.startsWith('prunable ')) {
+                prunable = true
+            }
+        }
+        if (worktreePath) {
+            items.push({
+                worktreePath,
+                head,
+                branch,
+                isMain: idx === 0,
+                isBare,
+                locked,
+                prunable,
+            })
+        }
+    })
+    return items
+}
+
 /**
  * Pure parser for `git status --porcelain=v1 -b -u`
  */
@@ -46,6 +105,7 @@ export function parseGitStatus(output: string): Omit<GitStatusResult, 'isRepo'> 
     const staged: GitStatusFile[] = []
     const unstaged: GitStatusFile[] = []
     const untracked: { path: string }[] = []
+    const conflicts: GitStatusFile[] = []
 
     for (const line of lines) {
         if (line.startsWith('## ')) {
@@ -96,6 +156,17 @@ export function parseGitStatus(output: string): Omit<GitStatusResult, 'isRepo'> 
             continue
         }
 
+        // Merge conflicts (UU, AA, DD, AU, UA, DU, UD)
+        if (x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')) {
+            conflicts.push({
+                path: filePath,
+                status: 'U',
+                staged: false,
+                oldPath
+            })
+            continue
+        }
+
         // Staged changes (X)
         if (x !== ' ' && x !== '?' && x !== '!') {
             staged.push({
@@ -123,7 +194,8 @@ export function parseGitStatus(output: string): Omit<GitStatusResult, 'isRepo'> 
         behind,
         staged,
         unstaged,
-        untracked
+        untracked,
+        conflicts
     }
 }
 
@@ -147,25 +219,25 @@ export function registerGitHandlers(ipcMain: IpcMain): void {
     // Check if git repo & get status
     ipcMain.handle('git:status', async (_, rootPath: string): Promise<GitStatusResult> => {
         if (!rootPath || typeof rootPath !== 'string') {
-            return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
+            return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [], conflicts: [] }
         }
 
         const normRoot = normalizeWorkspacePath(rootPath)
         if (!normRoot || !fs.existsSync(normRoot)) {
-            return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
+            return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [], conflicts: [] }
         }
 
         try {
             const topLevelRes = await runGit(normRoot, ['rev-parse', '--show-toplevel'])
             if (topLevelRes.exitCode !== 0) {
-                return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
+                return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [], conflicts: [] }
             }
 
             const repoTopLevel = normalizeWorkspacePath(topLevelRes.stdout.trim())
             // CRITICAL: Only accept this repo if repoTopLevel matches normRoot or normRoot is inside repoTopLevel.
             // If repoTopLevel is outside normRoot, do NOT adopt it as this workspace's git repo!
             if (repoTopLevel.toLowerCase() !== normRoot.toLowerCase() && !normRoot.toLowerCase().startsWith(repoTopLevel.toLowerCase())) {
-                return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
+                return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [], conflicts: [] }
             }
 
             const statusRes = await runGit(normRoot, ['status', '--porcelain=v1', '-b', '-u'])
@@ -177,7 +249,7 @@ export function registerGitHandlers(ipcMain: IpcMain): void {
             }
         } catch (err) {
             console.error('git:status error:', err)
-            return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] }
+            return { isRepo: false, branch: '', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [], conflicts: [] }
         }
     })
 
@@ -526,4 +598,128 @@ export function registerGitHandlers(ipcMain: IpcMain): void {
             return { files: [] }
         }
     })
+
+    // Git Worktree List
+    ipcMain.handle('git:worktreeList', async (_, rootPath: string) => {
+        if (!rootPath) return { worktrees: [] }
+        const res = await runGit(rootPath, ['worktree', 'list', '--porcelain'])
+        if (res.exitCode !== 0) return { worktrees: [], error: res.stderr }
+        return { worktrees: parseGitWorktreeList(res.stdout) }
+    })
+
+    // Create isolated Git worktree (used for parallel agents & branches)
+    ipcMain.handle(
+        'git:worktreeCreate',
+        async (
+            _,
+            params: { rootPath: string; branchName: string; worktreePath?: string; baseRef?: string }
+        ) => {
+            const { rootPath, branchName, baseRef } = params || {}
+            if (!rootPath || !branchName?.trim()) {
+                return { success: false, error: 'rootPath and branchName are required' }
+            }
+            const cleanBranch = branchName
+                .trim()
+                .replace(/[^a-zA-Z0-9/_-]+/g, '-')
+                .replace(/^-+|-+$/g, '')
+            const slug = cleanBranch.replace(/[\\/]+/g, '-')
+            const targetPath = params.worktreePath
+                ? path.resolve(params.worktreePath)
+                : path.join(path.dirname(rootPath), `${path.basename(rootPath)}.wt-${slug}-${Date.now().toString(36)}`)
+
+            fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+            const curBranchRes = await runGit(rootPath, ['rev-parse', '--abbrev-ref', 'HEAD'])
+            const baseBranch = curBranchRes.exitCode === 0 ? curBranchRes.stdout.trim() : 'HEAD'
+
+            const args = ['worktree', 'add', '-b', cleanBranch, targetPath]
+            if (baseRef && baseRef.trim()) args.push(baseRef.trim())
+            const res = await runGit(rootPath, args)
+            return {
+                success: res.exitCode === 0,
+                worktreePath: targetPath,
+                branch: cleanBranch,
+                baseBranch,
+                stdout: res.stdout,
+                error: res.exitCode === 0 ? undefined : res.stderr || res.stdout,
+            }
+        }
+    )
+
+    // Diff worktree changes vs base branch (committed + uncommitted)
+    ipcMain.handle(
+        'git:worktreeDiff',
+        async (_, params: { rootPath: string; worktreePath: string; branch?: string; baseBranch?: string }) => {
+            const { rootPath, worktreePath, branch, baseBranch } = params || {}
+            if (!worktreePath) return { diff: '', files: [] }
+            const workingDiff = await runGit(worktreePath, ['diff', 'HEAD'])
+            const branchDiff =
+                rootPath && branch && baseBranch
+                    ? await runGit(rootPath, ['diff', `${baseBranch}...${branch}`])
+                    : { exitCode: 0, stdout: '', stderr: '' }
+            const st = await runGit(worktreePath, ['status', '--porcelain=v1', '-u'])
+            return {
+                diff: [branchDiff.stdout, workingDiff.stdout].filter(Boolean).join('\n'),
+                statusLines: st.stdout.split(/\r?\n/).filter(Boolean),
+            }
+        }
+    )
+
+    // Commit pending worktree edits (if needed) and merge worktree branch into current branch
+    ipcMain.handle(
+        'git:worktreeMerge',
+        async (
+            _,
+            params: { rootPath: string; worktreePath?: string; branch: string; commitMessage?: string }
+        ) => {
+            const { rootPath, worktreePath, branch, commitMessage } = params || {}
+            if (!rootPath || !branch) {
+                return { success: false, error: 'rootPath and branch are required' }
+            }
+            if (worktreePath && fs.existsSync(worktreePath)) {
+                const st = await runGit(worktreePath, ['status', '--porcelain'])
+                if (st.exitCode === 0 && st.stdout.trim()) {
+                    await runGit(worktreePath, ['add', '-A'])
+                    const commitRes = await runGit(worktreePath, [
+                        'commit',
+                        '-m',
+                        commitMessage || `Shilpi worktree changes (${branch})`,
+                    ])
+                    if (commitRes.exitCode !== 0 && !/nothing to commit/i.test(commitRes.stdout + commitRes.stderr)) {
+                        return { success: false, error: commitRes.stderr || commitRes.stdout }
+                    }
+                }
+            }
+            const mergeRes = await runGit(rootPath, [
+                'merge',
+                '--no-ff',
+                branch,
+                '-m',
+                `Merge Shilpi worktree '${branch}'`,
+            ])
+            return {
+                success: mergeRes.exitCode === 0,
+                stdout: mergeRes.stdout,
+                error: mergeRes.exitCode === 0 ? undefined : mergeRes.stderr || mergeRes.stdout,
+            }
+        }
+    )
+
+    // Remove Git worktree and optionally delete branch
+    ipcMain.handle(
+        'git:worktreeRemove',
+        async (_, params: { rootPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }) => {
+            const { rootPath, worktreePath, branch, deleteBranch } = params || {}
+            if (!rootPath || !worktreePath) {
+                return { success: false, error: 'rootPath and worktreePath are required' }
+            }
+            const rmRes = await runGit(rootPath, ['worktree', 'remove', '--force', worktreePath])
+            if (deleteBranch && branch) {
+                await runGit(rootPath, ['branch', '-D', branch])
+            }
+            return {
+                success: rmRes.exitCode === 0,
+                error: rmRes.exitCode === 0 ? undefined : rmRes.stderr || rmRes.stdout,
+            }
+        }
+    )
 }
