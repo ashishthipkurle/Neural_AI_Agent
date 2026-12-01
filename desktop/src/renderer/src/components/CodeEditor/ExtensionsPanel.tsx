@@ -33,9 +33,8 @@ interface ExtensionsPanelProps {
 
 // Icon mapper for extension visual badges when no URL image exists
 function renderExtensionIcon(iconName?: string, installed?: boolean, enabled?: boolean) {
-    const className = `w-4 h-4 ${
-        installed && enabled ? 'text-[#5838d6]' : 'text-[#6d6b80]'
-    }`;
+    const className = `w-4 h-4 ${installed && enabled ? 'text-[#5838d6]' : 'text-[#6d6b80]'
+        }`;
 
     switch (iconName?.toLowerCase()) {
         case 'palette': return <Palette className={className} />;
@@ -264,16 +263,35 @@ export function ExtensionsPanel({ rootPath, onExtensionStateChanged, onOpenGitGr
                                 </button>
                                 <div className="my-1 border-t border-[rgba(22,21,40,0.06)]" />
                                 <button
-                                    onClick={() => {
+                                    onClick={async () => {
                                         setShowMoreMenu(false);
-                                        const url = window.prompt('Enter Open VSX / VSIX URL to install:');
-                                        if (url) {
-                                            alert(`Initiating install from: ${url}`);
+                                        const res = await api?.extensions?.installVsix?.();
+                                        if (res?.success) {
+                                            await loadExtensions();
+                                            setFilterCategory('Installed');
+                                            onExtensionStateChanged?.();
                                         }
                                     }}
                                     className="w-full text-left px-3 py-1.5 hover:bg-black/[0.05] text-[#16151f]"
                                 >
-                                    Install from VSIX...
+                                    Install from Local .vsix...
+                                </button>
+                                <button
+                                    onClick={async () => {
+                                        setShowMoreMenu(false);
+                                        const url = window.prompt('Enter .vsix download URL:');
+                                        if (url && api?.extensions?.installVsix) {
+                                            const res = await api.extensions.installVsix({ vsixUrl: url.trim() });
+                                            if (res?.success) {
+                                                await loadExtensions();
+                                                setFilterCategory('Installed');
+                                                onExtensionStateChanged?.();
+                                            }
+                                        }
+                                    }}
+                                    className="w-full text-left px-3 py-1.5 hover:bg-black/[0.05] text-[#16151f]"
+                                >
+                                    Install from VSIX URL...
                                 </button>
                             </div>
                         )}
@@ -314,11 +332,10 @@ export function ExtensionsPanel({ rootPath, onExtensionStateChanged, onOpenGitGr
                         <button
                             key={cat}
                             onClick={() => setFilterCategory(cat)}
-                            className={`px-2 py-0.5 text-[11px] font-medium rounded-lg shrink-0 transition-all ${
-                                filterCategory === cat
-                                    ? 'bg-[#7c5cff]/15 text-[#5838d6] shadow-sm font-semibold'
-                                    : 'text-[#6d6b80] hover:text-[#16151f] hover:bg-black/[0.04]'
-                            }`}
+                            className={`px-2 py-0.5 text-[11px] font-medium rounded-lg shrink-0 transition-all ${filterCategory === cat
+                                ? 'bg-[#7c5cff]/15 text-[#5838d6] shadow-sm font-semibold'
+                                : 'text-[#6d6b80] hover:text-[#16151f] hover:bg-black/[0.04]'
+                                }`}
                         >
                             {cat}
                             {cat === 'Installed' && (
@@ -358,20 +375,18 @@ export function ExtensionsPanel({ rootPath, onExtensionStateChanged, onOpenGitGr
                     return (
                         <div
                             key={ext.id}
-                            className={`group relative p-3 rounded-2xl border transition-all ${
-                                ext.installed && ext.enabled
-                                    ? 'bg-white/85 border-[rgba(22,21,40,0.1)] shadow-sm'
-                                    : 'bg-white/50 border-[rgba(22,21,40,0.06)] hover:bg-white/75 hover:border-[rgba(22,21,40,0.12)]'
-                            }`}
+                            className={`group relative p-3 rounded-2xl border transition-all ${ext.installed && ext.enabled
+                                ? 'bg-white/85 border-[rgba(22,21,40,0.1)] shadow-sm'
+                                : 'bg-white/50 border-[rgba(22,21,40,0.06)] hover:bg-white/75 hover:border-[rgba(22,21,40,0.12)]'
+                                }`}
                         >
                             <div className="flex items-start gap-3">
                                 {/* Extension Icon Badge */}
                                 <div
-                                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border overflow-hidden ${
-                                        ext.installed && ext.enabled
-                                            ? 'bg-[#7c5cff]/10 border-[#7c5cff]/25'
-                                            : 'bg-black/[0.03] border-[rgba(22,21,40,0.08)]'
-                                    }`}
+                                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border overflow-hidden ${ext.installed && ext.enabled
+                                        ? 'bg-[#7c5cff]/10 border-[#7c5cff]/25'
+                                        : 'bg-black/[0.03] border-[rgba(22,21,40,0.08)]'
+                                        }`}
                                 >
                                     {hasValidImg ? (
                                         <img
@@ -436,11 +451,10 @@ export function ExtensionsPanel({ rootPath, onExtensionStateChanged, onOpenGitGr
                                                     <button
                                                         disabled={isBusy}
                                                         onClick={() => handleToggle(ext)}
-                                                        className={`px-2 py-0.5 text-[10px] font-medium rounded-md border transition-all flex items-center gap-1 ${
-                                                            ext.enabled
-                                                                ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
-                                                                : 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
-                                                        }`}
+                                                        className={`px-2 py-0.5 text-[10px] font-medium rounded-md border transition-all flex items-center gap-1 ${ext.enabled
+                                                            ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                                                            : 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                                                            }`}
                                                     >
                                                         <Power className="w-2.5 h-2.5" />
                                                         {ext.enabled ? 'Disable' : 'Enable'}

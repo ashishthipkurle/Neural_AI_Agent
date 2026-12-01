@@ -1,0 +1,87 @@
+{
+  "name": "shilpi-acp",
+  "displayName": "Shilpi AI Agent (ACP Client)",
+  "description": "Connect VS Code, VSCodium, or Cursor to the local Shilpi Coding Agent daemon via the Agent Client Protocol (ACP).",
+  "version": "1.0.0",
+  "publisher": "shilpi",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:shilpiAcp.ask",
+    "onCommand:shilpiAcp.explainSelection",
+    "onCommand:shilpiAcp.fixSelection",
+    "onCommand:shilpiAcp.resetSession"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "shilpiAcp.ask",
+        "title": "Ask Agent",
+        "category": "Shilpi"
+      },
+      {
+        "command": "shilpiAcp.explainSelection",
+        "title": "Explain Selection",
+        "category": "Shilpi"
+      },
+      {
+        "command": "shilpiAcp.fixSelection",
+        "title": "Fix Selection",
+        "category": "Shilpi"
+      },
+      {
+        "command": "shilpiAcp.resetSession",
+        "title": "Reset ACP Session",
+        "category": "Shilpi"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "shilpiAcp.explainSelection",
+          "when": "editorHasSelection",
+          "group": "1_modification@10"
+        },
+        {
+          "command": "shilpiAcp.fixSelection",
+          "when": "editorHasSelection",
+          "group": "1_modification@11"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Shilpi ACP",
+      "properties": {
+        "shilpiAcp.command": {
+          "type": "string",
+          "default": "python",
+          "description": "Executable used to start the Shilpi ACP server."
+        },
+        "shilpiAcp.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "-m",
+            "agent.acp_server"
+          ],
+          "description": "CLI arguments passed to the ACP server command."
+        },
+        "shilpiAcp.agentRepoRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Optional PYTHONPATH / directory containing the Shilpi agent package."
+        }
+      }
+    }
+  }
+}

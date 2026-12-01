@@ -144,6 +144,7 @@ interface AgentPanelProps {
     onRestoreCheckpoint?: (checkpoint: Checkpoint) => void
     workspaceFiles?: string[]
     workspaceFolders?: string[]
+    composerDraftRequest?: { nonce: number; text: string } | null
 }
 
 function formatDuration(ms: number, compactSubSecond = false): string {
@@ -507,6 +508,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     onRestoreCheckpoint,
     workspaceFiles = [],
     workspaceFolders = [],
+    composerDraftRequest = null,
 }) => {
     const [input, setInput] = useState('')
     const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
@@ -543,6 +545,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const popoverRef = useRef<MentionSlashPopoverHandle>(null)
     const [composerTrigger, setComposerTrigger] = useState<ComposerTriggerMatch | null>(null)
     const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>(() => loadSavedPrompts())
+
+    useEffect(() => {
+        if (!composerDraftRequest || !composerDraftRequest.text) return
+        setInput((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${composerDraftRequest.text}` : composerDraftRequest.text))
+        window.setTimeout(() => {
+            composerInputRef.current?.focus()
+        }, 20)
+    }, [composerDraftRequest?.nonce])
     const [showSavePromptModal, setShowSavePromptModal] = useState(false)
     const [newPromptCommand, setNewPromptCommand] = useState('')
     const [newPromptLabel, setNewPromptLabel] = useState('')

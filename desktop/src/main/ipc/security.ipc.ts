@@ -1,13 +1,21 @@
-import { app, safeStorage, type IpcMain } from 'electron';
+import { app, dialog, safeStorage, type IpcMain } from 'electron';
 import path from 'node:path';
 import { SecretVault } from '../security/SecretVault';
-import { SecurityManager, type SecurityPolicyConfig } from '../security/SecurityManager';
+import {
+    SecurityManager,
+    type AuditExportFormat,
+    type SecurityPolicyConfig,
+} from '../security/SecurityManager';
 
 let vaultSingleton: SecretVault | null = null;
 let securitySingleton: SecurityManager | null = null;
 
 function securityBaseDir(): string {
     return path.join(app.getPath('userData'), 'shilpi-security');
+}
+
+function artifactsBaseDir(): string {
+    return path.join(app.getPath('userData'), 'shilpi-artifacts');
 }
 
 export function getSecretVault(): SecretVault {
@@ -28,9 +36,25 @@ export function registerSecurityHandlers(ipcMain: IpcMain): void {
     const vault = getSecretVault();
     const sec = getSecurityManager();
 
+    try {
+        if (sec.getPolicy().dataRetention?.autoPruneOnStartup) {
+            sec.applyDataRetention({ artifactDir: artifactsBaseDir() });
+        }
+    } catch {
+        // Never fail app startup during retention sweep
+    }
+
     ipcMain.handle('security:getPolicy', async () => sec.getPolicy());
+    ipcMain.handle('security:getManagedPolicy', async () => sec.getManagedPolicyStatus());
     ipcMain.handle('security:savePolicy', async (_, patch: Partial<SecurityPolicyConfig>) =>
         sec.savePolicy(patch)
+    );
+    ipcMain.handle(
+        'security:evaluateSso',
+        async (
+            _,
+            claim: { email?: string; issuer?: string; audience?: string; issuedAtMs?: number }
+        ) => sec.evaluateSsoIdentity(claim)
     );
     ipcMain.handle('security:isWorkspaceTrusted', async (_, workspaceRoot?: string | null) =>
         sec.isWorkspaceTrusted(workspaceRoot)
@@ -58,6 +82,46 @@ export function registerSecurityHandlers(ipcMain: IpcMain): void {
     );
     ipcMain.handle('security:listAudit', async (_, limit?: number) => sec.listAuditEntries(limit));
     ipcMain.handle('security:verifyAudit', async () => sec.verifyAuditIntegrity());
+    ipcMain.handle(
+        'security:exportAudit',
+        async (
+            _,
+            params?: { format?: AuditExportFormat; saveViaDialog?: boolean; targetPath?: string; limit?: number }
+        ) => {
+            const format: AuditExportFormat = params?.format || 'json';
+            let targetPath = params?.targetPath;
+            if (params?.saveViaDialog && !targetPath) {
+                const res = await dialog.showSaveDialog({
+                    title: 'Export Shilpi Security Audit Log',
+                    defaultPath: `shilpi-audit-${new Date().toISOString().slice(0, 10)}.${format}`,
+                    filters: [
+                        { name: 'Audit Export', extensions: [format] },
+                        { name: 'All Files', extensions: ['*'] },
+                    ],
+                });
+                if (res.canceled || !res.filePath) {
+                    return { canceled: true };
+                }
+                targetPath = res.filePath;
+            }
+            return {
+                canceled: false,
+                ...sec.exportAuditLog({
+                    format,
+                    targetPath,
+                    limit: params?.limit,
+                }),
+            };
+        }
+    );
+    ipcMain.handle(
+        'security:applyRetention',
+        async (_, params?: { dryRun?: boolean }) =>
+            sec.applyDataRetention({
+                artifactDir: artifactsBaseDir(),
+                dryRun: Boolean(params?.dryRun),
+            })
+    );
     ipcMain.handle(
         'security:appendAudit',
         async (

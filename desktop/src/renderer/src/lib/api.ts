@@ -63,6 +63,7 @@ const webAPI: Partial<ElectronAPI> = {
         list: async () => [],
         search: async () => [],
         install: async () => ({ success: true }),
+        installVsix: async () => ({ success: false, error: 'VSIX sideloading requires Electron desktop mode' }),
         uninstall: async () => ({ success: true }),
         toggle: async () => ({ success: true }),
         getTheme: async () => null

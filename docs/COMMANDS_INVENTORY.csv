@@ -1,0 +1,65 @@
+id,title,category,shortcut,source,source_file
+shilpi --acp,shilpi --acp,CLI,,cli,cli/shilpi.mjs
+shilpi -p,shilpi -p,CLI,,cli,cli/shilpi.mjs
+shilpi (REPL),shilpi (REPL),CLI,,cli,cli/shilpi.mjs
+shilpi approve,shilpi approve,CLI,,cli,cli/shilpi.mjs
+shilpi models,shilpi models,CLI,,cli,cli/shilpi.mjs
+shilpi pair,shilpi pair,CLI,,cli,cli/shilpi.mjs
+shilpi status,shilpi status,CLI,,cli,cli/shilpi.mjs
+agent:add-selection-to-chat,Shilpi: Add Selection to Chat,AI,Ctrl+L,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+agent:artifacts,Shilpi: Open Artifacts & Review History,View,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+agent:explain-selection,Shilpi: Explain Selection / File,AI,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+agent:fix-selection,Shilpi: Fix Selection / File,AI,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+agent:manager,Shilpi: Open Multi-Agent Manager & Worktrees,View,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+automation:schedules,Shilpi: Open Scheduled Tasks & Cron Automation,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+browser:screenshot,Browser: Capture Screenshot Artifact,Browser,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+browser:stop,Browser: Emergency Stop Agent Control,Browser,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+browser:takeover,Browser: Instant User Takeover,Browser,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+browser:toggle,Shilpi: Toggle Browser Subagent Pane,View,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+developer:compare-explorer-with-disk,Developer: Compare Explorer With Disk,Developer,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+developer:show-workspace-state,Developer: Show Workspace State,Developer,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+editor:change-language,Change Language Mode…,Editor,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+editor:find,Find in File,Edit,Ctrl+F,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+editor:format,Format Document,Edit,Shift+Alt+F,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+editor:goto-line,Go to Line…,Edit,Ctrl+G,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+editor:replace,Replace in File,Edit,Ctrl+H,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+file:close-all-tabs,Close All Tabs,File,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+file:close-tab,Close Active Tab,File,Ctrl+W,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+file:new-file,New File,File,Ctrl+N,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+file:open-folder,Open Folder…,File,Ctrl+O,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+file:save,Save Active File,File,Ctrl+S,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+git:source-control,Open Source Control,Git,Ctrl+Shift+G,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+migration:wizard,Shilpi: Import VS Code / Cursor / Claude / Antigravity Configs,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+plugins:registry,Shilpi: Open Plugins & MCP Registry Browser,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+preferences:context,"Shilpi: Manage Rules, Skills & Knowledge",Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+preferences:protocols,Shilpi: Configure MCP & ACP Protocols,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+preferences:security,"Shilpi: Open Security Policy, Keyring & Audit Log",Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+preferences:settings,Open Settings,Preferences,"Ctrl+,",command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+remote:control,"Shilpi: Open Remote Control, Pairing & CLI Settings",Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+search:find-in-files,Find in Workspace Files,Search,Ctrl+Shift+F,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+theme:dark,Theme: Switch to Neural Dark,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+theme:light,Theme: Switch to Neural Light,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+view:toggle-agent,Toggle AI Agent Panel,View,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+view:toggle-minimap,Toggle Minimap,View,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+view:toggle-sidebar,Toggle Primary Sidebar,View,Ctrl+B,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+view:toggle-terminal,Toggle Terminal,View,Ctrl+`,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+view:toggle-word-wrap,Toggle Word Wrap,View,Alt+Z,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+shilpi.addSelectionToChat,Shilpi: Add Selection to Chat (Ctrl+L),Editor Context Action,,monaco_action,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+shilpi.explainSelection,Shilpi: Explain Selection,Editor Context Action,,monaco_action,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+shilpi.fixSelection,Shilpi: Fix Selection,Editor Context Action,,monaco_action,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+shilpi.inlineEdit,Shilpi: Inline Edit (Ctrl+K),Editor Context Action,,monaco_action,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+/browser,Browser Subagent,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/commit,Generate Commit Message,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/doc,Add Documentation,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/explain,Explain Code,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/fix,Fix Issues,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/optimize,Optimize Performance,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/refactor,Refactor,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/review,Code Review,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/terminal,Explain Terminal Output,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/test,Generate Tests,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+/type,Add Types,Composer Slash Command,,slash_command,desktop/src/renderer/src/components/CodeEditor/mentionSlashTypes.ts
+shilpiAcp.ask,Ask Agent,Shilpi,,vscode_extension,extensions/vscode-shilpi-acp/package.json
+shilpiAcp.explainSelection,Explain Selection,Shilpi,,vscode_extension,extensions/vscode-shilpi-acp/package.json
+shilpiAcp.fixSelection,Fix Selection,Shilpi,,vscode_extension,extensions/vscode-shilpi-acp/package.json
+shilpiAcp.resetSession,Reset ACP Session,Shilpi,,vscode_extension,extensions/vscode-shilpi-acp/package.json

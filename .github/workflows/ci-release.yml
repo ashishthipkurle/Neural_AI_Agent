@@ -1,0 +1,91 @@
+name: Shilpi CI & Cross-Platform Release Matrix
+
+on:
+  push:
+    branches: [main, workspace-engine]
+    tags: ['v*']
+  pull_request:
+    branches: [main, workspace-engine]
+
+jobs:
+  verify-desktop-and-inventories:
+    name: Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Verify bootstrap prerequisites
+        shell: bash
+        run: bash scripts/bootstrap.sh --check
+
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: TypeScript typecheck
+        run: npm --prefix desktop run typecheck
+
+      - name: Run unit test suites (Phases A-K)
+        run: npm --prefix desktop test
+
+      - name: Check auto-generated source inventories & parity matrix
+        run: node desktop/scripts/generate-inventories.mjs --verify
+
+      - name: Build Electron production bundle
+        run: npm --prefix desktop run build
+
+  package-release:
+    name: Package Installer (${{ matrix.label }})
+    needs: verify-desktop-and-inventories
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows x64
+            arch: --win --x64
+          - os: macos-latest
+            label: macOS arm64/x64
+            arch: --mac --arm64 --x64
+          - os: ubuntu-latest
+            label: Linux x64/arm64
+            arch: --linux --x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm --prefix desktop ci
+      - run: npm --prefix desktop run build
+      - name: Package with electron-builder
+        run: npx --prefix desktop electron-builder --projectDir desktop ${{ matrix.arch }} --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shilpi-installer-${{ matrix.label }}
+          path: |
+            desktop/dist/*.exe
+            desktop/dist/*.dmg
+            desktop/dist/*.zip
+            desktop/dist/*.AppImage
+            desktop/dist/latest*.yml
+          if-no-files-found: warn

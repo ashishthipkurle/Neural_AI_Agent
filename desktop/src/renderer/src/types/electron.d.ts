@@ -458,6 +458,29 @@ export interface SecurityPolicyConfig {
     terminalDenyList: string[];
     browserAllowList: string[];
     trustedWorkspaces: string[];
+    enterpriseSso?: {
+        enabled: boolean;
+        providerName: string;
+        issuerUrl: string;
+        clientId: string;
+        allowedDomains: string[];
+        requireSsoLogin: boolean;
+        sessionTimeoutMinutes: number;
+    };
+    dataRetention?: {
+        auditLogDays: number;
+        artifactDays: number;
+        sessionHistoryDays: number;
+        autoPruneOnStartup: boolean;
+    };
+}
+
+export interface ManagedPolicyStatus {
+    active: boolean;
+    sourcePath?: string;
+    organizationName?: string;
+    lockedKeys: string[];
+    loadedAt?: string;
 }
 
 export interface AuditLogEntry {
@@ -476,7 +499,9 @@ export interface AuditLogEntry {
 
 export interface SecurityAPI {
     getPolicy: () => Promise<SecurityPolicyConfig>;
+    getManagedPolicy?: () => Promise<ManagedPolicyStatus>;
     savePolicy: (patch: Partial<SecurityPolicyConfig>) => Promise<SecurityPolicyConfig>;
+    evaluateSso?: (claim: { email?: string; issuer?: string; audience?: string; issuedAtMs?: number }) => Promise<{ allowed: boolean; reason: string }>;
     isWorkspaceTrusted: (workspaceRoot?: string | null) => Promise<boolean>;
     setWorkspaceTrusted: (params: { workspaceRoot: string; trusted: boolean }) => Promise<SecurityPolicyConfig>;
     evaluateCommand: (params: { command: string; workspaceRoot?: string | null }) => Promise<{ decision: 'allow' | 'ask' | 'deny'; reason: string }>;
@@ -485,6 +510,8 @@ export interface SecurityAPI {
     allowBrowserHost?: (hostOrUrl: string) => Promise<SecurityPolicyConfig>;
     listAudit: (limit?: number) => Promise<AuditLogEntry[]>;
     verifyAudit: () => Promise<{ valid: boolean; count: number; brokenIndex?: number }>;
+    exportAudit?: (params?: { format?: 'json' | 'ndjson' | 'csv'; saveViaDialog?: boolean; targetPath?: string; limit?: number }) => Promise<{ canceled?: boolean; format?: string; count?: number; chainValid?: boolean; exportedAt?: string; content?: string; filePath?: string }>;
+    applyRetention?: (params?: { dryRun?: boolean }) => Promise<{ removedAuditEntries: number; removedArtifactFiles: number; removedSessionFiles: number; retainedAuditEntries: number; chainReAnchored: boolean }>;
     appendAudit: (input: { actor: string; sessionId?: string; workspaceRoot?: string; action: string; target: string; decision: string; detail?: string }) => Promise<AuditLogEntry>;
     vaultStatus: () => Promise<{ keyringAvailable: boolean; secrets: Array<{ key: string; masked: string; encrypted: boolean; updatedAt: number }> }>;
     setSecret: (params: { key: string; value: string }) => Promise<{ key: string; masked: string; encrypted: boolean; updatedAt: number }>;
@@ -883,6 +910,7 @@ export interface ElectronAPI {
         list: (workspaceRoot?: string) => Promise<ExtensionItem[]>
         search?: (query: string) => Promise<ExtensionItem[]>
         install: (extensionId: string | Partial<ExtensionItem>) => Promise<{ success: boolean; manifest?: any }>
+        installVsix?: (params?: { vsixPath?: string; vsixUrl?: string }) => Promise<{ success: boolean; canceled?: boolean; extensionId?: string; manifest?: any; error?: string }>
         uninstall: (extensionId: string) => Promise<{ success: boolean }>
         toggle: (params: { extensionId: string; enabled: boolean }) => Promise<{ success: boolean }>
         getTheme?: (params: { extensionId: string; themePath: string }) => Promise<any>

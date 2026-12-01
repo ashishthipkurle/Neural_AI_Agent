@@ -11,8 +11,11 @@ import {
     Trash2,
     Plus,
     FileSearch,
+    Building2,
+    Download,
+    Clock,
 } from 'lucide-react';
-import type { AuditLogEntry, SecurityPolicyConfig } from '../../types/electron';
+import type { AuditLogEntry, ManagedPolicyStatus, SecurityPolicyConfig } from '../../types/electron';
 
 interface SecurityTabProps {
     workspaceRoot?: string | null;
@@ -47,21 +50,45 @@ export const SecurityTab: React.FC<SecurityTabProps> = ({ workspaceRoot, inputCl
     const [newSecretVal, setNewSecretVal] = useState('');
     const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
     const [auditVerify, setAuditVerify] = useState<{ valid: boolean; count: number; brokenIndex?: number } | null>(null);
+    const [managedStatus, setManagedStatus] = useState<ManagedPolicyStatus | null>(null);
+    const [ssoEnabled, setSsoEnabled] = useState(false);
+    const [ssoProvider, setSsoProvider] = useState('Okta / OIDC');
+    const [ssoIssuer, setSsoIssuer] = useState('');
+    const [ssoClientId, setSsoClientId] = useState('');
+    const [ssoDomainsText, setSsoDomainsText] = useState('');
+    const [requireSso, setRequireSso] = useState(false);
+    const [auditDays, setAuditDays] = useState('90');
+    const [artifactDays, setArtifactDays] = useState('30');
+    const [sessionDays, setSessionDays] = useState('90');
+    const [autoPrune, setAutoPrune] = useState(false);
+    const [enterpriseMsg, setEnterpriseMsg] = useState<string | null>(null);
     const [savingMsg, setSavingMsg] = useState<string | null>(null);
 
     const refresh = useCallback(async () => {
         const sec = window.electronAPI?.security;
         if (!sec) return;
-        const [pol, trusted, vault, audit] = await Promise.all([
+        const [pol, trusted, vault, audit, managed] = await Promise.all([
             sec.getPolicy(),
             sec.isWorkspaceTrusted(workspaceRoot),
             sec.vaultStatus(),
             sec.listAudit(80),
+            sec.getManagedPolicy ? sec.getManagedPolicy() : Promise.resolve({ active: false, lockedKeys: [] }),
         ]);
         setPolicy(pol);
+        setManagedStatus(managed || { active: false, lockedKeys: [] });
         setAllowText((pol.terminalAllowList || []).join('\n'));
         setDenyText((pol.terminalDenyList || []).join('\n'));
         setBrowserAllowText((pol.browserAllowList || ['localhost', '127.0.0.1']).join('\n'));
+        setSsoEnabled(Boolean(pol.enterpriseSso?.enabled));
+        setSsoProvider(pol.enterpriseSso?.providerName || 'Okta / OIDC');
+        setSsoIssuer(pol.enterpriseSso?.issuerUrl || '');
+        setSsoClientId(pol.enterpriseSso?.clientId || '');
+        setSsoDomainsText((pol.enterpriseSso?.allowedDomains || []).join(', '));
+        setRequireSso(Boolean(pol.enterpriseSso?.requireSsoLogin));
+        setAuditDays(String(pol.dataRetention?.auditLogDays ?? 90));
+        setArtifactDays(String(pol.dataRetention?.artifactDays ?? 30));
+        setSessionDays(String(pol.dataRetention?.sessionHistoryDays ?? 90));
+        setAutoPrune(Boolean(pol.dataRetention?.autoPruneOnStartup));
         setWorkspaceTrusted(trusted);
         setKeyringAvailable(Boolean(vault?.keyringAvailable));
         setSecrets(vault?.secrets || []);
@@ -124,6 +151,20 @@ export const SecurityTab: React.FC<SecurityTabProps> = ({ workspaceRoot, inputCl
                 <div className="px-3 py-1.5 rounded-xl bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-xs flex items-center gap-1.5">
                     <CheckCircle2 size={13} />
                     <span>{savingMsg}</span>
+                </div>
+            )}
+
+            {managedStatus?.active && (
+                <div className="px-3.5 py-2.5 rounded-xl border border-[#7c5cff]/30 bg-[#7c5cff]/[0.07] text-xs flex items-start gap-2.5">
+                    <Building2 size={15} className="text-[#7c5cff] shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                        <div className="font-semibold text-[#16151f] dark:text-[#f3f2f8]">
+                            Managed Enterprise Policy Active ({managedStatus.organizationName || 'Admin Enforced'})
+                        </div>
+                        <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0] mt-0.5">
+                            Locked settings enforced by admin policy: {managedStatus.lockedKeys.join(', ') || 'none'}
+                        </div>
+                    </div>
                 </div>
             )}
 
@@ -353,25 +394,219 @@ export const SecurityTab: React.FC<SecurityTabProps> = ({ workspaceRoot, inputCl
                 </div>
             </div>
 
+            {/* Enterprise SSO & Data Retention */}
+            <div className="rounded-2xl border border-[rgba(22,21,40,0.09)] dark:border-white/[0.08] bg-white dark:bg-[#191826] p-4 space-y-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                        <Building2 size={14} className="text-[#7c5cff]" />
+                        <span className="font-semibold text-[#16151f] dark:text-[#f3f2f8]">
+                            Enterprise Governance (SSO &amp; Data Retention)
+                        </span>
+                    </div>
+                    <TogglePill checked={ssoEnabled} onClick={() => setSsoEnabled((v) => !v)} />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="block">
+                        <span className="text-[11px] text-[#6d6b80] block mb-1">SSO Provider</span>
+                        <input
+                            type="text"
+                            value={ssoProvider}
+                            onChange={(e) => setSsoProvider(e.target.value)}
+                            className={inputCls}
+                        />
+                    </label>
+                    <label className="block">
+                        <span className="text-[11px] text-[#6d6b80] block mb-1">OIDC Issuer URL</span>
+                        <input
+                            type="text"
+                            value={ssoIssuer}
+                            onChange={(e) => setSsoIssuer(e.target.value)}
+                            placeholder="https://sso.company.com/oauth2/default"
+                            className={inputCls}
+                        />
+                    </label>
+                    <label className="block">
+                        <span className="text-[11px] text-[#6d6b80] block mb-1">OIDC Client ID</span>
+                        <input
+                            type="text"
+                            value={ssoClientId}
+                            onChange={(e) => setSsoClientId(e.target.value)}
+                            placeholder="shilpi-desktop-sso"
+                            className={inputCls}
+                        />
+                    </label>
+                    <label className="block">
+                        <span className="text-[11px] text-[#6d6b80] block mb-1">Allowed Corporate Domains (comma-separated)</span>
+                        <input
+                            type="text"
+                            value={ssoDomainsText}
+                            onChange={(e) => setSsoDomainsText(e.target.value)}
+                            placeholder="company.com, eng.company.com"
+                            className={inputCls}
+                        />
+                    </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-1">
+                    <span className="text-[11px] text-[#16151f] dark:text-[#f3f2f8]">
+                        Require SSO Verification Before Enterprise Sessions
+                    </span>
+                    <TogglePill checked={requireSso} onClick={() => setRequireSso((v) => !v)} />
+                </div>
+
+                <div className="pt-2 border-t border-[rgba(22,21,40,0.06)] dark:border-white/[0.06] space-y-2.5">
+                    <div className="flex items-center gap-1.5 font-medium text-[#16151f] dark:text-[#f3f2f8]">
+                        <Clock size={13} className="text-[#7c5cff]" />
+                        <span>Retention Windows (days, 0 = retain indefinitely)</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2.5">
+                        <label className="block">
+                            <span className="text-[10.5px] text-[#6d6b80] block mb-1">Audit Log Days</span>
+                            <input
+                                type="number"
+                                min={0}
+                                value={auditDays}
+                                onChange={(e) => setAuditDays(e.target.value)}
+                                className={inputCls}
+                            />
+                        </label>
+                        <label className="block">
+                            <span className="text-[10.5px] text-[#6d6b80] block mb-1">Artifact Days</span>
+                            <input
+                                type="number"
+                                min={0}
+                                value={artifactDays}
+                                onChange={(e) => setArtifactDays(e.target.value)}
+                                className={inputCls}
+                            />
+                        </label>
+                        <label className="block">
+                            <span className="text-[10.5px] text-[#6d6b80] block mb-1">Session History Days</span>
+                            <input
+                                type="number"
+                                min={0}
+                                value={sessionDays}
+                                onChange={(e) => setSessionDays(e.target.value)}
+                                className={inputCls}
+                            />
+                        </label>
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                        <span className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">
+                            Auto-prune expired records on desktop startup
+                        </span>
+                        <TogglePill checked={autoPrune} onClick={() => setAutoPrune((v) => !v)} />
+                    </div>
+                </div>
+
+                {enterpriseMsg && (
+                    <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-mono">
+                        {enterpriseMsg}
+                    </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2">
+                    <button
+                        type="button"
+                        onClick={async () => {
+                            const sec = window.electronAPI?.security;
+                            if (!sec?.applyRetention) return;
+                            const res = await sec.applyRetention({ dryRun: false });
+                            setEnterpriseMsg(
+                                `Retention sweep removed ${res.removedAuditEntries} audit entries, ${res.removedArtifactFiles} artifact files.`
+                            );
+                            await refresh();
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[11px] font-medium hover:border-[#7c5cff]"
+                    >
+                        Run Retention Sweep
+                    </button>
+                    <button
+                        type="button"
+                        onClick={async () => {
+                            await updatePolicy({
+                                enterpriseSso: {
+                                    enabled: ssoEnabled,
+                                    providerName: ssoProvider.trim() || 'Okta / OIDC',
+                                    issuerUrl: ssoIssuer.trim(),
+                                    clientId: ssoClientId.trim(),
+                                    allowedDomains: ssoDomainsText
+                                        .split(',')
+                                        .map((d) => d.trim().toLowerCase())
+                                        .filter(Boolean),
+                                    requireSsoLogin: requireSso,
+                                    sessionTimeoutMinutes: policy.enterpriseSso?.sessionTimeoutMinutes ?? 480,
+                                },
+                                dataRetention: {
+                                    auditLogDays: Math.max(0, Number(auditDays) || 0),
+                                    artifactDays: Math.max(0, Number(artifactDays) || 0),
+                                    sessionHistoryDays: Math.max(0, Number(sessionDays) || 0),
+                                    autoPruneOnStartup: autoPrune,
+                                },
+                            });
+                            setEnterpriseMsg('Enterprise governance settings saved.');
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#5838d6] hover:bg-[#492bb8] text-white text-[11px] font-medium"
+                    >
+                        Save Enterprise Policy
+                    </button>
+                </div>
+            </div>
+
             {/* Immutable Audit Log */}
             <div className="rounded-2xl border border-[rgba(22,21,40,0.09)] dark:border-white/[0.08] bg-white dark:bg-[#191826] p-4 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                         <FileSearch size={14} className="text-[#7c5cff]" />
                         <span className="font-semibold text-[#16151f] dark:text-[#f3f2f8]">
                             Immutable Audit Trail ({auditEntries.length})
                         </span>
                     </div>
-                    <button
-                        type="button"
-                        onClick={async () => {
-                            const res = await window.electronAPI?.security?.verifyAudit();
-                            if (res) setAuditVerify(res);
-                        }}
-                        className="px-2.5 py-1 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[11px] font-medium hover:border-[#7c5cff]"
-                    >
-                        Verify SHA-256 Chain
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                        <button
+                            type="button"
+                            onClick={async () => {
+                                const res = await window.electronAPI?.security?.exportAudit?.({
+                                    format: 'json',
+                                    saveViaDialog: true,
+                                });
+                                if (res && !res.canceled && res.filePath) {
+                                    setEnterpriseMsg(`Exported ${res.count} audit entries to ${res.filePath}`);
+                                }
+                            }}
+                            className="px-2 py-1 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[11px] font-medium hover:border-[#7c5cff] flex items-center gap-1"
+                        >
+                            <Download size={11} />
+                            <span>JSON</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={async () => {
+                                const res = await window.electronAPI?.security?.exportAudit?.({
+                                    format: 'csv',
+                                    saveViaDialog: true,
+                                });
+                                if (res && !res.canceled && res.filePath) {
+                                    setEnterpriseMsg(`Exported ${res.count} audit entries to ${res.filePath}`);
+                                }
+                            }}
+                            className="px-2 py-1 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[11px] font-medium hover:border-[#7c5cff] flex items-center gap-1"
+                        >
+                            <Download size={11} />
+                            <span>CSV</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={async () => {
+                                const res = await window.electronAPI?.security?.verifyAudit();
+                                if (res) setAuditVerify(res);
+                            }}
+                            className="px-2.5 py-1 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[11px] font-medium hover:border-[#7c5cff]"
+                        >
+                            Verify SHA-256 Chain
+                        </button>
+                    </div>
                 </div>
 
                 {auditVerify && (

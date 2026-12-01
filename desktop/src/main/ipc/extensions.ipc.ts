@@ -1,70 +1,24 @@
-import { IpcMain } from 'electron'
+import { dialog, type IpcMain } from 'electron'
 import { execFile } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
+import {
+    validateExtensionManifest,
+    loadPersistedExtensionsState,
+    savePersistedExtensionsState,
+    sideloadVsixPackage,
+    type ExtensionManifest,
+    type ExtensionItem,
+    type PersistedExtensionData,
+} from '../services/vsixInstaller'
 
-export interface ExtensionManifest {
-    name: string
-    displayName?: string
-    publisher: string
-    version: string
-    description?: string
-    icon?: string
-    engines?: { neural?: string; vscode?: string }
-    main?: string
-    activationEvents?: string[]
-    contributes?: {
-        commands?: Array<{ command: string; title: string; category?: string }>
-        themes?: Array<{ label: string; uiTheme: string; path: string }>
-        snippets?: Array<{ language: string; path: string }>
-        languages?: Array<{ id: string; extensions: string[]; aliases?: string[] }>
-    }
-}
-
-export interface ExtensionItem {
-    id: string
-    name: string
-    displayName: string
-    publisher: string
-    version: string
-    description: string
-    icon?: string
-    installed: boolean
-    enabled: boolean
-    downloads: number
-    rating: number
-    category: string
-    contributes?: ExtensionManifest['contributes']
-}
-
-export interface PersistedExtensionData {
-    installed: boolean
-    enabled: boolean
-    meta?: Partial<ExtensionItem>
-}
-
-/**
- * Pure validator for VS Code-style extension package.json
- */
-export function validateExtensionManifest(data: any): ExtensionManifest | null {
-    if (!data || typeof data !== 'object') return null
-    if (!data.name || typeof data.name !== 'string') return null
-    if (!data.publisher || typeof data.publisher !== 'string') return null
-    if (!data.version || typeof data.version !== 'string') return null
-
-    return {
-        name: data.name,
-        displayName: data.displayName || data.name,
-        publisher: data.publisher,
-        version: data.version,
-        description: data.description || '',
-        icon: data.icon,
-        engines: data.engines,
-        main: data.main,
-        activationEvents: Array.isArray(data.activationEvents) ? data.activationEvents : [],
-        contributes: data.contributes || {}
-    }
+export {
+    validateExtensionManifest,
+    sideloadVsixPackage,
+    type ExtensionManifest,
+    type ExtensionItem,
+    type PersistedExtensionData,
 }
 
 /**
@@ -410,36 +364,6 @@ export const MARKETPLACE_EXTENSIONS: ExtensionItem[] = [
 const searchCache = new Map<string, { timestamp: number; items: ExtensionItem[] }>()
 const CACHE_TTL_MS = 5 * 60 * 1000 // 5 minutes
 
-function getExtensionsStoragePath(): string {
-    const neuralHome = path.join(os.homedir(), '.neural')
-    if (!fs.existsSync(neuralHome)) {
-        try { fs.mkdirSync(neuralHome, { recursive: true }) } catch { /* ignore */ }
-    }
-    return path.join(neuralHome, 'extensions.json')
-}
-
-function loadPersistedExtensionsState(): Record<string, PersistedExtensionData> {
-    try {
-        const filePath = getExtensionsStoragePath()
-        if (fs.existsSync(filePath)) {
-            const raw = fs.readFileSync(filePath, 'utf-8')
-            return JSON.parse(raw)
-        }
-    } catch {
-        // Fallback
-    }
-    return {}
-}
-
-function savePersistedExtensionsState(state: Record<string, PersistedExtensionData>): void {
-    try {
-        const filePath = getExtensionsStoragePath()
-        fs.writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf-8')
-    } catch (err) {
-        console.error('Failed to save extensions state:', err)
-    }
-}
-
 /**
  * Live search via Open VSX Registry API
  */
@@ -758,6 +682,32 @@ export function registerExtensionsHandlers(ipcMain: IpcMain): void {
         savePersistedExtensionsState(state)
         return { success: true, manifest: meta?.contributes }
     })
+
+    // Sideload extension from local .vsix file (with native open dialog fallback) or remote URL
+    ipcMain.handle(
+        'extensions:installVsix',
+        async (_, params?: { vsixPath?: string; vsixUrl?: string }) => {
+            let targetPath = params?.vsixPath
+            if (!targetPath && !params?.vsixUrl) {
+                const pick = await dialog.showOpenDialog({
+                    title: 'Install Extension from VSIX',
+                    properties: ['openFile'],
+                    filters: [
+                        { name: 'VS Code Extension Package', extensions: ['vsix', 'zip'] },
+                        { name: 'All Files', extensions: ['*'] },
+                    ],
+                })
+                if (pick.canceled || pick.filePaths.length === 0) {
+                    return { success: false, canceled: true }
+                }
+                targetPath = pick.filePaths[0]
+            }
+            return sideloadVsixPackage({
+                vsixPath: targetPath,
+                vsixUrl: params?.vsixUrl,
+            })
+        }
+    )
 
     // Uninstall extension (removes files on disk)
     ipcMain.handle('extensions:uninstall', async (_, extensionId: string): Promise<{ success: boolean }> => {

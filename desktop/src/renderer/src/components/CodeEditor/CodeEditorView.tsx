@@ -1050,6 +1050,8 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     } | null>(null);
     const inlineEditAbortRef = useRef<AbortController | null>(null);
     const handleInlineEditOpenRef = useRef<((initialInstruction?: string) => void) | null>(null);
+    const [composerDraftRequest, setComposerDraftRequest] = useState<{ nonce: number; text: string } | null>(null);
+    const handleSelectionCodeActionRef = useRef<((mode: 'add' | 'explain' | 'fix') => void) | null>(null);
 
     // ─── Phase B: Next-Edit Suggestions ──────────────────────────────
     const [nextEditSuggestions, setNextEditSuggestions] = useState<NextEditSuggestion[]>([]);
@@ -1807,7 +1809,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             setShowTaskRunnerModal(true);
         });
 
-        // Phase B: Context-menu action for Inline Edit (Ctrl+K)
+        // Phase B & K: Editor Context-Menu Code Actions (Inline Edit, Add Selection to Chat, Explain, Fix)
         editor.addAction({
             id: 'shilpi.inlineEdit',
             label: 'Shilpi: Inline Edit (Ctrl+K)',
@@ -1815,6 +1817,36 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             contextMenuOrder: 1.5,
             run: () => {
                 handleInlineEditOpenRef.current?.();
+            },
+        });
+        editor.addAction({
+            id: 'shilpi.addSelectionToChat',
+            label: 'Shilpi: Add Selection to Chat (Ctrl+L)',
+            keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL],
+            contextMenuGroupId: 'navigation',
+            contextMenuOrder: 1.6,
+            run: () => {
+                handleSelectionCodeActionRef.current?.('add');
+            },
+        });
+        editor.addAction({
+            id: 'shilpi.explainSelection',
+            label: 'Shilpi: Explain Selection',
+            precondition: 'editorHasSelection',
+            contextMenuGroupId: 'navigation',
+            contextMenuOrder: 1.7,
+            run: () => {
+                handleSelectionCodeActionRef.current?.('explain');
+            },
+        });
+        editor.addAction({
+            id: 'shilpi.fixSelection',
+            label: 'Shilpi: Fix Selection',
+            precondition: 'editorHasSelection',
+            contextMenuGroupId: 'navigation',
+            contextMenuOrder: 1.8,
+            run: () => {
+                handleSelectionCodeActionRef.current?.('fix');
             },
         });
 
@@ -4150,6 +4182,33 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         setInlineEditVisible(true);
     }, []);
     handleInlineEditOpenRef.current = (initialInstruction?: string) => handleInlineEditOpen(initialInstruction, { allowEmptySelection: true });
+    handleSelectionCodeActionRef.current = (mode: 'add' | 'explain' | 'fix') => {
+        const ed = editorRef.current;
+        const targetPath = activeFileRef.current;
+        const sel = ed?.getSelection();
+        const model = ed?.getModel();
+        const selected = sel && !sel.isEmpty() && model ? model.getValueInRange(sel) : '';
+        const fallbackCode = selected || model?.getValue()?.slice(0, 4000) || '';
+        if (!fallbackCode.trim()) return;
+
+        const lang = getLanguageForFile(targetPath || '');
+        const rel = targetPath && rootPath
+            ? targetPath.replace(rootPath, '').replace(/^[\\/]+/, '')
+            : (targetPath || 'untitled');
+        const rangeTag = sel && !sel.isEmpty() ? `#L${sel.startLineNumber}-L${sel.endLineNumber}` : '';
+        const snippetBlock = `\`${rel}${rangeTag}\`\n\`\`\`${lang}\n${fallbackCode}\n\`\`\``;
+
+        setShowAgent(true);
+        if (mode === 'add') {
+            setComposerDraftRequest({ nonce: Date.now(), text: snippetBlock });
+            return;
+        }
+        const prompt =
+            mode === 'explain'
+                ? `/explain Explain the following code clearly:\n\n${snippetBlock}`
+                : `/fix Diagnose and fix issues in the following code:\n\n${snippetBlock}`;
+        void handleExecuteAgentPrompt(prompt);
+    };
 
     const handleInlineEditSubmit = useCallback(async (instruction: string) => {
         if (!inlineEditData) return;
@@ -4926,6 +4985,25 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             category: 'View',
             shortcut: 'Alt+Z',
             action: () => setWordWrap(prev => (prev === 'on' ? 'off' : 'on'))
+        },
+        {
+            id: 'agent:add-selection-to-chat',
+            title: 'Shilpi: Add Selection to Chat',
+            category: 'AI',
+            shortcut: 'Ctrl+L',
+            action: () => handleSelectionCodeActionRef.current?.('add')
+        },
+        {
+            id: 'agent:explain-selection',
+            title: 'Shilpi: Explain Selection / File',
+            category: 'AI',
+            action: () => handleSelectionCodeActionRef.current?.('explain')
+        },
+        {
+            id: 'agent:fix-selection',
+            title: 'Shilpi: Fix Selection / File',
+            category: 'AI',
+            action: () => handleSelectionCodeActionRef.current?.('fix')
         },
         {
             id: 'search:find-in-files',
@@ -10098,6 +10176,7 @@ USER REQUEST: ${originalMessage}`,
                             openFiles={projectOpenFiles.map(f => f.path)}
                             openFileContents={Object.fromEntries(projectOpenFiles.map(f => [f.path, f.content]))}
                             workspaceRoot={rootPath}
+                            composerDraftRequest={composerDraftRequest}
                             selectedModel={selectedLlmModel}
                             availableModels={discoveredModels}
                             modelsLoading={modelsLoading}

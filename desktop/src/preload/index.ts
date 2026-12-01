@@ -149,6 +149,8 @@ const extensionsAPI = {
         ipcRenderer.invoke('extensions:search', query),
     install: (extensionId: string) =>
         ipcRenderer.invoke('extensions:install', extensionId),
+    installVsix: (params?: { vsixPath?: string; vsixUrl?: string }) =>
+        ipcRenderer.invoke('extensions:installVsix', params),
     uninstall: (extensionId: string) =>
         ipcRenderer.invoke('extensions:uninstall', extensionId),
     toggle: (params: { extensionId: string; enabled: boolean }) =>
@@ -391,7 +393,10 @@ const artifactsAPI = {
 // Phase E: Security Policy, OS Keyring Vault & Immutable Audit API
 const securityAPI = {
     getPolicy: () => ipcRenderer.invoke('security:getPolicy'),
+    getManagedPolicy: () => ipcRenderer.invoke('security:getManagedPolicy'),
     savePolicy: (patch: Record<string, any>) => ipcRenderer.invoke('security:savePolicy', patch),
+    evaluateSso: (claim: { email?: string; issuer?: string; audience?: string; issuedAtMs?: number }) =>
+        ipcRenderer.invoke('security:evaluateSso', claim),
     isWorkspaceTrusted: (workspaceRoot?: string | null) =>
         ipcRenderer.invoke('security:isWorkspaceTrusted', workspaceRoot),
     setWorkspaceTrusted: (params: { workspaceRoot: string; trusted: boolean }) =>
@@ -406,6 +411,10 @@ const securityAPI = {
         ipcRenderer.invoke('security:allowBrowserHost', hostOrUrl),
     listAudit: (limit?: number) => ipcRenderer.invoke('security:listAudit', limit),
     verifyAudit: () => ipcRenderer.invoke('security:verifyAudit'),
+    exportAudit: (params?: { format?: 'json' | 'ndjson' | 'csv'; saveViaDialog?: boolean; targetPath?: string; limit?: number }) =>
+        ipcRenderer.invoke('security:exportAudit', params),
+    applyRetention: (params?: { dryRun?: boolean }) =>
+        ipcRenderer.invoke('security:applyRetention', params),
     appendAudit: (input: Record<string, any>) => ipcRenderer.invoke('security:appendAudit', input),
     vaultStatus: () => ipcRenderer.invoke('security:vaultStatus'),
     setSecret: (params: { key: string; value: string }) => ipcRenderer.invoke('security:setSecret', params),
