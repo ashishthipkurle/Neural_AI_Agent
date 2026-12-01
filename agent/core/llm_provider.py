@@ -1,14 +1,21 @@
 """
-Unified LLM Provider — multi-model factory for Claude Code coding hooks & LangGraph nodes.
+Unified LLM Provider — universal multi-model factory & runtime invoker.
 
-Supports Ollama (local & Ollama Cloud tags), Anthropic Claude, OpenAI / OpenAI-compatible
-endpoints, and Google Gemini via a single model-agnostic resolution API.
+Supports:
+- Local runners: Ollama (local & :cloud tags), LM Studio / llama.cpp / vLLM / SGLang (/v1),
+  Hugging Face Local (Transformers + PyTorch), and Local GGUF files (llama-cpp-python)
+- Cloud APIs: Hugging Face Inference Router/API, OpenAI, Anthropic Claude, Google Gemini,
+  OpenRouter, DeepSeek, Groq, plus arbitrary user-defined custom providers
 """
 
 from __future__ import annotations
 
+import asyncio as _asyncio
+import base64 as _base64
 import logging
 import os
+import re as _re
+import time as _time
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -39,6 +46,7 @@ _VISION_MODEL_TOKENS = (
     "-vl",
     "vl:",
     "qwen2.5vl",
+    "qwen2.5-vl",
     "qwen3-vl",
     "minicpm-v",
     "moondream",
@@ -48,17 +56,292 @@ _VISION_MODEL_TOKENS = (
     "kimi-k2",
 )
 
+_DEFAULT_OPENAI_URLS: Dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "huggingface_api": "https://router.huggingface.co/v1",
+}
+
+_ENV_API_KEYS: Dict[str, Tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "huggingface_api": ("HF_TOKEN", "HUGGINGFACEHUB_API_TOKEN"),
+}
+
+_LOCAL_HF_PIPELINE_CACHE: Dict[str, Tuple[Any, Any]] = {}
+_LLAMACPP_CACHE: Dict[str, Any] = {}
+
+
+class _LocalAdapterChatModel:
+    """Minimal LangChain-compatible chat model adapter for local Transformers / GGUF runners."""
+
+    def __init__(self, driver: str, model_id: str, base_url: str = "", api_key: str = "", temperature: float = 0.2, max_tokens: int = 2048):
+        self.driver = driver
+        self.model = model_id
+        self.base_url = base_url
+        self.api_key = api_key
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+
+    def invoke(self, messages: Any, **_kwargs: Any) -> Any:
+        from langchain_core.messages import AIMessage
+
+        prompt_msgs = _normalize_lc_messages(messages)
+        if self.driver == "huggingface_local":
+            text = _run_huggingface_local(
+                model_id=self.model,
+                messages=prompt_msgs,
+                device_pref=self.base_url or "auto",
+                token=self.api_key or None,
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+            )
+        elif self.driver == "llamacpp":
+            text = _run_llamacpp_local(
+                model_path=self.base_url or self.model,
+                messages=prompt_msgs,
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+            )
+        else:
+            raise ValueError(f"Unsupported local adapter driver: {self.driver}")
+        return AIMessage(content=text)
+
+    async def ainvoke(self, messages: Any, **kwargs: Any) -> Any:
+        return await _asyncio.to_thread(self.invoke, messages, **kwargs)
+
+
+def _normalize_lc_messages(messages: Any) -> List[Dict[str, str]]:
+    """Convert LangChain BaseMessage list or dict list or string into role/content dicts."""
+    if isinstance(messages, str):
+        return [{"role": "user", "content": messages}]
+    out: List[Dict[str, str]] = []
+    for msg in messages or []:
+        if isinstance(msg, dict):
+            role = str(msg.get("role") or "user")
+            content = msg.get("content")
+        else:
+            msg_type = getattr(msg, "type", "") or msg.__class__.__name__.lower()
+            if "system" in msg_type:
+                role = "system"
+            elif "ai" in msg_type or "assistant" in msg_type:
+                role = "assistant"
+            else:
+                role = "user"
+            content = getattr(msg, "content", "")
+        if isinstance(content, list):
+            parts = [str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            text = "\n".join(parts)
+        else:
+            text = str(content or "")
+        out.append({"role": role, "content": text})
+    return out
+
+
+def _format_messages_as_prompt(messages: List[Dict[str, Any]]) -> str:
+    """Format chat messages cleanly for plain-text local generators."""
+    chunks: List[str] = []
+    for m in messages:
+        role = str(m.get("role") or "user").capitalize()
+        content = m.get("content")
+        if isinstance(content, list):
+            content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+        chunks.append(f"{role}: {content}")
+    chunks.append("Assistant:")
+    return "\n\n".join(chunks)
+
+
+def _run_huggingface_local(
+    model_id: str,
+    messages: List[Dict[str, Any]],
+    device_pref: str = "auto",
+    token: Optional[str] = None,
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+) -> str:
+    """Execute text generation using locally installed Hugging Face Transformers + PyTorch."""
+    try:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "Local Hugging Face execution requires `transformers` and `torch` installed in this Python environment."
+        ) from exc
+
+    cache_key = f"{model_id}::{device_pref}"
+    if cache_key not in _LOCAL_HF_PIPELINE_CACHE:
+        tok_kwargs: Dict[str, Any] = {}
+        mdl_kwargs: Dict[str, Any] = {}
+        if token:
+            tok_kwargs["token"] = token
+            mdl_kwargs["token"] = token
+        tokenizer = AutoTokenizer.from_pretrained(model_id, **tok_kwargs)
+        has_cuda = torch.cuda.is_available()
+        if device_pref == "cpu":
+            mdl_kwargs["torch_dtype"] = torch.float32
+        elif device_pref == "cuda" or (device_pref == "auto" and has_cuda):
+            mdl_kwargs["torch_dtype"] = torch.float16
+            mdl_kwargs["device_map"] = "auto"
+        else:
+            mdl_kwargs["torch_dtype"] = torch.float32
+        model = AutoModelForCausalLM.from_pretrained(model_id, **mdl_kwargs)
+        if device_pref == "cuda" and "device_map" not in mdl_kwargs and has_cuda:
+            model = model.to("cuda")
+        _LOCAL_HF_PIPELINE_CACHE[cache_key] = (tokenizer, model)
+
+    tokenizer, model = _LOCAL_HF_PIPELINE_CACHE[cache_key]
+    clean_msgs = []
+    for m in messages:
+        c = m.get("content", "")
+        if isinstance(c, list):
+            c = "\n".join(str(p.get("text", "")) for p in c if isinstance(p, dict) and p.get("type") == "text")
+        clean_msgs.append({"role": m.get("role", "user"), "content": str(c)})
+
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        prompt_text = tokenizer.apply_chat_template(clean_msgs, tokenize=False, add_generation_prompt=True)
+    else:
+        prompt_text = _format_messages_as_prompt(clean_msgs)
+
+    inputs = tokenizer(prompt_text, return_tensors="pt")
+    target_device = next(model.parameters()).device
+    inputs = {k: v.to(target_device) for k, v in inputs.items()}
+    gen_kwargs: Dict[str, Any] = {
+        "max_new_tokens": max(32, int(max_tokens)),
+        "pad_token_id": tokenizer.eos_token_id,
+    }
+    if temperature and temperature > 0:
+        gen_kwargs["do_sample"] = True
+        gen_kwargs["temperature"] = float(temperature)
+    else:
+        gen_kwargs["do_sample"] = False
+
+    with torch.no_grad():
+        output_ids = model.generate(**inputs, **gen_kwargs)
+    prompt_len = inputs["input_ids"].shape[1]
+    generated_ids = output_ids[0][prompt_len:]
+    return tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
+
+
+def _run_llamacpp_local(
+    model_path: str,
+    messages: List[Dict[str, Any]],
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+) -> str:
+    """Execute a local `.gguf` file using llama-cpp-python when installed."""
+    if not model_path or not os.path.exists(model_path):
+        raise ValueError(f"GGUF model file not found: '{model_path}'. Set a valid .gguf path or use LM Studio / Ollama / llama.cpp server.")
+    try:
+        from llama_cpp import Llama
+    except ImportError as exc:
+        raise RuntimeError(
+            "`llama-cpp-python` is not installed in this Python environment. "
+            "Either install `llama-cpp-python`, or run `llama-server` / LM Studio / Ollama and configure its /v1 URL."
+        ) from exc
+
+    if model_path not in _LLAMACPP_CACHE:
+        _LLAMACPP_CACHE[model_path] = Llama(model_path=model_path, n_ctx=4096, n_gpu_layers=-1, verbose=False)
+    llm = _LLAMACPP_CACHE[model_path]
+    clean_msgs = []
+    for m in messages:
+        c = m.get("content", "")
+        if isinstance(c, list):
+            c = "\n".join(str(p.get("text", "")) for p in c if isinstance(p, dict) and p.get("type") == "text")
+        clean_msgs.append({"role": m.get("role", "user"), "content": str(c)})
+    if hasattr(llm, "create_chat_completion"):
+        res = llm.create_chat_completion(messages=clean_msgs, temperature=float(temperature), max_tokens=int(max_tokens))
+        return str(res["choices"][0]["message"]["content"] or "").strip()
+    out = llm(_format_messages_as_prompt(clean_msgs), max_tokens=int(max_tokens), temperature=float(temperature))
+    return str(out["choices"][0]["text"] or "").strip()
+
+
+def _get_provider_entries(config: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return configured provider dictionaries from `config['llm']['providers']`."""
+    llm_cfg = (config or {}).get("llm", {}) or {}
+    provs = llm_cfg.get("providers")
+    if isinstance(provs, list):
+        return [p for p in provs if isinstance(p, dict) and p.get("id")]
+    return []
+
+
+def _find_provider_entry(config: Optional[Dict[str, Any]], provider_id: str) -> Optional[Dict[str, Any]]:
+    """Find a configured provider entry matching `provider_id` (case-insensitive)."""
+    pid_low = (provider_id or "").strip().lower()
+    if not pid_low:
+        return None
+    for p in _get_provider_entries(config):
+        if str(p.get("id", "")).strip().lower() == pid_low:
+            return p
+    return None
+
+
+def _normalize_v1_url(raw_url: str, fallback: str = "") -> str:
+    clean = (raw_url or fallback or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    if _re.search(r"/v\d+$", clean, _re.IGNORECASE):
+        return clean
+    return f"{clean}/v1"
+
 
 def is_vision_capable_model(provider: str, model_name: str) -> bool:
     """Return True if the provider/model can accept multimodal image inputs natively."""
     low = (model_name or "").lower()
-    if provider == "anthropic":
+    prov = (provider or "").lower()
+    if prov == "anthropic":
         return "claude-3" in low or "claude-sonnet-4" in low or "claude-opus-4" in low or "claude-4" in low
-    if provider == "openai":
+    if prov == "openai":
         return any(tok in low for tok in ("gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "o1", "o3", "o4", "vision")) and "mini" not in low.replace("gpt-4o-mini", "")
-    if provider == "gemini":
+    if prov in ("gemini", "google"):
         return "gemini" in low
     return any(tok in low for tok in _VISION_MODEL_TOKENS)
+
+
+def _strip_known_prefix(raw: str, providers: List[Dict[str, Any]]) -> Tuple[Optional[str], str]:
+    """Parse `<provider_id>:<model>` or `<provider_id>/<model>` when prefix names a known provider/driver."""
+    known_drivers = {
+        "anthropic",
+        "openai",
+        "gemini",
+        "google",
+        "ollama",
+        "openrouter",
+        "groq",
+        "deepseek",
+        "huggingface_api",
+        "huggingface_local",
+        "huggingface",
+        "hf",
+        "local_custom",
+        "custom",
+        "lm_studio",
+        "llamacpp",
+        "llamacpp_local",
+        "openai_compatible",
+    }
+    prov_ids = {str(p.get("id", "")).strip().lower(): str(p.get("id", "")).strip() for p in providers}
+
+    for sep in (":", "/"):
+        if sep in raw:
+            prefix, rest = raw.split(sep, 1)
+            plow = prefix.strip().lower()
+            # Keep Ollama repo tags like qwen2.5:1.5b or openrouter org/model intact if prefix isn't a provider ID
+            if plow in prov_ids or plow in known_drivers:
+                mapped = prov_ids.get(plow, plow)
+                if mapped == "google":
+                    mapped = "gemini"
+                elif mapped in ("huggingface", "hf"):
+                    mapped = "huggingface_api"
+                elif mapped in ("local_custom", "custom"):
+                    mapped = "lm_studio" if "lm_studio" in prov_ids else "openai_compatible"
+                return mapped, rest.strip()
+    return None, raw
 
 
 def infer_provider_and_model(
@@ -66,8 +349,10 @@ def infer_provider_and_model(
     config: Optional[Dict[str, Any]] = None,
     provider_override: Optional[str] = None,
 ) -> Tuple[str, str]:
-    """Infer `(provider, clean_model_name)` from model identifier or config."""
+    """Infer `(provider_or_driver, clean_model_name)` from model identifier, configured providers, or config."""
     llm_cfg = (config or {}).get("llm", {}) or {}
+    providers = _get_provider_entries(config)
+
     raw = (model_name or "").strip()
     if not raw or raw.lower() == "auto":
         raw = (
@@ -76,46 +361,251 @@ def infer_provider_and_model(
             or "deepseek-coder:6.7b"
         )
 
-    if provider_override and provider_override.strip().lower() not in ("", "auto"):
-        return provider_override.strip().lower(), raw
+    if provider_override and provider_override.strip().lower() not in ("", "auto", "inherit"):
+        p_ov = provider_override.strip()
+        pref_prov, stripped = _strip_known_prefix(raw, providers)
+        p_low = p_ov.lower()
+        if p_low == "google":
+            p_ov = "gemini"
+        elif p_low in ("huggingface", "hf"):
+            p_ov = "huggingface_api"
+        return p_ov, stripped if pref_prov else raw
+
+    prefixed_prov, stripped_model = _strip_known_prefix(raw, providers)
+    if prefixed_prov:
+        return prefixed_prov, stripped_model
 
     low = raw.lower()
-    for prefix in ("anthropic:", "openai:", "gemini:", "google:", "ollama:", "openrouter:", "groq:", "deepseek:"):
-        if low.startswith(prefix):
-            prov = prefix[:-1]
-            if prov == "google":
-                prov = "gemini"
-            return prov, raw[len(prefix):].strip()
-
-    # Explicit Ollama cloud tags like gpt-oss:20b-cloud, glm-5:cloud, minimax-m2:cloud stay on Ollama
-    if low.endswith(":cloud") or "-cloud" in low or ":" in low:
+    # Explicit Ollama cloud tags like gpt-oss:20b-cloud, glm-5:cloud, minimax-m2:cloud or local repo:tag stay Ollama
+    if low.endswith(":cloud") or "-cloud" in low:
         return "ollama", raw
 
-    if low.startswith("claude") and (os.environ.get("ANTHROPIC_API_KEY") or llm_cfg.get("anthropic_api_key")):
+    # Match against explicitly listed models inside enabled user/custom providers first
+    for p in providers:
+        if not p.get("enabled", True):
+            continue
+        p_models = [str(m).strip() for m in (p.get("models") or [])]
+        if raw in p_models or any(pm.lower() == low for pm in p_models):
+            return str(p["id"]), raw
+
+    if ":" in low and "/" not in low:
+        return "ollama", raw
+
+    if low.startswith("claude") and (
+        os.environ.get("ANTHROPIC_API_KEY")
+        or llm_cfg.get("anthropic_api_key")
+        or (_find_provider_entry(config, "anthropic") or {}).get("apiKey")
+    ):
         return "anthropic", raw
-    if (low.startswith(("gpt-4", "gpt-5", "gpt-3.5", "o1", "o3", "o4"))) and (
-        os.environ.get("OPENAI_API_KEY") or llm_cfg.get("openai_api_key")
+    if low.startswith(("gpt-4", "gpt-5", "gpt-3.5", "o1", "o3", "o4")) and (
+        os.environ.get("OPENAI_API_KEY")
+        or llm_cfg.get("openai_api_key")
+        or (_find_provider_entry(config, "openai") or {}).get("apiKey")
     ):
         return "openai", raw
     if low.startswith("gemini") and (
-        os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or llm_cfg.get("gemini_api_key")
+        os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("GOOGLE_API_KEY")
+        or llm_cfg.get("gemini_api_key")
+        or (_find_provider_entry(config, "gemini") or {}).get("apiKey")
     ):
         return "gemini", raw
 
-    cfg_provider = (llm_cfg.get("provider") or "ollama").strip().lower()
-    if cfg_provider in ("anthropic", "openai", "gemini", "openai_compatible") and not low.startswith(("phi", "qwen", "llama", "deepseek-coder", "codellama", "mistral", "llava")):
+    # HuggingFace repo ID heuristic (`org/model`) when HF API or local is enabled
+    if "/" in raw and not low.startswith(("anthropic/", "openai/", "google/", "openrouter/")):
+        hf_api_p = _find_provider_entry(config, "huggingface_api")
+        if hf_api_p and hf_api_p.get("enabled") and (hf_api_p.get("apiKey") or llm_cfg.get("huggingface_api_key")):
+            return "huggingface_api", raw
+        hf_local_p = _find_provider_entry(config, "huggingface_local")
+        if hf_local_p and hf_local_p.get("enabled"):
+            return "huggingface_local", raw
+
+    cfg_provider = (llm_cfg.get("provider_id") or llm_cfg.get("provider") or "ollama").strip()
+    cfg_entry = _find_provider_entry(config, cfg_provider)
+    cfg_driver = str(cfg_entry.get("driver") if cfg_entry else cfg_provider).lower()
+    if cfg_driver != "ollama" and not (":" in low and "/" not in low):
         return cfg_provider, raw
 
     return "ollama", raw
 
 
-def _model_capabilities(provider: str, model_name: str) -> Dict[str, Any]:
-    """Compute context limits, vision support, and native tool-calling capability heuristics."""
-    low = model_name.lower()
-    is_small_local = provider == "ollama" and any(
-        tok in low for tok in ("1.5b", "0.5b", "1.3b", "3b", "3.8b", "phi3", "phi-3", ":mini", "tiny")
+def resolve_provider_connection(
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    model_name: Optional[str] = None,
+    role: Optional[str] = None,
+    provider_override: Optional[str] = None,
+    api_key_override: Optional[str] = None,
+    base_url_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve complete provider connection metadata `(provider_id, driver, model_name, api_key, base_url)`."""
+    cfg = config or {}
+    llm_cfg = cfg.get("llm", {}) or {}
+    roles = llm_cfg.get("roles") or {}
+
+    chosen_model = (model_name or "").strip()
+    chosen_provider = (provider_override or "").strip()
+
+    if role and isinstance(roles, dict):
+        role_cfg = roles.get(role)
+        if isinstance(role_cfg, dict):
+            rp = str(role_cfg.get("providerId") or "").strip()
+            rm = str(role_cfg.get("model") or "").strip()
+            if rp.lower() == "inherit" or (not rm and rp.lower() != "auto" and role != "general"):
+                gen_cfg = roles.get("general") or {}
+                eff_rp = str(gen_cfg.get("providerId") or llm_cfg.get("provider_id") or llm_cfg.get("provider") or "ollama").strip()
+                eff_rm = str(gen_cfg.get("model") or llm_cfg.get("model_name") or "qwen2.5:1.5b").strip()
+            else:
+                eff_rp = rp
+                eff_rm = rm
+
+            wants_role_default = (not chosen_model) or chosen_model.lower() in ("auto", "inherit")
+            matches_role_model = bool(eff_rm and chosen_model and chosen_model.strip() == eff_rm.strip())
+            if wants_role_default and eff_rm and eff_rm.lower() != "auto":
+                chosen_model = eff_rm
+            if not chosen_provider and eff_rp and eff_rp.lower() not in ("auto", "inherit"):
+                if wants_role_default or matches_role_model:
+                    chosen_provider = eff_rp
+
+    if not chosen_model:
+        if role == "vision":
+            chosen_model = str(llm_cfg.get("vision_model") or llm_cfg.get("model_name") or "llava:latest")
+        elif role == "coding":
+            chosen_model = str(llm_cfg.get("coding_model") or llm_cfg.get("model_name") or "deepseek-coder:6.7b")
+        else:
+            chosen_model = str(llm_cfg.get("model_name") or "qwen2.5:1.5b")
+
+    prov_or_driver, resolved_model = infer_provider_and_model(
+        chosen_model,
+        cfg,
+        provider_override=chosen_provider or None,
     )
-    if provider == "ollama":
+
+    entry = _find_provider_entry(cfg, prov_or_driver)
+    if entry is None and prov_or_driver in ("openai_compatible", "local_custom", "custom"):
+        entry = _find_provider_entry(cfg, "lm_studio")
+
+    driver = str(entry.get("driver") if entry else prov_or_driver).strip().lower()
+    if driver == "google":
+        driver = "gemini"
+    if driver in ("huggingface", "hf"):
+        driver = "huggingface_api"
+
+    provider_id = str(entry.get("id") if entry else prov_or_driver).strip()
+
+    # Resolve API key
+    api_key = (api_key_override or "").strip()
+    entry_enabled = True if entry is None else bool(entry.get("enabled", True))
+    if not api_key and entry and entry_enabled:
+        api_key = str(entry.get("apiKey") or "").strip()
+    if not api_key and entry_enabled:
+        if driver == "anthropic":
+            api_key = str(llm_cfg.get("anthropic_api_key") or "")
+        elif driver == "openai":
+            api_key = str(
+                llm_cfg.get("openai_api_key")
+                or (llm_cfg.get("api_key") if str(llm_cfg.get("provider") or "").lower() == "openai" else "")
+                or ""
+            )
+        elif driver in ("openrouter", "deepseek", "groq", "huggingface_api"):
+            api_key = str(llm_cfg.get(f"{driver}_api_key") or "")
+        elif driver == "gemini":
+            api_key = str(llm_cfg.get("gemini_api_key") or "")
+        elif driver == "openai_compatible":
+            api_key = str(llm_cfg.get("custom_server_key") or "")
+    if not api_key and entry_enabled:
+        for env_name in _ENV_API_KEYS.get(driver, ()):
+            env_val = os.environ.get(env_name, "").strip()
+            if env_val:
+                api_key = env_val
+                break
+    if driver == "ollama" and api_key == "ollama":
+        api_key = ""
+
+    # Resolve Base URL / local path
+    base_url = (base_url_override or "").strip()
+    if not base_url and entry:
+        base_url = str(entry.get("baseUrl") or "").strip()
+    if not base_url:
+        if driver == "ollama":
+            base_url = str(llm_cfg.get("ollama_url") or "http://127.0.0.1:11434")
+        elif driver == "openai_compatible":
+            base_url = str(llm_cfg.get("custom_server_url") or llm_cfg.get("base_url") or "")
+        elif driver in _DEFAULT_OPENAI_URLS:
+            base_url = _DEFAULT_OPENAI_URLS[driver]
+
+    is_local = (
+        str(entry.get("kind", "")).lower() == "local"
+        if entry and entry.get("kind")
+        else driver in ("ollama", "huggingface_local", "llamacpp")
+        or ("127.0.0.1" in base_url or "localhost" in base_url)
+    )
+
+    return {
+        "provider_id": provider_id,
+        "driver": driver,
+        "model_name": resolved_model,
+        "api_key": api_key,
+        "base_url": base_url,
+        "is_local": is_local,
+        "display_name": str(entry.get("name") if entry else provider_id),
+    }
+
+
+def is_thinking_capable_model(provider: str, model_name: str) -> bool:
+    """Return True if the model supports explicit chain-of-thought / thinking reasoning."""
+    low = (model_name or "").lower()
+    if provider == "anthropic":
+        return any(tok in low for tok in ("claude-3-7", "claude-3.7", "claude-sonnet-4", "claude-opus-4", "claude-4"))
+    if provider == "openai":
+        return any(tok in low for tok in ("o1", "o3", "o4", "gpt-5"))
+    if provider in ("gemini", "google"):
+        return "gemini-2.5" in low or "gemini-3" in low or "thinking" in low
+    return any(
+        tok in low
+        for tok in (
+            "deepseek-r1",
+            "deepseek-reasoner",
+            "qwq",
+            "qwen3",
+            "gpt-oss",
+            "kimi-k2",
+            "glm-5",
+            "minimax-m2",
+            "cogito",
+            "magistral",
+            "thinking",
+        )
+    )
+
+
+def _infer_param_label(model_name: str, param_size: str = "") -> Optional[str]:
+    """Return clean parameter badge (e.g. '3.8B', '480B', '230B MoE') from Ollama details or model ID."""
+    clean = (param_size or "").strip().upper()
+    if clean:
+        return clean
+    low = (model_name or "").lower()
+    if "minimax-m2" in low:
+        return "230B MoE"
+    if "phi3:mini" in low or "phi-3-mini" in low:
+        return "3.8B"
+    if "deepseek-coder:6.7b" in low:
+        return "6.7B"
+    m = _re.search(r"(\d+(?:\.\d+)?[bm])(?=$|[^a-z0-9])", low)
+    if m:
+        return m.group(1).upper()
+    return None
+
+
+def _model_capabilities(provider: str, model_name: str, *, is_local: Optional[bool] = None) -> Dict[str, Any]:
+    """Compute context limits, vision, thinking, and native tool-calling capability heuristics."""
+    low = model_name.lower()
+    prov_low = (provider or "").lower()
+    is_small_local = (
+        (prov_low in ("ollama", "huggingface_local", "llamacpp") or bool(is_local))
+        and any(tok in low for tok in ("1.5b", "0.5b", "1.3b", "3b", "3.8b", "phi3", "phi-3", ":mini", "tiny"))
+    )
+    if prov_low == "ollama":
         if is_small_local:
             num_ctx, num_predict = 6144, 3072
         elif any(tok in low for tok in ("6.7b", "7b", "8b", "14b")):
@@ -143,16 +633,22 @@ def _model_capabilities(provider: str, model_name: str) -> Dict[str, Any]:
                 )
             )
         )
+    elif prov_low in ("huggingface_local", "llamacpp"):
+        num_ctx, num_predict = 4096, 2048
+        supports_native_tools = False
     else:
         num_ctx, num_predict = 32768, 8192
-        supports_native_tools = True
+        supports_native_tools = prov_low not in ("huggingface_api",) or any(
+            tok in low for tok in ("qwen", "llama-3.1", "llama-3.3", "mistral", "deepseek")
+        )
 
     return {
-        "provider": provider,
+        "provider": prov_low,
         "model_name": model_name,
         "is_small_local": is_small_local,
         "supports_native_tools": supports_native_tools,
-        "supports_vision": is_vision_capable_model(provider, model_name),
+        "supports_vision": is_vision_capable_model(prov_low, model_name),
+        "supports_thinking": is_thinking_capable_model(prov_low, model_name),
         "num_ctx": num_ctx,
         "num_predict": num_predict,
     }
@@ -167,54 +663,55 @@ def resolve_coding_llm(
     provider_override: Optional[str] = None,
     api_key_override: Optional[str] = None,
     base_url_override: Optional[str] = None,
+    role: Optional[str] = None,
 ) -> Tuple[Any, Any, Dict[str, Any]]:
     """Build `(raw_llm, bound_llm_or_raw, meta)` for any supported LLM provider & model."""
-    cfg = config or {}
-    llm_cfg = cfg.get("llm", {}) or {}
-    provider, resolved_model = infer_provider_and_model(
-        model_name or llm_cfg.get("model_name"),
-        cfg,
+    conn = resolve_provider_connection(
+        config,
+        model_name=model_name,
+        role=role,
         provider_override=provider_override,
+        api_key_override=api_key_override,
+        base_url_override=base_url_override,
     )
-    meta = _model_capabilities(provider, resolved_model)
+    driver = conn["driver"]
+    resolved_model = conn["model_name"]
+    api_key = conn["api_key"]
+    base_url = conn["base_url"]
+    meta = _model_capabilities(driver, resolved_model, is_local=conn["is_local"])
+    meta["provider_id"] = conn["provider_id"]
 
     raw_llm: Any = None
-    if provider == "anthropic":
+    if driver == "anthropic":
         from langchain_anthropic import ChatAnthropic
 
-        api_key = api_key_override or llm_cfg.get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY", "")
         if not api_key:
-            raise ValueError("ANTHROPIC_API_KEY is required for Claude models.")
-        raw_llm = ChatAnthropic(
-            model=resolved_model,
-            api_key=api_key,
-            temperature=temperature,
-            max_tokens=meta["num_predict"],
-            timeout=300,
-        )
-    elif provider in ("openai", "openai_compatible", "openrouter", "groq", "deepseek"):
+            raise ValueError("Anthropic API key is required for Claude models (configure it in Settings).")
+        kw: Dict[str, Any] = {
+            "model": resolved_model,
+            "api_key": api_key,
+            "temperature": temperature,
+            "max_tokens": meta["num_predict"],
+            "timeout": 300,
+        }
+        if base_url and base_url.rstrip("/") != "https://api.anthropic.com":
+            kw["base_url"] = base_url.rstrip("/")
+        raw_llm = ChatAnthropic(**kw)
+    elif driver in ("openai", "openai_compatible", "openrouter", "groq", "deepseek", "huggingface_api"):
         from langchain_openai import ChatOpenAI
 
-        default_urls = {
-            "openrouter": "https://openrouter.ai/api/v1",
-            "groq": "https://api.groq.com/openai/v1",
-            "deepseek": "https://api.deepseek.com/v1",
-        }
-        env_keys = {
-            "openrouter": "OPENROUTER_API_KEY",
-            "groq": "GROQ_API_KEY",
-            "deepseek": "DEEPSEEK_API_KEY",
-        }
-        api_key = (
-            api_key_override
-            or llm_cfg.get(f"{provider}_api_key")
-            or llm_cfg.get("openai_api_key")
-            or llm_cfg.get("api_key")
-            or os.environ.get(env_keys.get(provider, "OPENAI_API_KEY"), "")
-        )
-        base_url = base_url_override or llm_cfg.get("base_url") or default_urls.get(provider)
-        if not api_key and not base_url:
-            raise ValueError(f"API key is required for provider '{provider}'.")
+        effective_url = base_url or _DEFAULT_OPENAI_URLS.get(driver, "")
+        if driver == "openai_compatible" and effective_url:
+            effective_url = _normalize_v1_url(effective_url)
+        elif driver == "huggingface_api":
+            effective_url = _normalize_v1_url(effective_url or "https://router.huggingface.co/v1")
+
+        if not api_key and driver != "openai_compatible":
+            label = "Hugging Face API token" if driver == "huggingface_api" else f"API key for '{conn['display_name']}'"
+            raise ValueError(f"{label} is required (configure it in Settings).")
+        if driver == "openai_compatible" and not effective_url:
+            raise ValueError(f"Base URL is required for custom provider '{conn['display_name']}'.")
+
         kwargs: Dict[str, Any] = {
             "model": resolved_model,
             "api_key": api_key or "not-needed",
@@ -222,32 +719,34 @@ def resolve_coding_llm(
             "max_tokens": meta["num_predict"],
             "timeout": 300,
         }
-        if base_url:
-            kwargs["base_url"] = base_url
+        if effective_url:
+            kwargs["base_url"] = effective_url
         raw_llm = ChatOpenAI(**kwargs)
-    elif provider == "gemini":
+    elif driver == "gemini":
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        api_key = (
-            api_key_override
-            or llm_cfg.get("gemini_api_key")
-            or os.environ.get("GEMINI_API_KEY")
-            or os.environ.get("GOOGLE_API_KEY")
-            or ""
-        )
         if not api_key:
-            raise ValueError("GEMINI_API_KEY or GOOGLE_API_KEY is required for Gemini models.")
+            raise ValueError("Google Gemini API key is required (configure it in Settings).")
         raw_llm = ChatGoogleGenerativeAI(
             model=resolved_model,
             google_api_key=api_key,
             temperature=temperature,
             max_output_tokens=meta["num_predict"],
         )
+    elif driver in ("huggingface_local", "llamacpp"):
+        raw_llm = _LocalAdapterChatModel(
+            driver=driver,
+            model_id=resolved_model,
+            base_url=base_url,
+            api_key=api_key,
+            temperature=temperature,
+            max_tokens=meta["num_predict"],
+        )
     else:
-        base_url = base_url_override or llm_cfg.get("ollama_url", "http://localhost:11434")
+        eff_ollama = (base_url or "http://127.0.0.1:11434").rstrip("/")
         raw_llm = ChatOllama(
             model=resolved_model,
-            base_url=base_url,
+            base_url=eff_ollama,
             temperature=temperature,
             timeout=300,
             num_predict=meta["num_predict"],
@@ -255,24 +754,178 @@ def resolve_coding_llm(
         )
 
     bound_llm = raw_llm
-    if tools and meta["supports_native_tools"]:
+    if tools and meta["supports_native_tools"] and hasattr(raw_llm, "bind_tools"):
         try:
             bound_llm = raw_llm.bind_tools(tools)
         except Exception as exc:
-            logger.warning(f"bind_tools failed for {provider}/{resolved_model} ({exc}) — falling back to prompt protocol")
+            logger.warning(f"bind_tools failed for {driver}/{resolved_model} ({exc}) — falling back to prompt protocol")
             meta["supports_native_tools"] = False
             bound_llm = raw_llm
 
     logger.info(
-        f"Resolved coding LLM: provider={provider} model={resolved_model} "
+        f"Resolved LLM: provider={conn['provider_id']} ({driver}) model={resolved_model} "
         f"native_tools={meta['supports_native_tools']} small_local={meta['is_small_local']}"
     )
     return raw_llm, bound_llm, meta
 
 
-import asyncio as _asyncio
-import re as _re
-import time as _time
+def _image_to_data_url(img: str) -> str:
+    """Normalize a base64 payload, data URI, or file path into a `data:image/...;base64,...` URL."""
+    raw = (img or "").strip()
+    if raw.startswith("data:"):
+        return raw
+    if os.path.isfile(raw):
+        ext = os.path.splitext(raw)[1].lower().lstrip(".") or "png"
+        if ext == "jpg":
+            ext = "jpeg"
+        with open(raw, "rb") as f:
+            b64 = _base64.b64encode(f.read()).decode("utf-8")
+        return f"data:image/{ext};base64,{b64}"
+    return f"data:image/png;base64,{raw}"
+
+
+def _image_to_base64(img: str) -> str:
+    raw = (img or "").strip()
+    if raw.startswith("data:") and "," in raw:
+        return raw.split(",", 1)[1]
+    if os.path.isfile(raw):
+        with open(raw, "rb") as f:
+            return _base64.b64encode(f.read()).decode("utf-8")
+    return raw
+
+
+def invoke_llm_chat(
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    system_prompt: str = "",
+    user_input: str = "",
+    messages: Optional[List[Dict[str, Any]]] = None,
+    images: Optional[List[str]] = None,
+    role: str = "general",
+    model_override: Optional[str] = None,
+    provider_override: Optional[str] = None,
+    api_key_override: Optional[str] = None,
+    base_url_override: Optional[str] = None,
+    temperature: float = 0.4,
+    max_tokens: int = 1024,
+    timeout: int = 120,
+    json_mode: bool = False,
+) -> Dict[str, Any]:
+    """
+    Execute a synchronous chat completion across ANY configured local or cloud provider.
+
+    Returns `{ "text": str, "provider": str, "model": str, "tps": float }`.
+    """
+    conn = resolve_provider_connection(
+        config,
+        model_name=model_override,
+        role=role,
+        provider_override=provider_override,
+        api_key_override=api_key_override,
+        base_url_override=base_url_override,
+    )
+    driver = conn["driver"]
+    model_name = conn["model_name"]
+    base_url = conn["base_url"]
+    api_key = conn["api_key"]
+
+    norm_msgs: List[Dict[str, Any]] = []
+    if messages:
+        norm_msgs = list(messages)
+    else:
+        if system_prompt:
+            norm_msgs.append({"role": "system", "content": system_prompt})
+        norm_msgs.append({"role": "user", "content": user_input})
+
+    # Native Ollama path supports num_ctx caps, TPS metrics, images, and RAM-limit retry cleanly
+    if driver == "ollama":
+        import requests
+
+        ollama_url = (base_url or "http://127.0.0.1:11434").rstrip("/")
+        api_msgs = []
+        for idx, m in enumerate(norm_msgs):
+            entry: Dict[str, Any] = {"role": m.get("role", "user"), "content": str(m.get("content", ""))}
+            if images and idx == len(norm_msgs) - 1 and entry["role"] == "user":
+                entry["images"] = [_image_to_base64(im) for im in images if im]
+            api_msgs.append(entry)
+
+        payload: Dict[str, Any] = {
+            "model": model_name,
+            "messages": api_msgs,
+            "stream": False,
+            "options": {
+                "num_ctx": 4096 if not images else 2048,
+                "temperature": temperature,
+                "num_predict": max_tokens,
+            },
+        }
+        if json_mode:
+            payload["format"] = "json"
+
+        resp = requests.post(f"{ollama_url}/api/chat", json=payload, timeout=timeout)
+        if resp.status_code != 200 and "requires more system memory" in resp.text.lower() and model_name != "qwen2.5:1.5b":
+            logger.warning(f"Ollama RAM limit hit for '{model_name}', retrying with 'qwen2.5:1.5b'...")
+            payload["model"] = "qwen2.5:1.5b"
+            payload["options"]["num_ctx"] = 2048
+            resp = requests.post(f"{ollama_url}/api/chat", json=payload, timeout=timeout)
+
+        if resp.status_code != 200:
+            raise RuntimeError(f"Ollama returned HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+        txt = str(data.get("message", {}).get("content", "") or "").strip()
+        eval_count = data.get("eval_count", 0) or 0
+        eval_dur = data.get("eval_duration", 0) or 0
+        tps = (eval_count / (eval_dur / 1e9)) if eval_dur > 0 else 0.0
+        return {"text": txt, "provider": conn["provider_id"], "model": payload["model"], "tps": tps}
+
+    # All other local & cloud providers route through LangChain ChatModel cleanly
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+    raw_llm, _, _ = resolve_coding_llm(
+        config,
+        model_name=model_name,
+        temperature=temperature,
+        provider_override=conn["provider_id"],
+        api_key_override=api_key,
+        base_url_override=base_url,
+    )
+
+    lc_msgs: List[Any] = []
+    for idx, m in enumerate(norm_msgs):
+        r = str(m.get("role") or "user").lower()
+        c = str(m.get("content") or "")
+        if r == "system":
+            lc_msgs.append(SystemMessage(content=c))
+        elif r == "assistant":
+            lc_msgs.append(AIMessage(content=c))
+        else:
+            if images and idx == len(norm_msgs) - 1:
+                blocks: List[Dict[str, Any]] = [{"type": "text", "text": c}]
+                for im in images:
+                    if im:
+                        blocks.append({"type": "image_url", "image_url": {"url": _image_to_data_url(im)}})
+                lc_msgs.append(HumanMessage(content=blocks))
+            else:
+                lc_msgs.append(HumanMessage(content=c))
+
+    t0 = _time.monotonic()
+    res = raw_llm.invoke(lc_msgs)
+    dt = max(0.01, _time.monotonic() - t0)
+    txt_out = getattr(res, "content", res)
+    if isinstance(txt_out, list):
+        txt_out = "\n".join(str(p.get("text", "")) for p in txt_out if isinstance(p, dict))
+    txt_str = str(txt_out or "").strip()
+    approx_tps = (len(txt_str.split()) * 1.3) / dt if txt_str else 0.0
+    return {"text": txt_str, "provider": conn["provider_id"], "model": model_name, "tps": approx_tps}
+
+
+async def ainvoke_llm_chat(
+    config: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Async wrapper around `invoke_llm_chat`."""
+    return await _asyncio.to_thread(invoke_llm_chat, config, **kwargs)
+
 
 _CLOUD_PROBE_TTL_SEC = 600.0
 _KNOWN_RETIRED_CLOUD_MODELS: Dict[str, Tuple[str, Optional[str]]] = {
@@ -365,175 +1018,434 @@ async def _probe_ollama_cloud_tag(
         return False, "unreachable", None
 
 
+async def _fetch_openai_v1_models(client: httpx.AsyncClient, base_url: str, api_key: str = "") -> List[str]:
+    """Query OpenAI-compatible `/models` endpoint cleanly (works for LM Studio, vLLM, OpenRouter, etc.)."""
+    eff_url = _normalize_v1_url(base_url)
+    if not eff_url:
+        return []
+    headers: Dict[str, str] = {}
+    if api_key and api_key not in ("local", "not-needed"):
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        resp = await client.get(f"{eff_url}/models", headers=headers, timeout=2.0)
+        if resp.status_code == 200:
+            data = resp.json()
+            items = data.get("data") if isinstance(data, dict) else data
+            if isinstance(items, list):
+                out: List[str] = []
+                for item in items:
+                    mid = str(item.get("id") or item.get("name") or "").strip() if isinstance(item, dict) else ""
+                    if mid:
+                        out.append(mid)
+                return out[:40]
+    except Exception:
+        pass
+    return []
+
+
+async def _discover_ollama_instance(
+    client: httpx.AsyncClient,
+    ollama_url: str,
+    provider_id: str,
+    *,
+    include_unavailable: bool,
+    seen: set[str],
+    ram_total_gb: float,
+    ram_avail_gb: float,
+) -> List[Dict[str, Any]]:
+    """Discover local and :cloud models on a specific Ollama server URL."""
+    discovered: List[Dict[str, Any]] = []
+    try:
+        resp = await client.get(f"{ollama_url.rstrip('/')}/api/tags")
+        if resp.status_code != 200:
+            return discovered
+        items = resp.json().get("models", []) or []
+        cloud_names = []
+        for item in items:
+            nm = (item.get("name") or "").strip()
+            low = nm.lower()
+            if nm and (low.endswith(":cloud") or "-cloud" in low):
+                cloud_names.append(nm)
+
+        cloud_results: Dict[str, Tuple[bool, str, Optional[str]]] = {}
+        if cloud_names:
+            probed = await _asyncio.gather(
+                *[_probe_ollama_cloud_tag(client, ollama_url.rstrip("/"), nm) for nm in cloud_names],
+                return_exceptions=True,
+            )
+            for nm, res in zip(cloud_names, probed):
+                cloud_results[nm] = res if isinstance(res, tuple) else (False, "probe_error", None)
+
+        for item in items:
+            name = (item.get("name") or "").strip()
+            if not name:
+                continue
+            entry_id = name if provider_id == "ollama" else f"{provider_id}:{name}"
+            if entry_id in seen:
+                continue
+            seen.add(entry_id)
+            details = item.get("details") or {}
+            param_size = (details.get("parameter_size") or "").strip()
+            size_bytes = int(item.get("size") or 0)
+            size_gb = size_bytes / float(1024 ** 3) if size_bytes > 0 else 0.0
+            low = name.lower()
+            tag = "cloud" if (low.endswith(":cloud") or "-cloud" in low) else "local"
+            cap = _model_capabilities("ollama", name)
+            param_label = _infer_param_label(name, param_size)
+
+            if tag == "cloud":
+                st_ok, st_reason, st_repl = cloud_results.get(name, (False, "unavailable", None))
+                if not st_ok:
+                    if include_unavailable:
+                        reason_txt = (
+                            "Retired"
+                            if st_reason == "retired"
+                            else ("Cloud plan required" if st_reason == "payment_required" else "Unavailable")
+                        )
+                        discovered.append({
+                            "id": entry_id,
+                            "name": name,
+                            "provider": provider_id,
+                            "driver": "ollama",
+                            "tag": tag,
+                            "params": param_label,
+                            "vision": cap["supports_vision"],
+                            "tools": cap["supports_native_tools"],
+                            "thinking": cap["supports_thinking"],
+                            "capacity": f"{param_size} • {reason_txt}".strip(" •"),
+                            "installed": False,
+                            "available": False,
+                            "retired": st_reason == "retired",
+                            "suggestedReplacement": st_repl,
+                            "unavailableReason": st_reason,
+                        })
+                    continue
+                discovered.append({
+                    "id": entry_id,
+                    "name": name,
+                    "provider": provider_id,
+                    "driver": "ollama",
+                    "tag": tag,
+                    "params": param_label,
+                    "vision": cap["supports_vision"],
+                    "tools": cap["supports_native_tools"],
+                    "thinking": cap["supports_thinking"],
+                    "capacity": f"{param_size} • Cloud Ready".strip(" •") if param_size else "Cloud Ready",
+                    "installed": True,
+                    "available": True,
+                    "heavy": False,
+                })
+                continue
+
+            cached_local = _MODEL_STATUS_CACHE.get(low)
+            if cached_local and (_time.monotonic() - cached_local[0]) < _CLOUD_PROBE_TTL_SEC and not cached_local[1]:
+                if include_unavailable:
+                    discovered.append({
+                        "id": entry_id,
+                        "name": name,
+                        "provider": provider_id,
+                        "driver": "ollama",
+                        "tag": tag,
+                        "params": param_label,
+                        "vision": cap["supports_vision"],
+                        "tools": cap["supports_native_tools"],
+                        "thinking": cap["supports_thinking"],
+                        "capacity": f"{param_size} • Unavailable".strip(" •"),
+                        "installed": False,
+                        "available": False,
+                        "unavailableReason": cached_local[2],
+                    })
+                continue
+
+            is_heavy = bool(
+                size_gb >= 3.2
+                and (
+                    (ram_total_gb > 0 and ram_total_gb <= 9.0)
+                    or (ram_avail_gb > 0 and ram_avail_gb < size_gb * 0.9)
+                )
+            )
+            is_vision_only = "llava" in low or "moondream" in low or "bakllava" in low
+            if is_heavy:
+                cap_label = f"{param_size} • Heavy ({size_gb:.1f}GB, Low RAM)".strip(" •")
+            elif is_vision_only:
+                cap_label = f"{param_size} • Vision".strip(" •") if param_size else "Vision"
+            else:
+                cap_label = f"{param_size} • Ready".strip(" •") if param_size else "Ready"
+
+            discovered.append({
+                "id": entry_id,
+                "name": name,
+                "provider": provider_id,
+                "driver": "ollama",
+                "tag": tag,
+                "params": param_label,
+                "vision": cap["supports_vision"],
+                "tools": cap["supports_native_tools"],
+                "thinking": cap["supports_thinking"],
+                "capacity": cap_label,
+                "installed": True,
+                "available": True,
+                "heavy": is_heavy,
+                "visionOnly": is_vision_only,
+                "sizeGb": round(size_gb, 2) if size_gb > 0 else None,
+            })
+    except Exception as exc:
+        logger.debug(f"Ollama /api/tags probe skipped for {ollama_url}: {exc}")
+    return discovered
+
+
 async def discover_coding_models(
     config: Optional[Dict[str, Any]] = None,
     *,
     include_unavailable: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Discover genuinely runnable Ollama local/cloud models plus configured external API providers."""
+    """Discover runnable models across ALL enabled local & cloud providers (built-in + custom)."""
     llm_cfg = (config or {}).get("llm", {}) or {}
-    ollama_url = (llm_cfg.get("ollama_url") or "http://localhost:11434").rstrip("/")
+    providers = _get_provider_entries(config)
     discovered: List[Dict[str, Any]] = []
     seen: set[str] = set()
     ram_total_gb, ram_avail_gb = _get_system_ram_gb()
 
-    try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
-            resp = await client.get(f"{ollama_url}/api/tags")
-            if resp.status_code == 200:
-                items = resp.json().get("models", []) or []
-                cloud_names = []
-                for item in items:
-                    nm = (item.get("name") or "").strip()
-                    low = nm.lower()
-                    if nm and (low.endswith(":cloud") or "-cloud" in low):
-                        cloud_names.append(nm)
+    async with httpx.AsyncClient(timeout=2.5) as client:
+        # 1) Probe Ollama (default or configured providers)
+        ollama_entries = [p for p in providers if p.get("driver") == "ollama" and p.get("enabled", True)]
+        if not ollama_entries:
+            ollama_entries = [{"id": "ollama", "baseUrl": llm_cfg.get("ollama_url") or "http://127.0.0.1:11434"}]
 
-                cloud_results: Dict[str, Tuple[bool, str, Optional[str]]] = {}
-                if cloud_names:
-                    probed = await _asyncio.gather(
-                        *[_probe_ollama_cloud_tag(client, ollama_url, nm) for nm in cloud_names],
-                        return_exceptions=True,
-                    )
-                    for nm, res in zip(cloud_names, probed):
-                        if isinstance(res, tuple):
-                            cloud_results[nm] = res
-                        else:
-                            cloud_results[nm] = (False, "probe_error", None)
+        for op in ollama_entries:
+            url = str(op.get("baseUrl") or llm_cfg.get("ollama_url") or "http://127.0.0.1:11434").strip()
+            discovered.extend(
+                await _discover_ollama_instance(
+                    client,
+                    url,
+                    str(op.get("id") or "ollama"),
+                    include_unavailable=include_unavailable,
+                    seen=seen,
+                    ram_total_gb=ram_total_gb,
+                    ram_avail_gb=ram_avail_gb,
+                )
+            )
 
-                for item in items:
-                    name = (item.get("name") or "").strip()
-                    if not name or name in seen:
-                        continue
-                    seen.add(name)
-                    details = item.get("details") or {}
-                    param_size = (details.get("parameter_size") or "").strip()
-                    size_bytes = int(item.get("size") or 0)
-                    size_gb = size_bytes / float(1024 ** 3) if size_bytes > 0 else 0.0
-                    low = name.lower()
-                    tag = "cloud" if (low.endswith(":cloud") or "-cloud" in low) else "local"
-                    cap = _model_capabilities("ollama", name)
+        # 2) Configured providers list (Hugging Face API & Local, LM Studio, GGUF, Cloud APIs, Custom)
+        for p in providers:
+            if not p.get("enabled", True):
+                continue
+            pid = str(p.get("id") or "").strip()
+            driver = str(p.get("driver") or "").strip().lower()
+            if not pid or driver == "ollama":
+                continue
 
-                    if tag == "cloud":
-                        st_ok, st_reason, st_repl = cloud_results.get(name, (False, "unavailable", None))
-                        if not st_ok:
-                            if include_unavailable:
-                                reason_txt = (
-                                    "Retired"
-                                    if st_reason == "retired"
-                                    else ("Cloud plan required" if st_reason == "payment_required" else "Unavailable")
-                                )
-                                discovered.append({
-                                    "id": name,
-                                    "name": name,
-                                    "provider": "ollama",
-                                    "tag": tag,
-                                    "vision": cap["supports_vision"],
-                                    "tools": cap["supports_native_tools"],
-                                    "capacity": f"{param_size} • {reason_txt}".strip(" •"),
-                                    "installed": False,
-                                    "available": False,
-                                    "retired": st_reason == "retired",
-                                    "suggestedReplacement": st_repl,
-                                    "unavailableReason": st_reason,
-                                })
-                            continue
-                        discovered.append({
-                            "id": name,
-                            "name": name,
-                            "provider": "ollama",
-                            "tag": tag,
-                            "vision": cap["supports_vision"],
-                            "tools": cap["supports_native_tools"],
-                            "capacity": f"{param_size} • Cloud Ready".strip(" •") if param_size else "Cloud Ready",
-                            "installed": True,
-                            "available": True,
-                            "heavy": False,
-                        })
-                        continue
+            kind = str(p.get("kind") or "cloud").lower()
+            tag = "local" if kind == "local" or driver in ("huggingface_local", "llamacpp") else "cloud"
+            base_url = str(p.get("baseUrl") or "").strip()
+            api_key = str(p.get("apiKey") or "").strip()
+            pname = str(p.get("name") or pid).strip()
 
-                    cached_local = _MODEL_STATUS_CACHE.get(low)
-                    if cached_local and (_time.monotonic() - cached_local[0]) < _CLOUD_PROBE_TTL_SEC and not cached_local[1]:
-                        if include_unavailable:
-                            discovered.append({
-                                "id": name,
-                                "name": name,
-                                "provider": "ollama",
-                                "tag": tag,
-                                "vision": cap["supports_vision"],
-                                "tools": cap["supports_native_tools"],
-                                "capacity": f"{param_size} • Unavailable".strip(" •"),
-                                "installed": False,
-                                "available": False,
-                                "unavailableReason": cached_local[2],
-                            })
-                        continue
+            # Check env fallback for built-ins
+            if not api_key:
+                for env_name in _ENV_API_KEYS.get(driver, ()):
+                    if os.environ.get(env_name):
+                        api_key = os.environ[env_name]
+                        break
 
-                    is_heavy = bool(
-                        size_gb >= 3.2
-                        and (
-                            (ram_total_gb > 0 and ram_total_gb <= 9.0)
-                            or (ram_avail_gb > 0 and ram_avail_gb < size_gb * 0.9)
-                        )
-                    )
-                    is_vision_only = "llava" in low or "moondream" in low or "bakllava" in low
-                    if is_heavy:
-                        cap_label = f"{param_size} • Heavy ({size_gb:.1f}GB, Low RAM)".strip(" •")
-                    elif is_vision_only:
-                        cap_label = f"{param_size} • Vision".strip(" •") if param_size else "Vision"
-                    else:
-                        cap_label = f"{param_size} • Ready".strip(" •") if param_size else "Ready"
+            # Cloud APIs without credentials shouldn't show fake available models
+            needs_key = driver in ("openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "huggingface_api")
+            if needs_key and not api_key:
+                continue
 
-                    discovered.append({
-                        "id": name,
-                        "name": name,
-                        "provider": "ollama",
-                        "tag": tag,
-                        "vision": cap["supports_vision"],
-                        "tools": cap["supports_native_tools"],
-                        "capacity": cap_label,
-                        "installed": True,
-                        "available": True,
-                        "heavy": is_heavy,
-                        "visionOnly": is_vision_only,
-                        "sizeGb": round(size_gb, 2) if size_gb > 0 else None,
-                    })
-    except Exception as exc:
-        logger.debug(f"Ollama /api/tags probe skipped: {exc}")
+            model_ids = [str(m).strip() for m in (p.get("models") or []) if str(m).strip()]
 
-    if os.environ.get("ANTHROPIC_API_KEY") or llm_cfg.get("anthropic_api_key"):
-        for cid, label in [
-            ("claude-sonnet-4-20250514", "Claude Sonnet 4"),
-            ("claude-3-7-sonnet-20250219", "Claude 3.7 Sonnet"),
-        ]:
-            if cid not in seen:
-                seen.add(cid)
-                discovered.append({"id": cid, "name": label, "provider": "anthropic", "tag": "cloud", "vision": True, "tools": True, "capacity": "Anthropic API", "installed": True, "available": True, "heavy": False})
+            # Live /v1/models discovery for enabled local /v1 servers (LM Studio, llama.cpp, vLLM, custom)
+            if driver == "openai_compatible" and base_url and tag == "local":
+                live_models = await _fetch_openai_v1_models(client, base_url, api_key)
+                for lm in live_models:
+                    if lm not in model_ids:
+                        model_ids.append(lm)
 
-    if os.environ.get("OPENAI_API_KEY") or llm_cfg.get("openai_api_key"):
-        for oid, label in [("gpt-4o", "GPT-4o"), ("o3-mini", "o3-mini")]:
-            if oid not in seen:
-                seen.add(oid)
-                discovered.append({"id": oid, "name": label, "provider": "openai", "tag": "cloud", "vision": oid == "gpt-4o", "tools": True, "capacity": "OpenAI API", "installed": True, "available": True, "heavy": False})
+            # Fallback single model ID for local GGUF file if user gave file path without model name
+            if driver == "llamacpp" and base_url and not model_ids:
+                model_ids = [os.path.basename(base_url)]
 
-    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or llm_cfg.get("gemini_api_key"):
-        for gid, label in [("gemini-2.5-pro", "Gemini 2.5 Pro"), ("gemini-2.5-flash", "Gemini 2.5 Flash")]:
-            if gid not in seen:
-                seen.add(gid)
-                discovered.append({"id": gid, "name": label, "provider": "gemini", "tag": "cloud", "vision": True, "tools": True, "capacity": "Google AI API", "installed": True, "available": True, "heavy": False})
+            for mid in model_ids:
+                full_id = mid if pid in ("anthropic", "openai", "gemini") and _find_provider_entry(config, pid) and pid not in mid else f"{pid}:{mid}"
+                if pid in ("anthropic", "openai", "gemini"):
+                    full_id = mid
+                if full_id in seen:
+                    continue
+                seen.add(full_id)
+                cap = _model_capabilities(driver, mid, is_local=(tag == "local"))
+                discovered.append({
+                    "id": full_id,
+                    "name": f"{mid} ({pname})" if pid not in ("anthropic", "openai", "gemini") else mid,
+                    "provider": pid,
+                    "driver": driver,
+                    "tag": tag,
+                    "params": _infer_param_label(mid),
+                    "vision": cap["supports_vision"],
+                    "tools": cap["supports_native_tools"],
+                    "thinking": cap["supports_thinking"],
+                    "capacity": pname,
+                    "installed": True,
+                    "available": True,
+                    "heavy": False,
+                })
+
+    # 3) Backwards-compatible env key discovery when provider entries list was omitted
+    if not providers:
+        if os.environ.get("ANTHROPIC_API_KEY") or llm_cfg.get("anthropic_api_key"):
+            for cid, label in [("claude-sonnet-4-20250514", "Claude Sonnet 4"), ("claude-3-7-sonnet-20250219", "Claude 3.7 Sonnet")]:
+                if cid not in seen:
+                    seen.add(cid)
+                    discovered.append({"id": cid, "name": label, "provider": "anthropic", "driver": "anthropic", "tag": "cloud", "vision": True, "tools": True, "thinking": is_thinking_capable_model("anthropic", cid), "capacity": "Anthropic API", "installed": True, "available": True, "heavy": False})
+        if os.environ.get("OPENAI_API_KEY") or llm_cfg.get("openai_api_key"):
+            for oid, label in [("gpt-4o", "GPT-4o"), ("o3-mini", "o3-mini")]:
+                if oid not in seen:
+                    seen.add(oid)
+                    discovered.append({"id": oid, "name": label, "provider": "openai", "driver": "openai", "tag": "cloud", "vision": oid == "gpt-4o", "tools": True, "thinking": is_thinking_capable_model("openai", oid), "capacity": "OpenAI API", "installed": True, "available": True, "heavy": False})
+        if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or llm_cfg.get("gemini_api_key"):
+            for gid, label in [("gemini-2.5-pro", "Gemini 2.5 Pro"), ("gemini-2.5-flash", "Gemini 2.5 Flash")]:
+                if gid not in seen:
+                    seen.add(gid)
+                    discovered.append({"id": gid, "name": label, "provider": "gemini", "driver": "gemini", "tag": "cloud", "vision": True, "tools": True, "thinking": is_thinking_capable_model("gemini", gid), "capacity": "Google AI API", "installed": True, "available": True, "heavy": False})
+        if os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACEHUB_API_TOKEN") or llm_cfg.get("huggingface_api_key"):
+            for hfid in ("Qwen/Qwen2.5-Coder-32B-Instruct", "meta-llama/Llama-3.3-70B-Instruct"):
+                fid = f"huggingface_api:{hfid}"
+                if fid not in seen:
+                    seen.add(fid)
+                    discovered.append({"id": fid, "name": f"{hfid} (Hugging Face)", "provider": "huggingface_api", "driver": "huggingface_api", "tag": "cloud", "vision": False, "tools": True, "thinking": False, "capacity": "Hugging Face API", "installed": True, "available": True, "heavy": False})
 
     return discovered
+
+
+async def test_provider_connection(provider_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate connectivity, credentials, and model discovery for a provider entry."""
+    t0 = _time.monotonic()
+    driver = str(provider_cfg.get("driver") or "openai_compatible").strip().lower()
+    base_url = str(provider_cfg.get("baseUrl") or provider_cfg.get("base_url") or "").strip()
+    api_key = str(provider_cfg.get("apiKey") or provider_cfg.get("api_key") or "").strip()
+    models = [str(m).strip() for m in (provider_cfg.get("models") or []) if str(m).strip()]
+
+    try:
+        if driver == "huggingface_local":
+            try:
+                import transformers  # noqa: F401
+                import torch
+            except ImportError:
+                return {"ok": False, "message": "`transformers` + `torch` not installed in Python environment.", "latency_ms": 0, "models": []}
+            dev_info = "CUDA GPU ready" if torch.cuda.is_available() else "CPU mode ready"
+            return {"ok": True, "message": f"Local Hugging Face runtime ready ({dev_info}).", "latency_ms": int((_time.monotonic() - t0) * 1000), "models": models}
+
+        if driver == "llamacpp":
+            if not base_url:
+                return {"ok": False, "message": "Enter the full path to a local .gguf file.", "latency_ms": 0, "models": []}
+            if not os.path.isfile(base_url):
+                return {"ok": False, "message": f"GGUF file not found: {base_url}", "latency_ms": 0, "models": []}
+            try:
+                import llama_cpp  # noqa: F401
+                return {"ok": True, "message": f"GGUF file and llama-cpp-python ready ({os.path.basename(base_url)}).", "latency_ms": 1, "models": [os.path.basename(base_url)]}
+            except ImportError:
+                return {"ok": False, "message": "GGUF file found, but `llama-cpp-python` is not installed. Use LM Studio / llama.cpp server (/v1) or install llama-cpp-python.", "latency_ms": 1, "models": []}
+
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            if driver == "ollama":
+                url = (base_url or "http://127.0.0.1:11434").rstrip("/")
+                resp = await client.get(f"{url}/api/tags")
+                ms = int((_time.monotonic() - t0) * 1000)
+                if resp.status_code != 200:
+                    return {"ok": False, "message": f"Ollama returned HTTP {resp.status_code}", "latency_ms": ms, "models": []}
+                tags = [str(m.get("name", "")).strip() for m in (resp.json().get("models") or []) if m.get("name")]
+                return {"ok": True, "message": f"Connected to Ollama ({len(tags)} model(s) found).", "latency_ms": ms, "models": tags}
+
+            if driver in ("openai", "openai_compatible", "openrouter", "deepseek", "groq", "huggingface_api"):
+                eff_url = _normalize_v1_url(base_url or _DEFAULT_OPENAI_URLS.get(driver, ""))
+                if not eff_url:
+                    return {"ok": False, "message": "Base URL is required.", "latency_ms": 0, "models": []}
+                if driver != "openai_compatible" and not api_key:
+                    return {"ok": False, "message": "API key / token is required.", "latency_ms": 0, "models": []}
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key and api_key not in ("local", "not-needed") else {}
+                resp = await client.get(f"{eff_url}/models", headers=headers)
+                ms = int((_time.monotonic() - t0) * 1000)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    raw_items = data.get("data") if isinstance(data, dict) else data
+                    found = [str(it.get("id") or it.get("name") or "").strip() for it in (raw_items or []) if isinstance(it, dict)]
+                    found = [f for f in found if f][:50]
+                    return {"ok": True, "message": f"Connected ({len(found)} model(s) listed).", "latency_ms": ms, "models": found}
+                if driver == "huggingface_api":
+                    who = await client.get("https://huggingface.co/api/whoami-v2", headers=headers)
+                    ms = int((_time.monotonic() - t0) * 1000)
+                    if who.status_code == 200:
+                        user_name = who.json().get("name", "verified")
+                        return {"ok": True, "message": f"Hugging Face token verified ({user_name}).", "latency_ms": ms, "models": models}
+                if resp.status_code in (401, 403):
+                    return {"ok": False, "message": f"Authentication failed (HTTP {resp.status_code}). Check your API key.", "latency_ms": ms, "models": []}
+                return {"ok": False, "message": f"Endpoint returned HTTP {resp.status_code}: {resp.text[:160]}", "latency_ms": ms, "models": []}
+
+            if driver == "anthropic":
+                if not api_key:
+                    return {"ok": False, "message": "Anthropic API key is required.", "latency_ms": 0, "models": []}
+                url = (base_url or "https://api.anthropic.com").rstrip("/")
+                resp = await client.get(
+                    f"{url}/v1/models",
+                    headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+                )
+                ms = int((_time.monotonic() - t0) * 1000)
+                if resp.status_code == 200:
+                    found = [str(it.get("id", "")).strip() for it in (resp.json().get("data") or []) if it.get("id")][:30]
+                    return {"ok": True, "message": f"Anthropic API key valid ({len(found)} models).", "latency_ms": ms, "models": found}
+                if resp.status_code in (401, 403):
+                    return {"ok": False, "message": "Invalid Anthropic API key.", "latency_ms": ms, "models": []}
+                return {"ok": False, "message": f"Anthropic returned HTTP {resp.status_code}", "latency_ms": ms, "models": []}
+
+            if driver == "gemini":
+                if not api_key:
+                    return {"ok": False, "message": "Gemini API key is required.", "latency_ms": 0, "models": []}
+                url = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+                resp = await client.get(f"{url}/v1beta/models", params={"key": api_key})
+                ms = int((_time.monotonic() - t0) * 1000)
+                if resp.status_code == 200:
+                    found = [
+                        str(it.get("name", "")).replace("models/", "")
+                        for it in (resp.json().get("models") or [])
+                        if "generateContent" in (it.get("supportedGenerationMethods") or [])
+                    ][:30]
+                    return {"ok": True, "message": f"Gemini API key valid ({len(found)} generative models).", "latency_ms": ms, "models": found}
+                return {"ok": False, "message": f"Gemini returned HTTP {resp.status_code}: {resp.text[:160]}", "latency_ms": ms, "models": []}
+
+    except Exception as exc:
+        ms = int((_time.monotonic() - t0) * 1000)
+        return {"ok": False, "message": f"Connection failed: {exc}", "latency_ms": ms, "models": []}
+
+    return {"ok": False, "message": f"Unsupported driver '{driver}'", "latency_ms": 0, "models": []}
 
 
 async def pick_best_auto_coding_model(
     config: Optional[Dict[str, Any]] = None,
     *,
     has_images: bool = False,
+    exclude_models: Optional[set[str]] = None,
+    max_ram_gb: Optional[float] = None,
 ) -> Optional[str]:
     """Select the strongest verified working coding (or vision) model when `auto` is active."""
-    models = [m for m in await discover_coding_models(config) if m.get("installed", True) and m.get("available", True) and not m.get("retired")]
+    excluded = {m.strip().lower() for m in (exclude_models or ()) if m}
+    models = [
+        m
+        for m in await discover_coding_models(config)
+        if m.get("installed", True)
+        and m.get("available", True)
+        and not m.get("retired")
+        and m["id"].strip().lower() not in excluded
+    ]
     if not models:
         return None
+    if max_ram_gb and max_ram_gb > 0:
+        fitting = [
+            m
+            for m in models
+            if m.get("tag") == "cloud" or not m.get("sizeGb") or float(m["sizeGb"]) <= max_ram_gb * 0.95
+        ]
+        if fitting:
+            models = fitting
     if has_images:
         vision_prefs = (
             "qwen3-vl",
@@ -542,6 +1454,7 @@ async def pick_best_auto_coding_model(
             "gpt-4o",
             "gemini-2.5-pro",
             "gemini-2.5-flash",
+            "qwen2.5-vl",
             "llava",
         )
         for allow_heavy in (False, True):
@@ -558,11 +1471,15 @@ async def pick_best_auto_coding_model(
     cloud_or_api_prefs = (
         "claude-sonnet-4",
         "claude-3-7-sonnet",
+        "gpt-4.1",
         "gpt-4o",
         "o3-mini",
         "gemini-2.5-pro",
         "gemini-2.5-flash",
         "qwen3-coder",
+        "qwen2.5-coder-32b",
+        "deepseek-reasoner",
+        "deepseek-chat",
         "glm-5.3",
         "glm-5",
         "kimi-k2.5",
@@ -573,6 +1490,10 @@ async def pick_best_auto_coding_model(
         for m in models:
             if m.get("tag") == "cloud" and pref in m["id"].lower():
                 return m["id"]
+
+    for m in models:
+        if m.get("tag") == "cloud":
+            return m["id"]
 
     # Prefer lightweight/fitting local coding models that reliably respond without RAM thrashing
     ready_local = [m for m in models if not m.get("heavy") and not m.get("visionOnly")]
@@ -594,33 +1515,24 @@ async def pick_best_auto_coding_model(
     if ready_local:
         return ready_local[0]["id"]
 
-    # Last resort: heavy local model only when no lightweight model is installed
     for m in models:
         if not m.get("visionOnly"):
             return m["id"]
     return models[0]["id"]
 
 
-def get_llm(config: Dict[str, Any], *, temperature: float = 0.1, model_name: Optional[str] = None) -> Any:
+def get_llm(config: Dict[str, Any], *, temperature: float = 0.1, model_name: Optional[str] = None, role: str = "general") -> Any:
     """Return the primary text/code LLM (supports any configured provider)."""
-    raw_llm, _, _ = resolve_coding_llm(config, model_name=model_name, temperature=temperature)
+    raw_llm, _, _ = resolve_coding_llm(config, model_name=model_name, temperature=temperature, role=role)
     return raw_llm
 
 
-def get_vision_llm(config: Dict[str, Any]) -> ChatOllama:
-    """Return the vision/multimodal ChatOllama model."""
+def get_vision_llm(config: Dict[str, Any]) -> Any:
+    """Return the configured vision/multimodal LLM (supports Ollama, OpenAI, Claude, Gemini, HF, Custom)."""
     llm_cfg = config.get("llm", {})
-    model = llm_cfg.get("vision_model") or llm_cfg.get("model_name", "llava")
-    base_url = llm_cfg.get("ollama_url", "http://localhost:11434")
-
-    logger.info(f"Creating vision ChatOllama: model={model}  url={base_url}")
-    return ChatOllama(
-        model=model,
-        base_url=base_url,
-        temperature=0.2,
-        num_ctx=2048,
-        num_predict=1024,
-    )
+    model = llm_cfg.get("vision_model") or llm_cfg.get("model_name", "llava:latest")
+    raw_llm, _, _ = resolve_coding_llm(config, model_name=model, temperature=0.2, role="vision")
+    return raw_llm
 
 
 def get_llm_with_tools(
@@ -629,9 +1541,10 @@ def get_llm_with_tools(
     *,
     temperature: float = 0.1,
     model_name: Optional[str] = None,
+    role: str = "general",
 ) -> Any:
     """Return a model with tools bound when supported, else raw model."""
     _, bound_llm, _ = resolve_coding_llm(
-        config, model_name=model_name, tools=tools, temperature=temperature
+        config, model_name=model_name, tools=tools, temperature=temperature, role=role
     )
     return bound_llm

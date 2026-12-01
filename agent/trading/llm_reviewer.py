@@ -85,32 +85,28 @@ class LLMPreTradeReviewer:
         )
 
     def _call_ollama(self, prompt: str) -> Optional[str]:
-        """Call local Ollama API with timeout."""
+        """Call the configured trading/fast LLM provider with bounded timeout."""
         try:
-            import requests
-            response = requests.post(
-                f"{self.base_url}/api/generate",
-                json={
-                    "model": self.model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {"num_predict": 100},
-                },
+            from agent.core.llm_provider import invoke_llm_chat
+            from agent.core.llm_settings_store import get_runtime_llm_config
+
+            cfg = get_runtime_llm_config()
+            model_ov = self.model if self.model and self.model != self.DEFAULT_MODEL else None
+            base_ov = self.base_url if self.base_url and self.base_url != self.DEFAULT_BASE_URL else None
+            res = invoke_llm_chat(
+                cfg,
+                user_input=prompt,
+                role="trading",
+                model_override=model_ov,
+                base_url_override=base_ov,
+                temperature=0.1,
+                max_tokens=100,
                 timeout=self.TIMEOUT_SECONDS,
             )
-
-            if response.status_code == 200:
-                data = response.json()
-                return data.get("response", "")
-            else:
-                self.logger.debug(f"Ollama returned status {response.status_code}")
-                return None
-
-        except ImportError:
-            self.logger.debug("requests library not available")
-            return None
+            txt = (res.get("text") or "").strip()
+            return txt or None
         except Exception as e:
-            self.logger.debug(f"Ollama call failed: {e}")
+            self.logger.debug(f"LLM pre-trade review call skipped: {e}")
             return None
 
     def _parse_adjustment(self, response_text: str) -> float:

@@ -307,26 +307,27 @@ async def coder_node(state: AgentState, config: RunnableConfig) -> Dict[str, Any
 
     No subagent dispatch. No plan mode. The LLM decides what to do.
     """
-    from agent.core.llm_provider import get_llm_with_tools
+    from agent.core.llm_provider import get_llm_with_tools, resolve_provider_connection
     from agent.graph.tools import CODER_TOOLS, get_active_workspace_root
 
     app_config = config.get("configurable", {}).get("app_config", {})
     cwd = get_active_workspace_root()
     requested_model = app_config.get("llm", {}).get("coding_model") or app_config.get("llm", {}).get("model_name")
+    conn = resolve_provider_connection(app_config, model_name=requested_model, role="coding")
 
     try:
-        llm = get_llm_with_tools(app_config, CODER_TOOLS, model_name=requested_model)
+        llm = get_llm_with_tools(app_config, CODER_TOOLS, model_name=requested_model, role="coding")
     except Exception:
         from agent.core.llm_provider import get_llm
-        llm = get_llm(app_config, model_name=requested_model)
+        llm = get_llm(app_config, model_name=requested_model, role="coding")
 
     # Build system prompt
     git_info = _get_git_info(cwd)
     claude_md = _read_claude_md(cwd)
-    model_name = app_config.get("llm", {}).get("model_name", "local-model")
+    model_name = conn.get("model_name") or app_config.get("llm", {}).get("model_name", "local-model")
     directory_tree = _get_directory_tree(cwd)
 
-    is_cloud = "cloud" in model_name.lower() or any(k in model_name.lower() for k in ["gpt", "claude", "gemini"])
+    is_cloud = (not conn.get("is_local", True)) or "cloud" in model_name.lower() or any(k in model_name.lower() for k in ["gpt", "claude", "gemini"])
 
     if is_cloud:
         sys_prompt = CODER_PROMPT.format(

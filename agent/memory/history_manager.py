@@ -196,63 +196,31 @@ class HistoryManager:
         """Generate a short topic title from the user's first message using the LLM."""
         logger.info(f"Generating title for message: {user_message[:50]}...")
         
-        # First, try LLM generation
+        # First, try configured fast/general LLM generation
         try:
-            import httpx
-            
-            # Use Ollama to generate a short title
+            from agent.core.llm_provider import invoke_llm_chat
+            from agent.core.llm_settings_store import get_runtime_llm_config
+
             prompt = f"""Generate a very short (2-5 words) title that summarizes this conversation topic.
 User's message: "{user_message[:200]}"
 
 Respond with ONLY the title, nothing else. No quotes, no punctuation at the end.
 Examples: Stock Market Analysis, Weather Forecast, Python Debugging, Browser Automation"""
 
-            response = httpx.post(
-                "http://localhost:11434/api/generate",
-                json={
-                    "model": "phi3:mini",
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {
-                        "temperature": 0.3,
-                        "num_predict": 20,
-                        "num_ctx": 2048
-                    }
-                },
-                timeout=15.0
+            res = invoke_llm_chat(
+                get_runtime_llm_config(),
+                user_input=prompt,
+                role="fast",
+                temperature=0.3,
+                max_tokens=24,
+                timeout=15,
             )
-            
-            if response.status_code != 200:
-                # Retry with lightweight qwen2.5:1.5b
-                response = httpx.post(
-                    "http://localhost:11434/api/generate",
-                    json={
-                        "model": "qwen2.5:1.5b",
-                        "prompt": prompt,
-                        "stream": False,
-                        "options": {
-                            "temperature": 0.3,
-                            "num_predict": 20,
-                            "num_ctx": 2048
-                        }
-                    },
-                    timeout=15.0
-                )
-
-            if response.status_code == 200:
-                data = response.json()
-                title = data.get("response", "").strip()
-                # Clean up: remove quotes, limit length
-                title = title.strip('"\'').strip()
-                # Remove any trailing punctuation
-                title = title.rstrip('.!?:;,')
-                if len(title) > 50:
-                    title = title[:47] + "..."
-                if title and len(title) > 3:
-                    logger.info(f"LLM generated title: {title}")
-                    return title
-            else:
-                logger.warning(f"LLM title generation returned status {response.status_code}")
+            title = (res.get("text") or "").strip().strip('"\'').strip().rstrip('.!?:;,')
+            if len(title) > 50:
+                title = title[:47] + "..."
+            if title and len(title) > 3:
+                logger.info(f"LLM generated title: {title}")
+                return title
         except Exception as e:
             logger.warning(f"LLM title generation failed: {e}")
         

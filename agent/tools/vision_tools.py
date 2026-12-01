@@ -160,32 +160,23 @@ class VisionTools:
                 img.save(buffered, format="PNG")
                 image_data = base64.b64encode(buffered.getvalue()).decode('utf-8')
             
-            # Call vision model via Ollama
-            self.logger.info(f"Analyzing image with {self.vision_model}...")
-            response = requests.post(
-                "http://localhost:11434/api/generate",
-                json={
-                    "model": self.vision_model,
-                    "prompt": "Describe what you see in this image in detail. Be specific about any text, UI elements, applications, or content visible.",
-                    "images": [image_data],
-                    "stream": False,
-                    "options": {
-                        "num_ctx": 2048
-                    }
-                },
-                timeout=300
+            # Call configured vision LLM provider
+            from agent.core.llm_provider import invoke_llm_chat
+            from agent.core.llm_settings_store import get_runtime_llm_config
+
+            cfg = get_runtime_llm_config(self.config)
+            self.logger.info(f"Analyzing image with configured vision provider...")
+            res = invoke_llm_chat(
+                cfg,
+                user_input="Describe what you see in this image in detail. Be specific about any text, UI elements, applications, or content visible.",
+                images=[image_data],
+                role="vision",
+                temperature=0.2,
+                max_tokens=1024,
+                timeout=300,
             )
-            
-            if response.status_code == 200:
-                result = response.json()
-                description = result.get("response", "Could not generate description.")
-                return description
-            else:
-                self.logger.error(f"Ollama llava error: {response.status_code}")
-                return f"Vision analysis failed: HTTP {response.status_code}"
+            return res.get("text") or "Could not generate description."
                 
-        except requests.exceptions.ConnectionError:
-            return "Error: Cannot connect to Ollama. Please ensure Ollama is running."
         except Exception as e:
             self.logger.error(f"describe_image error: {e}")
             return f"Error analyzing image: {e}"

@@ -21,16 +21,15 @@ class IntentParser:
         self.logger = logging.getLogger("IntentParser")
         self.llm = None
         
-        # Initialize LLM if config exists
+        # Initialize unified LLM interface (supports local Ollama/HF/GGUF and cloud APIs)
         llm_config = self.config.get('llm', {})
-        api_key = llm_config.get('api_key')
-        if api_key:
-            from agent.core.llm_interface import LLMInterface
-            self.llm = LLMInterface(
-                api_key, 
-                llm_config.get('model_name', 'gpt-4o'),
-                llm_config.get('provider', 'openai')
-            )
+        from agent.core.llm_interface import LLMInterface
+        self.llm = LLMInterface(
+            api_key=llm_config.get('api_key', ''),
+            model_name=llm_config.get('model_name', ''),
+            provider=llm_config.get('provider', ''),
+            app_config=self.config,
+        )
         
         self.learning_manager = None
 

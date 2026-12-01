@@ -112,10 +112,15 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+def _get_full_config() -> Dict[str, Any]:
+    from agent.core.llm_settings_store import get_runtime_llm_config
+
+    base = dict(getattr(agent, "config", None) or {})
+    return get_runtime_llm_config(base)
+
+
 def _get_llm_config() -> Dict[str, Any]:
-    if agent and getattr(agent, "config", None):
-        return agent.config.get("llm", {}) or {}
-    return {}
+    return _get_full_config().get("llm", {}) or {}
 
 
 def _pick_from_available_models(available_models: List[str], predicate) -> Optional[str]:
@@ -209,6 +214,41 @@ def _auto_route_model(
     logger.info(f"🤖 Auto model routing: kind={kind} score={score} threshold={threshold} -> {chosen}")
     return chosen
 
+
+async def _resolve_coding_request_model(
+    full_cfg: Dict[str, Any],
+    *,
+    requested_model: Optional[str],
+    prompt_text: str,
+    kind: str,
+    has_image: bool = False,
+) -> Optional[str]:
+    """Resolve explicit UI model, configured coding role, or unified Auto model cleanly."""
+    llm_config = full_cfg.get("llm", {}) or {}
+    if requested_model and requested_model.strip() and requested_model.strip().lower() != "auto":
+        return requested_model.strip()
+    if has_image:
+        return llm_config.get("vision_model") or llm_config.get("model_name") or None
+
+    coding_role = (llm_config.get("roles") or {}).get("coding") or {}
+    role_pid = str(coding_role.get("providerId") or "").strip().lower()
+    role_model = str(coding_role.get("model") or "").strip()
+    if role_pid not in ("", "auto", "inherit") and role_model and role_model.lower() != "auto":
+        return role_model
+    if llm_config.get("coding_model") and str(llm_config.get("coding_model")).lower() != "auto":
+        return str(llm_config["coding_model"])
+
+    from agent.core.llm_provider import pick_best_auto_coding_model
+    picked = await pick_best_auto_coding_model(full_cfg, has_images=has_image)
+    if picked:
+        return picked
+    return _auto_route_model(
+        llm_config=llm_config,
+        text=prompt_text,
+        kind=kind,
+        fallback_model=llm_config.get("model_name") or "deepseek-coder:6.7b",
+    )
+
 async def broadcast_event(event_type: str, role: str, text: str, task_id: str = None, partial: bool = False, metadata: dict = None):
     """Helper to broadcast event according to mandatory model."""
     event = {
@@ -226,6 +266,8 @@ class ChatRequest(BaseModel):
     message: str
     image: Optional[str] = None
     model_name: Optional[str] = None
+    provider: Optional[str] = None
+    role: Optional[str] = None
 
 class ChatResponse(BaseModel):
     response: str
@@ -625,7 +667,13 @@ async def chat(request: ChatRequest):
                 )
 
         # Process through the full agent pipeline (Normal Path)
-        response = await agent.process_input(request.message, image_data=request.image)
+        response = await agent.process_input(
+            request.message,
+            image_data=request.image,
+            model_override=request.model_name,
+            provider_override=request.provider,
+            role_override=request.role,
+        )
         if isinstance(response, dict):
             response = (
                 response.get("response")
@@ -676,7 +724,11 @@ async def phantom_chat(request: ChatRequest):
     try:
         # Force route through PHANTOM — bypass all normal routing
         response = await agent._execute_phantom_query(
-            request.message, source="local", task_id=f"phantom-{id(request)}"
+            request.message,
+            source="local",
+            task_id=f"phantom-{id(request)}",
+            model_override=request.model_name,
+            provider_override=request.provider,
         )
         
         # Broadcast to WebSocket clients with source tag to avoid leaking into main chat
@@ -862,125 +914,115 @@ async def generate_code(request: ChatRequest):
     
     try:
         llm_config = _get_llm_config()
+        full_cfg = _get_full_config()
 
-        # Model selection priority:
-        # 1) request.model_name (explicit UI selection)
-        # 2) if image is present -> vision_model
-        # 3) AUTO (no model_name) -> smart routing by complexity
-        fallback_model = "deepseek-coder:6.7b"
-        if request.model_name and request.model_name.strip():
-            coding_model = request.model_name.strip()
-        elif request.image:
-            coding_model = llm_config.get("vision_model") or llm_config.get("model_name") or fallback_model
-        else:
-            coding_model = _auto_route_model(
-                llm_config=llm_config,
-                text=request.message,
-                kind="code",
-                fallback_model=llm_config.get("coding_model") or fallback_model,
-            )
+        coding_model = await _resolve_coding_request_model(
+            full_cfg,
+            requested_model=request.model_name,
+            prompt_text=request.message,
+            kind="code",
+            has_image=bool(request.image),
+        )
         logger.info(f"🤖 Using model: {coding_model}")
-        
-        # Determine generation options dynamically based on model capacity
-        model_lower = coding_model.lower()
-        if "phi3" in model_lower or "mini" in model_lower or "3b" in model_lower:
-            gen_options = {
-                "temperature": 0.3,
-                "num_predict": 1536,
-                "num_ctx": 4096,
-            }
-        elif "deepseek" in model_lower or "qwen" in model_lower or "7b" in model_lower:
-            gen_options = {
-                "temperature": 0.1,
-                "num_predict": 4096,
-                "num_ctx": 16384,
-            }
-        elif "cloud" in model_lower or "minimax" in model_lower or "glm" in model_lower:
-            gen_options = {
-                "temperature": 0.1,
-                "num_predict": 8192,
-                "num_ctx": 32768,
-            }
-        else:
-            gen_options = {
-                "temperature": 0.2,
-                "num_predict": 2048,
-                "num_ctx": 8192,
-            }
 
-        # Direct call to Ollama with coding model
-        # Timeout set to 600s (10 min) for slow CPU-based generation
-        import httpx
-        async with httpx.AsyncClient(timeout=600.0) as client:
-            logger.info(f"📡 Sending request to Ollama using {coding_model} (capacity tuned)...")
-            response = await client.post(
-                "http://localhost:11434/api/generate",
-                json={
-                    "model": coding_model,
-                    "prompt": request.message,
-                    "stream": False,
-                    "options": gen_options
-                }
-            )
-            
-            logger.info(f"📡 Ollama response status: {response.status_code}")
-            
-            if response.status_code == 200:
-                data = response.json()
-                code_response = data.get("response", "")
-                logger.info(f"✅ Code generated successfully ({len(code_response)} chars)")
-                return ChatResponse(
-                    response=code_response,
-                    status="success",
-                    action_taken="code_generation"
-                )
-            
-            # Graceful fallback: If model returned 404/410, automatically fallback to local installed model
-            if response.status_code in [404, 410] and coding_model != fallback_model:
-                logger.warning(f"⚠️ Model '{coding_model}' returned {response.status_code}. Automatically falling back to '{fallback_model}'...")
-                fallback_resp = await client.post(
-                    "http://localhost:11434/api/generate",
-                    json={
-                        "model": fallback_model,
-                        "prompt": request.message,
-                        "stream": False,
-                        "options": {
-                            "temperature": 0.1,
-                            "num_predict": 4096,
-                            "num_ctx": 16384,
-                        }
-                    }
-                )
-                if fallback_resp.status_code == 200:
-                    fb_data = fallback_resp.json()
-                    fb_text = fb_data.get("response", "")
-                    notice = f"*(Note: '{coding_model}' was unavailable in Ollama [HTTP {response.status_code}]. Processed using your installed local '{fallback_model}')*\n\n"
-                    return ChatResponse(
-                        response=notice + fb_text,
-                        status="success",
-                        action_taken="code_generation_fallback"
-                    )
+        from agent.core.llm_provider import ainvoke_llm_chat
 
-            error_text = response.text
-            logger.error(f"❌ Ollama error: {error_text}")
-            raise Exception(f"Ollama returned status {response.status_code}: {error_text}")
-                
-    except httpx.TimeoutException:
-        logger.error("⏱️ Request timed out")
+        res = await ainvoke_llm_chat(
+            full_cfg,
+            user_input=request.message,
+            images=[request.image] if request.image else None,
+            role="vision" if request.image else "coding",
+            model_override=coding_model if (coding_model and coding_model.lower() != "auto") else None,
+            provider_override=request.provider,
+            temperature=0.1,
+            max_tokens=4096,
+            timeout=600,
+        )
+        code_response = (res.get("text") or "").strip()
+        logger.info(f"✅ Code generated successfully ({len(code_response)} chars) via {res.get('provider')}/{res.get('model')}")
         return ChatResponse(
-            response="Code generation timed out. The model is taking too long to respond.",
-            status="error",
-            action_taken=None
+            response=code_response,
+            status="success",
+            action_taken="code_generation"
         )
     except Exception as e:
         import traceback
         logger.error(f"❌ Code generation error: {e}")
         logger.error(traceback.format_exc())
         return ChatResponse(
-            response=f"Code generation failed: {str(e) or 'Unknown error'}. Make sure Ollama is running and the model is installed (e.g. ollama pull deepseek-coder:6.7b or ollama pull qwen2.5-coder:7b).",
+            response=f"Code generation failed: {str(e) or 'Unknown error'}. Check your active provider/API settings in Settings.",
             status="error",
             action_taken=None
         )
+
+
+@app.get("/api/settings/llm")
+async def get_llm_settings():
+    """Return complete user LLM provider settings (local + cloud + custom) and driver catalog."""
+    from agent.core.llm_settings_store import VALID_DRIVERS, ROLE_KEYS, load_llm_settings
+
+    base_cfg = getattr(agent, "config", None) if agent else None
+    settings = load_llm_settings(base_yaml_cfg=base_cfg)
+    return {
+        "ok": True,
+        "settings": settings,
+        "drivers": list(VALID_DRIVERS),
+        "roles": list(ROLE_KEYS),
+    }
+
+
+@app.put("/api/settings/llm")
+async def update_llm_settings(payload: Dict[str, Any]):
+    """Save user LLM provider settings, hot-reload running agent & subsystems, and refresh model list."""
+    from agent.core.llm_provider import discover_coding_models
+    from agent.core.llm_settings_store import apply_user_llm_settings_to_config, save_llm_settings
+
+    base_cfg = getattr(agent, "config", None) if agent else None
+    updated = save_llm_settings(payload or {}, base_yaml_cfg=base_cfg)
+
+    if agent is not None and hasattr(agent, "reload_llm_config"):
+        agent.reload_llm_config()
+    else:
+        apply_user_llm_settings_to_config(base_cfg or {})
+
+    cfg_arg = _get_full_config()
+    try:
+        models = await discover_coding_models(cfg_arg)
+    except Exception:
+        models = []
+    return {"ok": True, "settings": updated, "models": models}
+
+
+@app.post("/api/settings/llm/test")
+async def test_llm_provider(payload: Dict[str, Any]):
+    """Test connectivity/authentication for any built-in or custom provider entry."""
+    from agent.core.llm_provider import test_provider_connection
+
+    return await test_provider_connection(payload or {})
+
+
+@app.post("/api/settings/llm/pull")
+async def pull_ollama_model(payload: Dict[str, Any]):
+    """Pull an Ollama model tag on the configured Ollama server."""
+    import httpx
+
+    model_name = str((payload or {}).get("model") or "").strip()
+    if not model_name:
+        raise HTTPException(status_code=400, detail="Model tag is required (e.g. qwen2.5-coder:3b)")
+    base_url = str((payload or {}).get("baseUrl") or _get_llm_config().get("ollama_url") or "http://127.0.0.1:11434").rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            resp = await client.post(
+                f"{base_url}/api/pull",
+                json={"name": model_name, "stream": False},
+            )
+        if resp.status_code == 200:
+            from agent.core.llm_provider import _MODEL_STATUS_CACHE
+            _MODEL_STATUS_CACHE.pop(model_name.lower(), None)
+            return {"ok": True, "message": f"Pulled '{model_name}' successfully."}
+        return {"ok": False, "message": f"Ollama returned HTTP {resp.status_code}: {resp.text[:240]}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"Pull failed: {exc}"}
 
 
 class CodingOpenFile(BaseModel):
@@ -1016,6 +1058,11 @@ class CodingHookRequest(BaseModel):
     history: List[Dict[str, str]] = []
     ask_before_editing: bool = False
     auto_approve_commands: bool = False
+    context_instructions: Optional[str] = None
+    mcp_servers: List[Dict[str, Any]] = []
+    auto_learn_knowledge: bool = False
+    security_policy: Optional[Dict[str, Any]] = None
+    hooks: List[Dict[str, Any]] = []
 
 
 class CodingCommandDecisionRequest(BaseModel):
@@ -1036,9 +1083,9 @@ async def coding_command_decision(req: CodingCommandDecisionRequest):
 
 @app.get("/api/coding/models")
 async def list_coding_models(include_unavailable: bool = False):
-    """Return available Ollama local/cloud and configured external LLM coding models."""
+    """Return available Ollama local/cloud and configured external/custom LLM models."""
     from agent.core.llm_provider import discover_coding_models
-    cfg_arg = {"llm": _get_llm_config()}
+    cfg_arg = _get_full_config()
     if include_unavailable:
         try:
             models = await discover_coding_models(cfg_arg, include_unavailable=True)
@@ -1060,9 +1107,7 @@ async def run_coding_hook_stream(req: CodingHookRequest, http_request: Request):
     if req.workspace_root and os.path.isdir(req.workspace_root):
         os.environ["ACTIVE_WORKSPACE_ROOT"] = os.path.abspath(req.workspace_root)
 
-    cfg = dict(getattr(agent, "config", None) or {})
-    if not cfg.get("llm"):
-        cfg["llm"] = _get_llm_config()
+    cfg = _get_full_config()
 
     queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
     cancelled = False
@@ -1085,6 +1130,11 @@ async def run_coding_hook_stream(req: CodingHookRequest, http_request: Request):
                 history=req.history,
                 ask_before_editing=req.ask_before_editing,
                 auto_approve_commands=req.auto_approve_commands,
+                context_instructions=req.context_instructions,
+                mcp_servers=req.mcp_servers,
+                auto_learn_knowledge=req.auto_learn_knowledge,
+                security_policy=req.security_policy,
+                hooks=req.hooks,
                 provider_override=req.provider,
                 api_key_override=req.api_key,
                 base_url_override=req.base_url,
@@ -1094,6 +1144,16 @@ async def run_coding_hook_stream(req: CodingHookRequest, http_request: Request):
         except asyncio.CancelledError:
             await _emit({"type": "aborted", "text": "Stopped by user."})
         except Exception as exc:
+            try:
+                from agent.coding.lifecycle_hooks import fire_lifecycle_hooks, load_lifecycle_hooks
+                await fire_lifecycle_hooks(
+                    load_lifecycle_hooks(req.workspace_root, req.hooks),
+                    "OnError",
+                    {"error": str(exc), "tool": "coding_run"},
+                    req.workspace_root,
+                )
+            except Exception:
+                pass
             from agent.core.llm_provider import mark_coding_model_unavailable, pick_best_auto_coding_model
 
             err_str = str(exc) or exc.__class__.__name__
@@ -1123,10 +1183,22 @@ async def run_coding_hook_stream(req: CodingHookRequest, http_request: Request):
             elif "connect" in low or "refused" in low or "timeout" in low:
                 code, title = 503, "Model provider unreachable"
 
-            suggested = "phi3:mini"
+            avail_match = re.search(r"available\s*\(\s*([\d.]+)\s*GiB", err_str, re.I)
+            avail_gib = float(avail_match.group(1)) if avail_match else None
+            excluded = {req.model_name.strip().lower()} if req.model_name else set()
+            suggested = (
+                "qwen2.5:1.5b"
+                if (avail_gib is not None and avail_gib < 2.0) or "phi3:mini" in excluded
+                else "phi3:mini"
+            )
             try:
-                picked = await pick_best_auto_coding_model(cfg, has_images=bool(req.images))
-                if picked and picked != req.model_name:
+                picked = await pick_best_auto_coding_model(
+                    cfg,
+                    has_images=bool(req.images),
+                    exclude_models=excluded,
+                    max_ram_gb=avail_gib,
+                )
+                if picked and picked.strip().lower() not in excluded:
                     suggested = picked
             except Exception:
                 pass
@@ -1519,73 +1591,73 @@ async def copilot_suggest(request: CopilotRequest):
     # But generally we should respect the classifier if we merge endpoints.
     # Here we assume this endpoint is called automatically by cursor movement (debounce).
     
-    llm_config = _get_llm_config()
-    fallback_model = "deepseek-coder:6.7b"
-    if request.model_name and request.model_name.strip():
-        coding_model = request.model_name.strip()
-    else:
-        # Inline suggest is usually low complexity; auto router is biased toward the simple model here.
-        coding_model = _auto_route_model(
-            llm_config=llm_config,
-            text=request.user_input or "",
-            kind="suggest",
-            fallback_model=llm_config.get("model_name") or fallback_model,
-        )
+    full_cfg = _get_full_config()
+    coding_model = await _resolve_coding_request_model(
+        full_cfg,
+        requested_model=request.model_name,
+        prompt_text=request.user_input or "",
+        kind="suggest",
+    )
 
-    import httpx
-    
-    # Construct prompt based on cursor position
-    # Simple FIM (Fill In Middle) approach or just suffix/prefix if model supports it
-    # For robust FIM, we need: <PRE>...<SUF>...<MID>
-    
-    lines = request.file_content.split('\\n')
-    # Safe indexing
-    cur_line_idx = max(0, min(len(lines)-1, request.cursor_line - 1))
-    
-    # Context window: 20 lines before, 5 after
+    lines = (request.file_content or "").splitlines()
+    cur_line_idx = max(0, min(max(len(lines), 1) - 1, request.cursor_line - 1))
     start_line = max(0, cur_line_idx - 20)
     end_line = min(len(lines), cur_line_idx + 5)
-    
     prefix_lines = lines[start_line:cur_line_idx]
-    current_line = lines[cur_line_idx]
-    # Split current line at cursor
+    current_line = lines[cur_line_idx] if lines else ""
     col_idx = max(0, request.cursor_column - 1)
     prefix_cur = current_line[:col_idx]
     suffix_cur = current_line[col_idx:]
-    
-    suffix_lines = lines[cur_line_idx+1:end_line]
-    
-    full_prefix = "\\n".join(prefix_lines + [prefix_cur])
-    full_suffix = "\\n".join([suffix_cur] + suffix_lines)
-    
-    prompt = f"<|fim_prefix|>{full_prefix}<|fim_suffix|>{full_suffix}<|fim_middle|>"
-    
+    suffix_lines = lines[cur_line_idx + 1:end_line] if lines else []
+    full_prefix = "\n".join(prefix_lines + [prefix_cur])
+    full_suffix = "\n".join([suffix_cur] + suffix_lines)
+
+    from agent.core.llm_provider import resolve_provider_connection, ainvoke_llm_chat
+    conn = resolve_provider_connection(full_cfg, model_name=coding_model, role="coding")
+
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
-                "http://localhost:11434/api/generate",
-                json={
-                    "model": coding_model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {
-                        "temperature": 0.1,
-                        "num_predict": 128, # Short completion
-                        "stop": ["\\n\\n", "}", "```"] # Stop tokens
-                    }
-                }
+        if conn["driver"] == "ollama":
+            import httpx
+            ollama_url = (conn["base_url"] or "http://127.0.0.1:11434").rstrip("/")
+            prompt = f"<|fim_prefix|>{full_prefix}<|fim_suffix|>{full_suffix}<|fim_middle|>"
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.post(
+                    f"{ollama_url}/api/generate",
+                    json={
+                        "model": conn["model_name"],
+                        "prompt": prompt,
+                        "stream": False,
+                        "options": {
+                            "temperature": 0.1,
+                            "num_predict": 128,
+                            "stop": ["\n\n", "}", "```"],
+                        },
+                    },
+                )
+                if response.status_code == 200:
+                    text = response.json().get("response", "").strip("\n")
+                    if text:
+                        return CopilotResponse(suggestions=[{"text": text}], intent="inline_suggest")
+        else:
+            fim_prompt = (
+                "Complete ONLY the code right at `<CURSOR>` (return just the short completion text, no markdown):\n"
+                f"{full_prefix}<CURSOR>{full_suffix}"
             )
-            
-            if response.status_code == 200:
-                text = response.json().get("response", "").strip("\\n")
-                if text:
-                    return CopilotResponse(
-                        suggestions=[{"text": text}],
-                        intent="inline_suggest"
-                    )
+            res = await ainvoke_llm_chat(
+                full_cfg,
+                user_input=fim_prompt,
+                role="coding",
+                model_override=coding_model,
+                temperature=0.1,
+                max_tokens=96,
+                timeout=10,
+            )
+            text = (res.get("text") or "").strip()
+            if text:
+                return CopilotResponse(suggestions=[{"text": text}], intent="inline_suggest")
     except Exception as e:
         logger.error(f"Suggest failed: {e}")
-        
+
     return CopilotResponse(suggestions=[])
 
 @app.post("/api/copilot/refactor", response_model=CopilotResponse)
@@ -1600,18 +1672,13 @@ async def copilot_refactor(request: CopilotRequest):
     context_code = request.selection or request.file_content
     instruction = request.user_input
     
-    llm_config = _get_llm_config()
-    fallback_model = "deepseek-coder:6.7b"
-    if request.model_name and request.model_name.strip():
-        coding_model = request.model_name.strip()
-    else:
-        # Refactors are generally complex; router will usually choose the complex model.
-        coding_model = _auto_route_model(
-            llm_config=llm_config,
-            text=f"{instruction or ''}\n\n{context_code or ''}",
-            kind="refactor",
-            fallback_model=llm_config.get("model_name") or fallback_model,
-        )
+    full_cfg = _get_full_config()
+    coding_model = await _resolve_coding_request_model(
+        full_cfg,
+        requested_model=request.model_name,
+        prompt_text=f"{instruction or ''}\n\n{context_code or ''}",
+        kind="refactor",
+    )
 
     prompt = f"""You are a coding expert. Refactor the following code based on instructions.
 Instruction: {instruction}
@@ -1623,72 +1690,48 @@ Code to Refactor:
 
 Return ONLY the code block with the refactored code. Do not explain.
 """
-    import httpx
     try:
-        async with httpx.AsyncClient(timeout=300.0) as client:  # 5 min — large models (480B) can be slow
-             response = await client.post(
-                "http://localhost:11434/api/generate",
-                json={
-                    "model": coding_model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {"temperature": 0.2}
-                }
+        from agent.core.llm_provider import ainvoke_llm_chat
+        res = await ainvoke_llm_chat(
+            full_cfg,
+            user_input=prompt,
+            role="coding",
+            model_override=coding_model if (coding_model and coding_model.lower() != "auto") else None,
+            temperature=0.2,
+            max_tokens=4096,
+            timeout=300,
+        )
+        new_code = res.get("text", "")
+        if new_code:
+            match = re.search(r"```(?:\w+)?\n(.*?)```", new_code, re.DOTALL)
+            if match:
+                new_code = match.group(1).strip()
+
+            full_content = request.file_content
+            if request.selection and request.selection in full_content:
+                full_content = full_content.replace(request.selection, new_code, 1)
+            else:
+                full_content = new_code
+
+            pid = file_guard.create_proposal("modify", request.file_path, full_content)
+
+            import difflib
+            diff = "".join(difflib.unified_diff(
+                request.file_content.splitlines(keepends=True),
+                full_content.splitlines(keepends=True),
+                fromfile="Original",
+                tofile="Refactored"
+            ))
+
+            return CopilotResponse(
+                diff=diff,
+                proposal_id=pid,
+                intent="refactor_file"
             )
-             if response.status_code == 200:
-                 new_code = response.json().get("response", "")
-                 # Extract code block
-                 import re
-                 match = re.search(r"```(?:\w+)?\n(.*?)```", new_code, re.DOTALL)
-                 if match:
-                     new_code = match.group(1).strip()
-                 
-                 # Create simple diff or just return new content as proposal
-                 # For simplicity in this iteration, we propose REPLACING the selection or file
-                 
-                 # 1. Create Proposal
-                 # If modification: we need the whole file content ideally to produce clean diffs for the UI
-                 # OR the UI handles replacement of selection.
-                 # Let's assume the UI will replace `selection` with `new_code`.
-                 
-                 # IMPORTANT: We need to register this proposal securely
-                 # Since we don't have the full file state here easily reconstructed without re-reading,
-                 # we will trust the UI to send the APPLY request, BUT we must enforce it via proposal ID if we stored it.
-                 # However, `verify_and_apply` in file_safety writes to disk.
-                 # So we need the FULL content to write to disk.
-                 
-                 # Reconstruct full content
-                 full_content = request.file_content
-                 if request.selection and request.selection in full_content:
-                     full_content = full_content.replace(request.selection, new_code, 1)
-                 else:
-                     # Fallback: if selection doesn't match or was the whole file,
-                     # treat the LLM output as the new full file content.
-                     full_content = new_code
-                 
-                 pid = file_guard.create_proposal("modify", request.file_path, full_content)
-                 
-                 # Generate diff for display (Unified Diff)
-                 import difflib
-                 diff = "".join(difflib.unified_diff(
-                     request.file_content.splitlines(keepends=True),
-                     full_content.splitlines(keepends=True),
-                     fromfile="Original",
-                     tofile="Refactored"
-                 ))
-                 
-                 return CopilotResponse(
-                     diff=diff,
-                     proposal_id=pid,
-                     intent="refactor_file"
-                 )
-    except httpx.TimeoutException:
-        logger.error("Refactor timed out (model took >300s)")
-        raise HTTPException(504, "Refactor timed out. The model is taking too long — try selecting a smaller code block or use a faster model.")
     except Exception as e:
         logger.error(f"Refactor failed: {e}")
         raise HTTPException(500, str(e) or "Refactor failed (unknown error)")
-        
+
     return CopilotResponse(intent="failed")
 
 @app.post("/api/copilot/explain", response_model=CopilotResponse)
@@ -1698,17 +1741,13 @@ async def copilot_explain(request: CopilotRequest):
     if not context_code:
         return CopilotResponse(explanation="No code provided to explain.", intent="explain_code")
 
-    llm_config = _get_llm_config()
-    fallback_model = "deepseek-coder:6.7b"
-    if request.model_name and request.model_name.strip():
-        coding_model = request.model_name.strip()
-    else:
-        coding_model = _auto_route_model(
-            llm_config=llm_config,
-            text=context_code,
-            kind="explain",
-            fallback_model=llm_config.get("model_name") or fallback_model,
-        )
+    full_cfg = _get_full_config()
+    coding_model = await _resolve_coding_request_model(
+        full_cfg,
+        requested_model=request.model_name,
+        prompt_text=context_code,
+        kind="explain",
+    )
 
     prompt = f"""You are an expert code reviewer. Explain the following code clearly and concisely.
 
@@ -1724,35 +1763,143 @@ Provide:
 
 Be clear, structured, and helpful."""
 
-    import httpx
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            response = await client.post(
-                "http://localhost:11434/api/generate",
-                json={
-                    "model": coding_model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {"temperature": 0.3}
-                }
-            )
-            if response.status_code == 200:
-                explanation = response.json().get("response", "").strip()
-                if explanation:
-                    return CopilotResponse(explanation=explanation, intent="explain_code")
-                return CopilotResponse(explanation="Model returned an empty response.", intent="explain_code")
-            else:
-                error_detail = response.text[:200]
-                logger.error(f"Explain: Ollama returned {response.status_code}: {error_detail}")
-                return CopilotResponse(
-                    explanation=f"Ollama returned status {response.status_code}. Make sure model '{coding_model}' is available (run: ollama pull {coding_model}).",
-                    intent="explain_code"
-                )
+        from agent.core.llm_provider import ainvoke_llm_chat
+        res = await ainvoke_llm_chat(
+            full_cfg,
+            user_input=prompt,
+            role="coding",
+            model_override=coding_model if (coding_model and coding_model.lower() != "auto") else None,
+            temperature=0.3,
+            max_tokens=2048,
+            timeout=120,
+        )
+        explanation = (res.get("text") or "").strip()
+        if explanation:
+            return CopilotResponse(explanation=explanation, intent="explain_code")
+        return CopilotResponse(explanation="Model returned an empty response.", intent="explain_code")
     except Exception as e:
         logger.error(f"Explain failed: {e}")
         return CopilotResponse(explanation=f"Explain failed: {str(e)}", intent="explain_code")
 
-    return CopilotResponse(explanation="Could not generate explanation.", intent="explain_code")
+
+class InlineEditRequest(BaseModel):
+    file_path: str
+    file_content: str
+    original_code: str  # The selected code range
+    instruction: str
+    language: str = "plaintext"
+    selection_start_line: int = 1
+    selection_end_line: int = 1
+    model_name: Optional[str] = None
+
+
+@app.post("/api/copilot/inline-edit")
+async def copilot_inline_edit(request: InlineEditRequest, http_request: Request):
+    """
+    Streaming inline-edit endpoint.
+    Streams NDJSON events for real-time inline code editing.
+    """
+    full_cfg = _get_full_config()
+    coding_model = await _resolve_coding_request_model(
+        full_cfg,
+        requested_model=request.model_name,
+        prompt_text=f"{request.instruction}\n\n{request.original_code}",
+        kind="inline_edit",
+    )
+
+    lines = (request.file_content or "").splitlines()
+    ctx_start = max(0, request.selection_start_line - 15)
+    ctx_end = min(len(lines), request.selection_end_line + 15)
+    surrounding_context = "\n".join(
+        f"{idx + 1}: {lines[idx]}" for idx in range(ctx_start, ctx_end)
+    )
+
+    if request.original_code.strip():
+        target_section = f"""Code to edit (lines {request.selection_start_line}-{request.selection_end_line}):
+```
+{request.original_code}
+```
+
+Surrounding file context:
+```
+{surrounding_context}
+```
+
+RULES:
+- Return ONLY the replacement code for the selected lines inside a single fenced code block
+- Do NOT include surrounding untouched lines inside your replacement code block
+- Preserve existing indentation style and conventions"""
+    else:
+        target_section = f"""Insert/generate code at line {request.selection_start_line}.
+Surrounding file context:
+```
+{surrounding_context}
+```
+
+RULES:
+- Return ONLY the new code to insert at line {request.selection_start_line} inside a single fenced code block
+- Match surrounding indentation style and conventions"""
+
+    prompt = f"""You are an expert code editor. Edit the following code according to the instruction.
+
+Instruction: {request.instruction}
+Language: {request.language}
+File: {request.file_path}
+
+{target_section}
+"""
+
+    async def _stream():
+        try:
+            from agent.core.llm_provider import ainvoke_llm_chat
+            res = await ainvoke_llm_chat(
+                full_cfg,
+                user_input=prompt,
+                role="coding",
+                model_override=coding_model if (coding_model and coding_model.lower() != "auto") else None,
+                temperature=0.15,
+                max_tokens=4096,
+                timeout=120,
+            )
+            raw = (res.get("text") or "").replace("\r\n", "\n")
+            if not raw.strip():
+                err_msg = res.get("error") or "Model returned an empty response."
+                yield json.dumps({"type": "error", "message": err_msg}) + "\n"
+                return
+
+            match = re.search(r"```(?:[\w.+-]+)?\n(.*?)```", raw, re.DOTALL)
+            new_code = match.group(1).rstrip("\n") if match else raw.strip()
+
+            # Stream in chunks for progress feedback
+            chunk_size = 80
+            for i in range(0, len(new_code), chunk_size):
+                if await http_request.is_disconnected():
+                    return
+                chunk = new_code[i:i + chunk_size]
+                yield json.dumps({"type": "chunk", "text": chunk}) + "\n"
+
+            explanation = ""
+            if raw != new_code:
+                parts = raw.split("```")
+                for idx, part in enumerate(parts):
+                    if idx % 2 == 0 and part.strip():
+                        explanation = part.strip()
+                        break
+
+            yield json.dumps({
+                "type": "done",
+                "newCode": new_code,
+                "explanation": explanation or "Ready to apply inline edit.",
+            }) + "\n"
+
+        except asyncio.CancelledError:
+            yield json.dumps({"type": "error", "message": "Request cancelled."}) + "\n"
+        except Exception as e:
+            logger.error(f"Inline edit failed: {e}")
+            yield json.dumps({"type": "error", "message": str(e) or "Inline edit failed"}) + "\n"
+
+    return StreamingResponse(_stream(), media_type="application/x-ndjson")
 
 
 @app.post("/api/copilot/apply-diff")
@@ -2119,14 +2266,14 @@ async def voice_respond(request: Request):
     
     # Generate LLM response
     try:
-        llm_config = {}
-        if agent and hasattr(agent, 'config'):
-            llm_config = agent.config.get('llm', {})
+        full_cfg = _get_full_config()
+        llm_config = full_cfg.get('llm', {})
         
         llm = LLMInterface(
-            api_key=llm_config.get('api_key', 'ollama'),
-            model_name=llm_config.get('model_name', 'kimi-k2.5:cloud'),
-            provider=llm_config.get('provider', 'ollama')
+            api_key=llm_config.get('api_key', ''),
+            model_name=llm_config.get('model_name', ''),
+            provider=llm_config.get('provider', ''),
+            app_config=full_cfg,
         )
         
         system_prompt, user_message = conversation_manager.build_llm_prompt(conv, speech_result)
@@ -2816,16 +2963,23 @@ Fill chart_y_min, chart_y_max, entry_price, stop_loss, target_price with REAL nu
     user_prompt = f"Chart: {detected_asset}. Read Y-axis min/max prices. Output JSON with chart_y_min, chart_y_max, entry_price, stop_loss, target_price."
     
     try:
-        # Send base64 image to the local Vision LLM using the specifically configured vision model
-        vision_model = agent.config.get('llm', {}).get('vision_model', 'llava')
-        logger.info(f"Triggering Neural Vision analysis using model: {vision_model}")
-        
-        response = agent._llm_runtime.chat(
+        # Send base64 image to the configured Vision LLM provider/model
+        full_cfg = _get_full_config()
+        from agent.core.llm_provider import ainvoke_llm_chat, resolve_provider_connection
+
+        conn = resolve_provider_connection(full_cfg, role="vision")
+        logger.info(f"Triggering Neural Vision analysis using {conn.get('provider_id')}/{conn.get('model_name')}")
+        res = await ainvoke_llm_chat(
+            full_cfg,
             system_prompt=sys_prompt,
             user_input=user_prompt,
             images=[request.image],
-            model_name=vision_model
+            role="vision",
+            temperature=0.1,
+            max_tokens=1024,
+            timeout=120,
         )
+        response = res.get("text", "")
         
         # Parse the JSON response
         try:

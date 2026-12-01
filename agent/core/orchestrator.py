@@ -71,9 +71,17 @@ class Orchestrator:
         
         # LLM and reasoning
         llm_config = self.config.get('llm', {})
+        prov_name = str(llm_config.get('provider') or 'ollama').lower()
+        backend = (
+            LLMBackend.OLLAMA
+            if prov_name == 'ollama'
+            else (LLMBackend.LLAMA_CPP if prov_name == 'llamacpp' else LLMBackend.UNIVERSAL)
+        )
         self.llm_runtime = LocalLLMRuntime(
-            backend=LLMBackend.OLLAMA if llm_config.get('provider') == 'ollama' else LLMBackend.LLAMA_CPP,
-            model_name=llm_config.get('model_name', 'phi3:mini')
+            backend=backend,
+            model_name=llm_config.get('model_name', 'phi3:mini'),
+            config=llm_config,
+            app_config=self.config,
         )
         self.reasoning_engine = ReasoningEngine(
             llm_interface=self.llm_runtime,
@@ -96,13 +104,19 @@ class Orchestrator:
         self.logger.info("Orchestrator v2.0 initialized.")
     
     def _load_config(self, path: str) -> dict:
-        """Load configuration from YAML."""
+        """Load configuration from YAML overlaid with persistent user LLM settings."""
+        cfg: dict = {}
         try:
             with open(path, 'r') as f:
-                return yaml.safe_load(f) or {}
+                cfg = yaml.safe_load(f) or {}
         except Exception as e:
             self.logger.warning(f"Could not load config: {e}")
-            return {}
+        try:
+            from agent.core.llm_settings_store import apply_user_llm_settings_to_config
+            apply_user_llm_settings_to_config(cfg)
+        except Exception as e:
+            self.logger.debug(f"Could not overlay user LLM settings: {e}")
+        return cfg
     
     def _register_handlers(self):
         """Register command handlers."""

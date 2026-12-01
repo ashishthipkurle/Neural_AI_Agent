@@ -16,6 +16,7 @@ class LLMBackend(Enum):
     """Supported LLM backend types."""
     OLLAMA = "ollama"
     LLAMA_CPP = "llama_cpp"
+    UNIVERSAL = "universal"
 
 
 @dataclass
@@ -295,37 +296,84 @@ class LocalLLMRuntime:
         backend: LLMBackend = LLMBackend.OLLAMA,
         model_name: str = "phi3:mini",
         model_path: Optional[str] = None,
-        config: Dict[str, Any] = None
+        config: Dict[str, Any] = None,
+        app_config: Optional[Dict[str, Any]] = None,
     ):
         """
-        Initialize the Local LLM Runtime.
+        Initialize the Unified LLM Runtime (supports Ollama, Hugging Face API/Local,
+        LM Studio, llama.cpp, OpenAI, Anthropic, Gemini, and custom providers).
         """
         self.logger = logging.getLogger("LocalLLMRuntime")
         self.backend_type = backend
         self.config = config or {}
+        self.app_config = app_config if app_config is not None else {"llm": self.config}
         self._backend: Optional[BaseLLMBackend] = None
         self.last_tps: float = 0.0  # Track performance
-        
-        # Initialize appropriate backend
+        self.model_name = model_name
+        self.model_path = model_path
+
+        # Initialize local fallback backend cleanly
         if backend == LLMBackend.OLLAMA:
             self._backend = OllamaBackend(
                 model_name=model_name,
                 base_url=self.config.get('ollama_url', 'http://localhost:11434')
             )
-        elif backend == LLMBackend.LLAMA_CPP:
-            if not model_path:
-                self.logger.error("model_path required for llama-cpp backend")
-            else:
-                self._backend = LlamaCppBackend(
-                    model_path=model_path,
-                    n_ctx=self.config.get('context_size', 4096),
-                    n_gpu_layers=self.config.get('gpu_layers', -1)
-                )
-        
+        elif backend == LLMBackend.LLAMA_CPP and model_path:
+            self._backend = LlamaCppBackend(
+                model_path=model_path,
+                n_ctx=self.config.get('context_size', 4096),
+                n_gpu_layers=self.config.get('gpu_layers', -1)
+            )
+
         self.logger.info(f"LocalLLMRuntime initialized with backend: {backend.value}")
-    
+
+    def update_config(self, app_config: Dict[str, Any]) -> None:
+        """Hot-reload runtime configuration when user edits Settings."""
+        self.app_config = app_config or {}
+        self.config = self.app_config.get("llm", {}) or {}
+        new_model = self.config.get("model_name") or self.model_name
+        new_driver = str(self.config.get("provider") or "ollama").lower()
+        self.model_name = new_model
+        if new_driver == "ollama":
+            self.backend_type = LLMBackend.OLLAMA
+            self._backend = OllamaBackend(
+                model_name=new_model,
+                base_url=self.config.get("ollama_url", "http://127.0.0.1:11434"),
+            )
+        else:
+            self.backend_type = LLMBackend.UNIVERSAL
+
     def is_available(self) -> bool:
-        """Check if the LLM runtime is available."""
+        """Check if the configured LLM runtime (Ollama, Hugging Face, Cloud API, or Custom) is ready."""
+        try:
+            from agent.core.llm_provider import resolve_provider_connection
+            from agent.core.llm_settings_store import get_runtime_llm_config
+
+            eff_cfg = get_runtime_llm_config(self.app_config)
+            conn = resolve_provider_connection(eff_cfg, role="general")
+            driver = conn.get("driver", "ollama")
+            if driver == "ollama":
+                if self._backend and isinstance(self._backend, OllamaBackend):
+                    self._backend.base_url = conn.get("base_url") or self._backend.base_url
+                    return self._backend.is_available()
+                return False
+            if driver in ("openai", "anthropic", "gemini", "openrouter", "deepseek", "groq", "huggingface_api"):
+                return bool(conn.get("api_key"))
+            if driver == "openai_compatible":
+                return bool(conn.get("base_url"))
+            if driver == "huggingface_local":
+                try:
+                    import transformers  # noqa: F401
+                    import torch  # noqa: F401
+                    return bool(conn.get("model_name"))
+                except ImportError:
+                    return False
+            if driver == "llamacpp":
+                import os as _os
+                path = conn.get("base_url") or self.model_path or ""
+                return bool(path and _os.path.isfile(path))
+        except Exception:
+            pass
         return self._backend is not None and self._backend.is_available()
     
     def generate(
@@ -387,78 +435,38 @@ class LocalLLMRuntime:
         else:
              yield from self._backend.generate_stream(full_prompt, config or GenerationConfig())
     
-    def chat(self, system_prompt: str, user_input: str, images: Optional[List[str]] = None, model_name: Optional[str] = None) -> str:
+    def chat(
+        self,
+        system_prompt: str,
+        user_input: str,
+        images: Optional[List[str]] = None,
+        model_name: Optional[str] = None,
+        role: str = "general",
+        provider_override: Optional[str] = None,
+    ) -> str:
         """
-        Simple chat interface for compatibility.
+        Unified chat completion supporting Ollama, Hugging Face, Cloud APIs, and custom servers.
         """
-        if not self._backend or not isinstance(self._backend, OllamaBackend):
-            # Fall back to generate for non-Ollama backends
-            result = self.generate(user_input, system_prompt=system_prompt, images=images)
-            self.last_tps = result.tokens_per_second
-            return result.text
-        
-        # Use native Ollama API with explicit num_ctx to prevent unconstrained 26GB memory allocations
-        start_time = time.time()
         try:
-            import requests
+            from agent.core.llm_provider import invoke_llm_chat
+            from agent.core.llm_settings_store import get_runtime_llm_config
 
-            target_model = model_name if model_name else self._backend.model_name
-            user_msg = {"role": "user", "content": user_input}
-            if images:
-                user_msg["images"] = images
-
-            messages = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            messages.append(user_msg)
-
-            payload = {
-                "model": target_model,
-                "messages": messages,
-                "stream": False,
-                "options": {
-                    "num_ctx": 4096,
-                    "temperature": 0.7,
-                    "num_predict": 1024,
-                }
-            }
-
-            resp = requests.post(
-                f"{self._backend.base_url}/api/chat",
-                json=payload,
-                timeout=120
+            eff_cfg = get_runtime_llm_config(self.app_config)
+            res = invoke_llm_chat(
+                eff_cfg,
+                system_prompt=system_prompt,
+                user_input=user_input,
+                images=images,
+                role=role,
+                model_override=model_name,
+                provider_override=provider_override,
+                temperature=0.7 if role != "vision" else 0.1,
+                max_tokens=1024,
+                timeout=120,
             )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                msg = data.get("message", {}).get("content", "").strip()
-                eval_count = data.get("eval_count", 0)
-                eval_duration = data.get("eval_duration", 0)
-                if eval_duration > 0:
-                    self.last_tps = eval_count / (eval_duration / 1e9)
-                return msg
-
-            # If model returned error, log and try fallback model
-            err_data = resp.text
-            self.logger.error(f"Ollama native /api/chat returned status {resp.status_code}: {err_data}")
-            
-            # Auto-fallback to ultra-lightweight qwen2.5:1.5b if system RAM is constrained
-            if "requires more system memory" in err_data.lower() and target_model != "qwen2.5:1.5b":
-                self.logger.warning(f"Target model '{target_model}' exceeded available RAM. Seamlessly falling back to lightweight qwen2.5:1.5b...")
-                payload["model"] = "qwen2.5:1.5b"
-                payload["options"]["num_ctx"] = 2048
-                fallback_resp = requests.post(f"{self._backend.base_url}/api/chat", json=payload, timeout=120)
-                if fallback_resp.status_code == 200:
-                    fb_data = fallback_resp.json()
-                    fb_msg = fb_data.get("message", {}).get("content", "").strip()
-                    eval_count = fb_data.get("eval_count", 0)
-                    eval_duration = fb_data.get("eval_duration", 0)
-                    if eval_duration > 0:
-                        self.last_tps = eval_count / (eval_duration / 1e9)
-                    return fb_msg
-
-            return f"Error from Ollama ({resp.status_code}): {err_data}"
-
+            if res.get("tps", 0.0) > 0:
+                self.last_tps = float(res["tps"])
+            return str(res.get("text") or "")
         except Exception as e:
             self.logger.error(f"Chat failed: {e}")
             return f"Error: {e}"

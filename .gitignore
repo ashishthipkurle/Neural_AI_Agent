@@ -58,3 +58,8 @@ captures/
 temp/
 dbs/
 *.db
+*.tsbuildinfo
+desktop/.tmp-phase*.cjs
+agent/db/
+agent_data/
+agent/data/llm_settings.json

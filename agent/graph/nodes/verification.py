@@ -53,7 +53,7 @@ async def verification_node(state: AgentState, config: RunnableConfig) -> Dict[s
     from agent.core.llm_provider import get_llm
 
     app_config = config.get("configurable", {}).get("app_config", {})
-    llm = get_llm(app_config, temperature=0.0)
+    llm = get_llm(app_config, temperature=0.0, role="fast")
 
     # Build verification context
     intent = state.get("intent", {})

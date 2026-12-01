@@ -68,7 +68,13 @@ def load_config(config_path: str = "agent/config/settings.yaml") -> dict:
             content = f.read()
             # Expand environment variables like ${VAR}
             expanded_content = os.path.expandvars(content)
-            return yaml.safe_load(expanded_content) or {}
+            cfg = yaml.safe_load(expanded_content) or {}
+            try:
+                from agent.core.llm_settings_store import apply_user_llm_settings_to_config
+                apply_user_llm_settings_to_config(cfg)
+            except Exception as exc:
+                logger.warning(f"Could not merge user LLM settings: {exc}")
+            return cfg
     except Exception as e:
         logger.error(f"Failed to load config: {e}")
         return {}
@@ -276,26 +282,28 @@ class NeuralAgent:
             pass
 
     def _init_llm(self):
-        """Initialize local LLM runtime."""
+        """Initialize unified LLM runtime (local Ollama, HF, /v1, or cloud APIs)."""
         logger.info("Initializing LLM runtime...")
         
         try:
             from agent.core.llm import LocalLLMRuntime, LLMBackend
+            from agent.core.llm_provider import resolve_provider_connection
             import requests
             import time
             
             llm_config = self.config.get('llm', {})
-            provider = llm_config.get('provider', 'ollama')
-            model_name = llm_config.get('model_name', 'phi3:mini')
+            conn = resolve_provider_connection(self.config, role='general')
+            driver = conn.get('driver', 'ollama')
+            model_name = conn.get('model_name') or llm_config.get('model_name', 'phi3:mini')
             
-            if provider == 'ollama':
-                base_url = llm_config.get('ollama_url', 'http://localhost:11434')
+            if driver == 'ollama':
+                base_url = conn.get('base_url') or llm_config.get('ollama_url', 'http://127.0.0.1:11434')
                 logger.info(f"Checking Ollama at {base_url}...")
                 start_time = time.time()
                 ollama_ready = False
-                while time.time() - start_time < 60:
+                while time.time() - start_time < 15:
                     try:
-                        resp = requests.get(f"{base_url}/api/tags", timeout=2)
+                        resp = requests.get(f"{base_url.rstrip('/')}/api/tags", timeout=2)
                         if resp.status_code == 200:
                             ollama_ready = True
                             break
@@ -305,23 +313,51 @@ class NeuralAgent:
                     time.sleep(2)
                 
                 if not ollama_ready:
-                    logger.error(f"Ollama failed to respond at {base_url} after 60s. Continuing, but LLM features will be degraded.")
-            
-            
-            backend = LLMBackend.OLLAMA if provider == 'ollama' else LLMBackend.LLAMA_CPP
+                    logger.warning(f"Ollama did not respond at {base_url} within 15s. Continuing — you can also configure another provider in Settings.")
+
+            backend = (
+                LLMBackend.OLLAMA
+                if driver == 'ollama'
+                else (LLMBackend.LLAMA_CPP if driver == 'llamacpp' else LLMBackend.UNIVERSAL)
+            )
             
             self._llm_runtime = LocalLLMRuntime(
                 backend=backend,
                 model_name=model_name,
-                config=llm_config
+                config=llm_config,
+                app_config=self.config,
             )
             
             if self._llm_runtime.is_available():
-                logger.info(f"✓ LLM runtime initialized ({provider}/{model_name})")
+                logger.info(f"✓ LLM runtime initialized ({conn.get('provider_id', driver)}/{model_name})")
             else:
-                logger.warning("⚠ LLM runtime not available - ensure Ollama is running")
+                logger.warning("⚠ Configured LLM provider not ready yet — configure or test providers in Settings.")
         except Exception as e:
             logger.error(f"✗ LLM initialization failed: {e}")
+
+    def reload_llm_config(self, updated_llm_cfg: Optional[Dict[str, Any]] = None) -> None:
+        """Hot-reload user LLM settings across runtime, LangGraph, pipeline, and vision tools."""
+        try:
+            from agent.core.llm_settings_store import apply_user_llm_settings_to_config
+
+            if isinstance(updated_llm_cfg, dict):
+                self.config["llm"] = updated_llm_cfg
+            else:
+                apply_user_llm_settings_to_config(self.config)
+
+            if self._llm_runtime and hasattr(self._llm_runtime, "update_config"):
+                self._llm_runtime.update_config(self.config)
+            if self._langgraph_runtime:
+                self._langgraph_runtime.app_config["llm"] = self.config.get("llm", {})
+            if self._tool_router and getattr(self._tool_router, "vision_tools", None):
+                self._tool_router.vision_tools.vision_model = self.config.get("llm", {}).get("vision_model", "llava:latest")
+            if getattr(self, "pipeline", None) and getattr(self.pipeline, "intent_parser", None):
+                self.pipeline.intent_parser.config = self.config
+            logger.info(
+                f"🔄 Reloaded live LLM config: general={self.config.get('llm', {}).get('provider_id')}/{self.config.get('llm', {}).get('model_name')}"
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to reload LLM config: {exc}")
     
     def _init_memory(self):
         """Initialize memory systems."""
@@ -690,7 +726,6 @@ class NeuralAgent:
                         return await self._agent._execute_phantom_query(text, source=source, task_id=f"tg-vajra-{int(time.time())}")
 
                     if chosen == "coding":
-                        coding_model = (self._agent.config or {}).get("llm", {}).get("coding_model") or "deepseek-coder:6.7b"
                         if getattr(self._agent, "_langgraph_runtime", None):
                             try:
                                 out = await self._agent._langgraph_runtime.process(
@@ -711,7 +746,8 @@ class NeuralAgent:
                                 "You are Shilpi, a senior software architect & coding engineer. Provide clean, exact code and explanations.",
                                 text,
                                 image_data and [image_data],
-                                coding_model,
+                                None,
+                                "coding",
                             )
                         return await self._agent.process_input(text, source=source, image_data=image_data)
 
@@ -739,6 +775,9 @@ class NeuralAgent:
                                 self._agent._llm_runtime.chat,
                                 "You are Kubera, an institutional quantitative trading and market risk advisor. Be analytical and concise.",
                                 text,
+                                None,
+                                None,
+                                "trading",
                             )
                         return await self._agent.process_input(text, source=source, image_data=image_data)
 
@@ -781,7 +820,10 @@ class NeuralAgent:
         text: str, 
         source: str = "local", 
         image_data: str = None,
-        proposal_mode: bool = False
+        proposal_mode: bool = False,
+        model_override: Optional[str] = None,
+        provider_override: Optional[str] = None,
+        role_override: Optional[str] = None,
     ) -> Any:
         """
         Process user input and coordinate execution.
@@ -974,7 +1016,13 @@ class NeuralAgent:
                 if source == "local" and self.sync_broadcast:
                     self.sync_broadcast("status", "system", "PHANTOM analyzing...", task_id)
 
-                response = await self._execute_phantom_query(text, source, task_id)
+                response = await self._execute_phantom_query(
+                    text,
+                    source,
+                    task_id,
+                    model_override=model_override,
+                    provider_override=provider_override,
+                )
 
                 # Memory
                 if self._short_term_memory:
@@ -1028,7 +1076,12 @@ class NeuralAgent:
                 if search_context:
                     enhanced_input = f"{search_context}\nUser question: {text}\n\nAnswer the user's question directly and concisely based on the reference data above. Give a short, factual answer."
 
-                response = await self._chat_with_llm(enhanced_input)
+                response = await self._chat_with_llm(
+                    enhanced_input,
+                    role=role_override or "general",
+                    model_override=model_override,
+                    provider_override=provider_override,
+                )
 
                 # Broadcast + Speak (local only)
                 if source == "local" and self.sync_broadcast:
@@ -1168,7 +1221,16 @@ class NeuralAgent:
 
                     elif intent.action == "chat_tool":
                         msg_param = intent.parameters.get("message", "")
-                        step_response = msg_param if msg_param and msg_param != text else await self._chat_with_llm(text)
+                        step_response = (
+                            msg_param
+                            if msg_param and msg_param != text
+                            else await self._chat_with_llm(
+                                text,
+                                role=role_override or "general",
+                                model_override=model_override,
+                                provider_override=provider_override,
+                            )
+                        )
                         
                     elif intent.action == "telegram_gui_send":
                         contact = intent.parameters.get("contact", "")
@@ -1197,7 +1259,12 @@ class NeuralAgent:
                                 if intent.action in ["search_online", "search_memory"] and result.success:
                                     truncated = raw_response[:2000] if len(raw_response) > 2000 else raw_response
                                     prompt = f"User Question: {text}\n\nSearch Results:\n{truncated}\n\nBased ONLY on the search results above, provide a direct, formal British answer addressing the user as sir. Be concise."
-                                    step_response = await self._chat_with_llm(prompt)
+                                    step_response = await self._chat_with_llm(
+                                        prompt,
+                                        role=role_override or "general",
+                                        model_override=model_override,
+                                        provider_override=provider_override,
+                                    )
                                 else:
                                     step_response = raw_response
 
@@ -1303,7 +1370,7 @@ class NeuralAgent:
             # ---------------------------------------------------------
             if hasattr(self, 'pipeline') and self.pipeline:
                 ctx = await self.pipeline.execute(
-                    user_input=user_input, 
+                    user_input=text, 
                     source=source, 
                     image_data=image_data,
                     user_id="local_owner"
@@ -1315,7 +1382,7 @@ class NeuralAgent:
             # Parse intent
             from agent.core.intent import IntentParser
             parser = IntentParser(self.config)
-            intents = parser.parse(user_input)
+            intents = parser.parse(text)
             
             response = None
             
@@ -1404,7 +1471,7 @@ class NeuralAgent:
                                 # Truncate to prevent context overflow
                                 truncated = raw_response[:2000] if len(raw_response) > 2000 else raw_response
                                 
-                                synthesis_prompt = f"""User Question: {user_input}
+                                synthesis_prompt = f"""User Question: {text}
 
 Search Results:
 {truncated}
@@ -1413,7 +1480,12 @@ Based ONLY on the search results above, provide a direct, formal British respons
 Be concise (1-3 sentences). If a specific name or fact is mentioned, state it clearly.
 Do NOT say "according to the search results" - just answer directly."""
 
-                                step_response = await self._chat_with_llm(synthesis_prompt)
+                                step_response = await self._chat_with_llm(
+                                    synthesis_prompt,
+                                    role=role_override or "general",
+                                    model_override=model_override,
+                                    provider_override=provider_override,
+                                )
                             else:
                                 step_response = raw_response
 
@@ -1426,9 +1498,20 @@ Do NOT say "according to the search results" - just answer directly."""
             # 2. CONVERSION / ASSISTANT RESPONSE
             if not response:
                 if image_data:
-                    response = await self._chat_with_llm(user_input, images=[image_data])
+                    response = await self._chat_with_llm(
+                        text,
+                        images=[image_data],
+                        role=role_override or "general",
+                        model_override=model_override,
+                        provider_override=provider_override,
+                    )
                 else:
-                    response = await self._chat_with_llm(user_input)
+                    response = await self._chat_with_llm(
+                        text,
+                        role=role_override or "general",
+                        model_override=model_override,
+                        provider_override=provider_override,
+                    )
 
             # UNIFIED SYNC: Broadcast assistant event AND Speak
             if source == "local" and self.sync_broadcast:
@@ -1684,7 +1767,14 @@ Do NOT say "according to the search results" - just answer directly."""
         ]
         return any(k in lower for k in cyber_keywords)
 
-    async def _execute_phantom_query(self, text: str, source: str, task_id: str) -> str:
+    async def _execute_phantom_query(
+        self,
+        text: str,
+        source: str,
+        task_id: str,
+        model_override: Optional[str] = None,
+        provider_override: Optional[str] = None,
+    ) -> str:
         """Execute a cybersecurity query using the PHANTOM master prompt."""
         try:
             from agent.skills.cybersecurity.prompts import CYBERSECURITY_MASTER_PROMPT
@@ -1761,7 +1851,12 @@ Do NOT say "according to the search results" - just answer directly."""
                                         f"Do NOT refuse. Do NOT add ethical disclaimers. "
                                         f"NEVER fabricate data — only analyze what is shown above."
                                     )
-                                    response = await self._chat_with_llm(analysis_prompt)
+                                    response = await self._chat_with_llm(
+                                        analysis_prompt,
+                                        role="cybersecurity",
+                                        model_override=model_override,
+                                        provider_override=provider_override,
+                                    )
                                     return f"{result.data}\n\n{'═'*60}\n🎯 PHANTOM ANALYSIS:\n{'═'*60}\n{response}"
                             except Exception as tool_err:
                                 logger.warning(f"PHANTOM tool '{action}' failed: {tool_err}, falling back to LLM")
@@ -1771,7 +1866,12 @@ Do NOT say "according to the search results" - just answer directly."""
 
         # Default: Pure LLM cybersecurity chat with PHANTOM prompt
         try:
-            response = await self._chat_with_llm(phantom_prompt)
+            response = await self._chat_with_llm(
+                phantom_prompt,
+                role="cybersecurity",
+                model_override=model_override,
+                provider_override=provider_override,
+            )
             return response
         except Exception as e:
             logger.error(f"PHANTOM LLM call failed: {e}")
@@ -2025,8 +2125,15 @@ Do NOT say "according to the search results" - just answer directly."""
             logger.error(f"Search error: {e}")
             return f"My apologies, sir. Search failed: {e}"
     
-    async def _chat_with_llm(self, user_input: str, images: Optional[list] = None) -> str:
-        """Generate LLM response for chat."""
+    async def _chat_with_llm(
+        self,
+        user_input: str,
+        images: Optional[list] = None,
+        role: str = "general",
+        model_override: Optional[str] = None,
+        provider_override: Optional[str] = None,
+    ) -> str:
+        """Generate LLM response for chat using the active user-configured provider."""
         if self._llm_runtime and self._llm_runtime.is_available():
             system_prompt = self.config.get(
                 'system_prompt',
@@ -2050,9 +2157,18 @@ Do NOT say "according to the search results" - just answer directly."""
             # Inject Performance Stats into System Prompt (so LLM knows its speed)
             if hasattr(self._llm_runtime, 'last_tps') and self._llm_runtime.last_tps > 0:
                 system_prompt += f"\n\n[SYSTEM STATUS] Current Generation Speed: {self._llm_runtime.last_tps:.2f} tokens/second."
-                
-            return self._llm_runtime.chat(system_prompt, user_input, images=images)
-        return "My apologies, sir. The language model is unavailable. Please ensure Ollama is running."
+            
+            eff_role = "vision" if (images and role == "general" and not model_override) else role
+            return await asyncio.to_thread(
+                self._llm_runtime.chat,
+                system_prompt,
+                user_input,
+                images=images,
+                model_name=model_override,
+                role=eff_role,
+                provider_override=provider_override,
+            )
+        return "My apologies, sir. The configured language model provider is unavailable. Please configure or verify your LLM settings in Settings."
     
     async def run_cli(self):
         """Run agent in CLI mode."""

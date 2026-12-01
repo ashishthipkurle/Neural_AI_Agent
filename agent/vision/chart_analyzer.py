@@ -17,15 +17,14 @@ class ChartAnalyzer:
     
     def __init__(self, model_name: str = None):
         self.logger = logging.getLogger("ChartAnalyzer")
-        
-        # Load config to get default model if not provided
-        self.config = self._load_config()
-        self.model_name = model_name or self.config.get('llm', {}).get('vision_model', "llava")
-        
-        self.base_url = "http://localhost:11434"
+        from agent.core.llm_settings_store import get_runtime_llm_config
+
+        self.config = get_runtime_llm_config(self._load_config())
+        llm_cfg = self.config.get('llm', {})
+        self.model_name = model_name or llm_cfg.get('vision_model', "llava:latest")
+        self.base_url = llm_cfg.get('ollama_url', "http://127.0.0.1:11434")
         self.screen_eye = ScreenEye()
-        
-        # Check available models and fallback if needed
+        self._explicit_model = model_name
         self._check_model_availability()
         
     def _load_config(self) -> Dict[str, Any]:
@@ -72,40 +71,32 @@ class ChartAnalyzer:
             self.logger.error(f"Failed to check Ollama models: {e}")
 
     def analyze_chart(self, image_path: str) -> str:
-        """
-        Analyzes a chart image file and returns a structured technical assessment.
-        """
+        """Analyze a chart image file using any configured vision provider."""
         if not os.path.exists(image_path):
             return "Error: Image file not found."
             
         try:
-            # Encode image
+            from agent.core.llm_provider import invoke_llm_chat
+            from agent.core.llm_settings_store import get_runtime_llm_config
+
             with open(image_path, "rb") as f:
                 image_data = base64.b64encode(f.read()).decode("utf-8")
                 
             prompt = self._get_analysis_prompt()
-            
-            self.logger.info(f"Sending chart to {self.model_name} for analysis...")
-            
-            payload = {
-                "model": self.model_name,
-                "prompt": prompt,
-                "images": [image_data],
-                "stream": False,
-                "options": {
-                    "temperature": 0.1,  # Low temperature for strict analysis
-                    "num_predict": 1024,
-                    "num_ctx": 2048
-                }
-            }
-            
-            response = requests.post(f"{self.base_url}/api/generate", json=payload)
-            
-            if response.status_code == 200:
-                result = response.json().get("response", "")
-                return self._format_output(result)
-            else:
-                return f"Error from Vision Model: {response.text}"
+            cfg = get_runtime_llm_config(self.config)
+            self.logger.info(f"Sending chart to vision provider for analysis...")
+            res = invoke_llm_chat(
+                cfg,
+                user_input=prompt,
+                images=[image_data],
+                role="vision",
+                model_override=self._explicit_model,
+                temperature=0.1,
+                max_tokens=1024,
+                timeout=180,
+            )
+            result = res.get("text", "")
+            return self._format_output(result)
                 
         except Exception as e:
             self.logger.error(f"Chart analysis failed: {e}")

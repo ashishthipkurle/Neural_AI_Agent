@@ -17,13 +17,12 @@ class Brain:
         
         llm_config = config.get('llm', {})
         self.provider = llm_config.get('provider', 'ollama')
-        self.provider = llm_config.get('provider', 'ollama')
         # Use config model name, or default to standard phi3:mini which user has installed
         self.model_name = llm_config.get('model_name', 'phi3:mini')
         self.api_key = llm_config.get('api_key', 'ollama')
         
         self.logger.info(f"Initializing Brain with {self.provider}/{self.model_name}")
-        self.llm = LLMInterface(self.api_key, self.model_name, self.provider)
+        self.llm = LLMInterface(self.api_key, self.model_name, self.provider, app_config=config)
 
     async def think(self, context: str, prompt: str) -> str:
         """

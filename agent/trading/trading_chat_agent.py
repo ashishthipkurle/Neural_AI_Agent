@@ -69,38 +69,39 @@ class TradingChatAgent:
             dict with response text, referenced data, and source engine
         """
         try:
-            import openai
-            
+            from agent.core.llm_provider import invoke_llm_chat
+            from agent.core.llm_settings_store import get_runtime_llm_config
+
             # Gather current deterministic engine state
             state_summary_dict = self._full_summary()
             state_summary = state_summary_dict.get("response", "No engine state available yet.")
-            
-            # Call Ollama native API with bounded context
-            payload = {
-                "model": "deepseek-coder:6.7b",
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": query}
-                ],
-                "stream": False,
-                "options": {
-                    "num_ctx": 4096,
-                    "temperature": 0.3,
-                    "num_predict": 1024
-                }
-            }
-            resp = requests.post("http://localhost:11434/api/chat", json=payload, timeout=120)
-            if resp.status_code == 200:
-                answer = resp.json().get("message", {}).get("content", "").strip()
+
+            system_prompt = (
+                "You are Kubera, an institutional quantitative trading and risk copilot. "
+                "Answer ONLY using the grounded numeric state below; never fabricate metrics.\n\n"
+                f"ENGINE STATE:\n{state_summary}"
+            )
+            cfg = get_runtime_llm_config()
+            res = invoke_llm_chat(
+                cfg,
+                system_prompt=system_prompt,
+                user_input=query,
+                role="trading",
+                temperature=0.3,
+                max_tokens=1024,
+                timeout=120,
+            )
+            answer = (res.get("text") or "").strip()
+            if answer:
                 return {
                     "response": answer,
-                    "source": "Ollama LLM",
-                    "data": self._engine_state
+                    "source": f"{res.get('provider', 'llm')}:{res.get('model', '')}".strip(":"),
+                    "data": self._engine_state,
                 }
-            raise RuntimeError(f"Ollama returned {resp.status_code}: {resp.text}")
-            
+            raise RuntimeError("Empty response from trading LLM")
+
         except Exception as e:
-            self.logger.error(f"LLM Chat Error (OpenAI client): {e}", exc_info=True)
+            self.logger.error(f"Trading LLM Chat Error: {e}")
             
             # Fallback to the old router if the LLM fails or is unavailable
             query_lower = query.lower().strip()

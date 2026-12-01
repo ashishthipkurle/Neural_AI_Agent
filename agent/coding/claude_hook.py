@@ -19,8 +19,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -32,6 +36,13 @@ from agent.core.llm_provider import (
     discover_coding_models,
     pick_best_auto_coding_model,
     resolve_coding_llm,
+)
+from agent.coding.mcp_client import McpToolManager
+from agent.security.prompt_guard import (
+    evaluate_terminal_command as sec_eval_cmd,
+    get_sandbox_env as sec_sandbox_env,
+    guard_untrusted_text as sec_guard_text,
+    is_path_inside_workspace as sec_in_workspace,
 )
 
 logger = logging.getLogger("coding.claude_hook")
@@ -74,19 +85,110 @@ def _is_install_or_mutating_cmd(cmd: str) -> bool:
     return bool(_INSTALL_OR_MUTATING_CMD_RE.search(cmd or ""))
 
 
+def _quote_unquoted_runner_path(cmd_str: str) -> str:
+    """Wrap unquoted Windows file paths containing spaces after common script runners."""
+    s = (cmd_str or "").strip()
+    m = re.match(
+        r"^(node|python3?|py|tsx|ts-node|nodemon|npx\s+tsx)\s+([a-zA-Z]:[\\/][^\"'\r\n]+?\.(?:js|mjs|cjs|py|ts|tsx))(?:\s+(.*))?$",
+        s,
+        re.IGNORECASE,
+    )
+    if m and " " in m.group(2):
+        runner, fpath, rest = m.group(1), m.group(2).strip(), (m.group(3) or "").strip()
+        return f'{runner} "{fpath}"' + (f" {rest}" if rest else "")
+    return s
+
+
+def _normalize_shell_command(raw_cmd: Any, raw_args: Any = None) -> Tuple[Optional[str], Optional[str]]:
+    """Unwrap nested JSON or placeholder `run_command` shapes into a clean shell string."""
+    cmd_val: Any = raw_cmd
+    args_val: Any = raw_args
+    for _ in range(4):
+        if isinstance(cmd_val, dict):
+            inner = (
+                cmd_val.get("arguments")
+                or cmd_val.get("args")
+                or cmd_val.get("parameters")
+                or cmd_val.get("params")
+                or cmd_val
+            )
+            if isinstance(inner, str):
+                try:
+                    inner = json.loads(inner)
+                except Exception:
+                    try:
+                        inner = json.loads(re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', inner))
+                    except Exception:
+                        pass
+            if isinstance(inner, dict):
+                if inner.get("args") is not None and args_val is None:
+                    args_val = inner.get("args")
+                cmd_val = inner.get("command") or inner.get("cmd") or ""
+                continue
+        if isinstance(cmd_val, str):
+            stripped = cmd_val.strip()
+            stripped = re.sub(
+                r"^(?:\$\s+|(?:run_command|execute_command|shell_command|bash|shell|exec|terminal|sh|cmd)\s*:\s*(?=\{))",
+                "",
+                stripped,
+                flags=re.IGNORECASE,
+            ).strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                parsed = None
+                try:
+                    parsed = json.loads(stripped)
+                except Exception:
+                    try:
+                        parsed = json.loads(re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', stripped))
+                    except Exception:
+                        parsed = None
+                if isinstance(parsed, dict):
+                    cmd_val = parsed
+                    continue
+            cmd_val = stripped
+        break
+
+    cmd_str = "" if isinstance(cmd_val, dict) else str(cmd_val or "").strip()
+    if isinstance(args_val, str):
+        args_list = [args_val.strip()] if args_val.strip() else []
+    elif isinstance(args_val, (list, tuple)):
+        args_list = [str(a).strip() for a in args_val if str(a).strip()]
+    else:
+        args_list = []
+
+    placeholders = {"shell_cmd", "shell", "bash", "sh", "cmd", "command", "<shell_cmd>", "<command>", "<cmd>"}
+    if cmd_str.lower() in placeholders or not cmd_str:
+        if args_list:
+            cmd_str = " ".join(args_list)
+        else:
+            return None, "Provide an actual shell command (e.g. `node index.js`), not a placeholder like `shell_cmd`."
+    elif args_list:
+        joined_args = " ".join(args_list)
+        if joined_args and joined_args not in cmd_str:
+            cmd_str = f"{cmd_str} {joined_args}"
+
+    if (
+        cmd_str.lstrip().startswith(("{", "["))
+        or re.search(r'"name"\s*:\s*"run_command"', cmd_str)
+        or re.match(r"^(?:run_command|execute_command|shell_command)\s*:", cmd_str, re.IGNORECASE)
+    ):
+        return None, "Invalid JSON tool wrapper passed as shell command; pass plain shell text like `node index.js`."
+    return _quote_unquoted_runner_path(cmd_str), None
+
+
 def _extract_shell_commands_from_markdown(text: str) -> List[str]:
     """Extract runnable terminal commands suggested in markdown bash/shell/powershell code blocks."""
     cmds: List[str] = []
     for m in re.finditer(r"```(bash|sh|shell|zsh|powershell|pwsh|cmd)\r?\n(.*?)```", text or "", re.DOTALL | re.IGNORECASE):
         body = (m.group(2) or "").strip()
-        lines = [
-            ln.strip()
-            for ln in body.splitlines()
-            if ln.strip()
-            and not ln.strip().startswith("#")
-            and "/path_to_your" not in ln
-            and "path/to/" not in ln
-        ]
+        lines: List[str] = []
+        for raw_ln in body.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#") or "/path_to_your" in ln or "path/to/" in ln:
+                continue
+            norm_ln, _ = _normalize_shell_command(ln)
+            if norm_ln:
+                lines.append(norm_ln)
         if not lines:
             continue
         joined = " && ".join(lines[:3])
@@ -275,6 +377,13 @@ def _format_run_output_advice(out_text: str, workspace: Optional["WorkspaceOverl
         return (
             f"\n\n**Why it failed:** Package `{mod}` is not installed in `node_modules`.\n"
             f"**How to fix:** Run `npm install {mod}` in the project folder, or ask Shilpi to rewrite using Node's built-in `http` module."
+        )
+    m_port = re.search(r"EADDRINUSE.*?(?:[:\s](\d{2,5}))\b", text, re.IGNORECASE)
+    if m_port:
+        port = m_port.group(1)
+        return (
+            f"\n\n**Why it failed:** Port `{port}` is already in use by an existing server process.\n"
+            f"**How to fix:** Open `http://localhost:{port}` if your server is already running, or stop the old process holding port `{port}`."
         )
     return ""
 
@@ -537,10 +646,17 @@ def _scan_js_lexical_issues(content: str) -> Tuple[List[str], List[str]]:
             can_start_regex = ch in (",", "=", ":", ";", "!", "&", "|", "?", "+", "-", "*", "%", "~", "^", "<", ">")
             i += 1
 
-        # End of line resets unclosed single-line quoted strings
+        # End of line resets unclosed single-line quoted strings — record root line for repair diagnostics
+        if (in_sq or in_dq) and not line.rstrip().endswith("\\"):
+            if len([x for x in issues if "Unclosed" in x]) < 2:
+                qname = "single quote (`'`)" if in_sq else 'double quote (`"`)'
+                issues.append(
+                    f"Line {lit_start_line}: Unclosed {qname} string literal — use backticks (`` `...` ``) for multi-line HTML/strings instead of `{line.strip()[:40]}`."
+                )
         in_sq = False
         in_dq = False
         in_regex = False
+        lit_buf = []
 
     if re.search(r"catch\s*(?:\([^)]*\))?\s*\{[\s\S]*?\}\s*else\s*\{", content or ""):
         issues.append("Invalid JS syntax: `try { ... } catch (...) { ... } else { ... }` (`else` cannot follow `catch`).")
@@ -644,7 +760,14 @@ def _default_syntax_verify_hook(
                     )
                     err_ln = _extract_error_line(err_lines, file_path)
                     ctx_win = _format_numbered_error_window(content, err_ln)
-                    return f"Compiler syntax issue:\n{err_lines[:600]}" + (f"\n\n{ctx_win}" if ctx_win else "")
+                    first_c = next(
+                        (ln.strip() for ln in err_lines.splitlines() if "error:" in ln.lower()),
+                        err_lines.splitlines()[0].strip() if err_lines else "Compiler syntax error",
+                    )
+                    return (
+                        f"Compiler syntax issue (line {err_ln or '?'}): {first_c}\n{err_lines[:600]}"
+                        + (f"\n\n{ctx_win}" if ctx_win else "")
+                    )
         if ext in (".js", ".mjs", ".cjs"):
             struct_issues, quote_tmpl_warnings = _scan_js_lexical_issues(content)
             node_bin = shutil.which("node")
@@ -660,13 +783,38 @@ def _default_syntax_verify_hook(
                         timeout=5,
                     )
                     if proc.returncode != 0:
-                        err_lines = (proc.stderr or "").replace(tmp_path, os.path.basename(file_path)).strip()
+                        raw_err = (proc.stderr or "").replace(tmp_path, os.path.basename(file_path))
+                        # Strip internal Node loader frames & version banner so root cause and hints stay visible
+                        cleaned_err_lines = [
+                            ln for ln in raw_err.splitlines()
+                            if not re.match(r"^\s*at\s+(?:wrapSafe|checkSyntax|compileSourceTextModule)\b", ln)
+                            and not re.fullmatch(r"\s*Node\.js\s+v[\d.]+\s*", ln)
+                        ]
+                        err_lines = "\n".join(cleaned_err_lines).strip()
                         err_ln = _extract_error_line(err_lines, file_path)
-                        ctx_win = _format_numbered_error_window(content, err_ln)
                         hints = struct_issues + quote_tmpl_warnings
+                        hint_lns = [
+                            ln_num for h in hints
+                            for ln_num in ([_extract_error_line(h, file_path)] if _extract_error_line(h, file_path) else [])
+                        ]
+                        root_ln = min([x for x in (hint_lns + ([err_ln] if err_ln else [])) if x], default=err_ln)
+                        first_summary = (hints[0] if hints else "").strip()
+                        if first_summary:
+                            first_summary = re.sub(r"^Line\s+\d+:\s*", "", first_summary)
+                        if not first_summary:
+                            for ln in err_lines.splitlines():
+                                if "SyntaxError:" in ln or "Error:" in ln:
+                                    first_summary = ln.strip()
+                                    break
+                        header_ln = (
+                            f"Syntax check error (line {root_ln or '?'}): {first_summary}"
+                            if first_summary
+                            else f"Syntax check error (line {root_ln or '?'}):"
+                        )
+                        ctx_win = _format_numbered_error_window(content, root_ln)
                         hint_block = ("\nHint: " + " | ".join(hints)) if hints else ""
                         ctx_block = f"\n\n{ctx_win}" if ctx_win else ""
-                        return f"Syntax check error:\n{err_lines[:420]}{hint_block}{ctx_block}"
+                        return f"{header_ln}\n{err_lines[:340]}{hint_block}{ctx_block}"
                     missing_pkgs = _find_missing_node_packages(content, workspace)
                     if missing_pkgs:
                         pkg_list = ", ".join(f"`{p}`" for p in missing_pkgs[:4])
@@ -677,8 +825,9 @@ def _default_syntax_verify_hook(
                     if quote_tmpl_warnings:
                         err_ln = _extract_error_line(quote_tmpl_warnings[0], file_path)
                         ctx_win = _format_numbered_error_window(content, err_ln, radius=4)
+                        first_tmpl = re.sub(r"^Line\s+\d+:\s*", "", quote_tmpl_warnings[0]).strip()
                         return (
-                            "Template syntax issue:\n"
+                            f"Template syntax issue (line {err_ln or '?'}): {first_tmpl}\n"
                             + "\n".join(quote_tmpl_warnings)
                             + (f"\n\n{ctx_win}" if ctx_win else "")
                         )
@@ -690,7 +839,9 @@ def _default_syntax_verify_hook(
                         pass
             else:
                 if struct_issues:
-                    return "Syntax check error:\n" + "\n".join(struct_issues)
+                    err_ln = _extract_error_line(struct_issues[0], file_path)
+                    first_js = re.sub(r"^Line\s+\d+:\s*", "", struct_issues[0]).strip()
+                    return f"Syntax check error (line {err_ln or '?'}): {first_js}\n" + "\n".join(struct_issues)
                 missing_pkgs = _find_missing_node_packages(content, workspace)
                 if missing_pkgs:
                     pkg_list = ", ".join(f"`{p}`" for p in missing_pkgs[:4])
@@ -703,8 +854,9 @@ def _default_syntax_verify_hook(
             all_issues = struct_issues + quote_tmpl_warnings
             if all_issues:
                 err_ln = _extract_error_line(all_issues[0], file_path)
+                first_ts = re.sub(r"^Line\s+\d+:\s*", "", all_issues[0]).strip()
                 ctx_win = _format_numbered_error_window(content, err_ln, radius=5)
-                return f"Syntax check error:\n" + "\n".join(all_issues) + (f"\n\n{ctx_win}" if ctx_win else "")
+                return f"Syntax check error (line {err_ln or '?'}): {first_ts}\n" + "\n".join(all_issues) + (f"\n\n{ctx_win}" if ctx_win else "")
             return f"{ext.upper().lstrip('.')} structural syntax valid"
     except SyntaxError as se:
         ctx_win = _format_numbered_error_window(content, se.lineno)
@@ -733,6 +885,247 @@ def _is_explicit_disk_abs(path_str: str, workspace_root: Optional[str] = None) -
     return False
 
 
+def _cmd_sig(cmd: str) -> str:
+    """Canonical signature for deduplicating equivalent shell commands like `node "a.js"` and `node a.js`."""
+    no_quotes = re.sub(r"[\"']", "", (cmd or ""))
+    return re.sub(r"\s+", " ", no_quotes).strip().lower()
+
+
+_MANAGED_SERVERS: Dict[str, Dict[str, Any]] = {}
+_SERVER_READY_RE = re.compile(
+    r"(?:https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+|"
+    r"\blistening\s+(?:on|at)\b|\bserver\s+(?:running|started|listening)\b|"
+    r"\brunning\s+(?:at|on)\s*[: ]|\bready\s+in\b|\bavailable\s+endpoints\b|"
+    r"\bapi\s+endpoints\b|\bserving\s+(?:at|on)\b|\bstarted\s+(?:on|at)\s+port\b|"
+    r"\blocalhost:\d+\b)",
+    re.IGNORECASE,
+)
+_LOCAL_URL_RE = re.compile(r"(https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d+)(?:/[^\s\"'<>]*)?)", re.IGNORECASE)
+
+
+def _get_pid_tree(root_pid: int) -> List[int]:
+    """Return `[root_pid, ...descendants]` in BFS order on Windows via CreateToolhelp32Snapshot."""
+    if not root_pid:
+        return []
+    if os.name != "nt":
+        return [root_pid]
+    try:
+        import ctypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+
+        class _PE32(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32),
+                ("pcPriClassBase", ctypes.c_int32),
+                ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_char * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32")
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == ctypes.c_void_p(-1).value:
+            return [root_pid]
+
+        children: Dict[int, List[int]] = {}
+        pe = _PE32()
+        pe.dwSize = ctypes.sizeof(_PE32)
+        if k32.Process32First(snap, ctypes.byref(pe)):
+            while True:
+                children.setdefault(pe.th32ParentProcessID, []).append(pe.th32ProcessID)
+                if not k32.Process32Next(snap, ctypes.byref(pe)):
+                    break
+        k32.CloseHandle(snap)
+
+        tree: List[int] = []
+        queue = [root_pid]
+        visited: set = set()
+        while queue:
+            p = queue.pop(0)
+            if p in visited:
+                continue
+            visited.add(p)
+            tree.append(p)
+            queue.extend(children.get(p, []))
+        return tree
+    except Exception:
+        return [root_pid]
+
+
+def _get_listening_ports_for_pids(root_pid: int) -> Optional[List[int]]:
+    """Return active TCP listening ports owned by *root_pid* tree, or `None` if OS query is restricted."""
+    if not root_pid or os.name != "nt":
+        return None
+    pids = set(_get_pid_tree(root_pid))
+    if not pids:
+        return []
+    try:
+        import ctypes
+
+        iphlp = ctypes.WinDLL("iphlpapi")
+        TCP_TABLE_OWNER_PID_LISTENER = 3
+        ports: List[int] = []
+        any_accessible = False
+        for af in (2, 23):  # AF_INET, AF_INET6
+            size = ctypes.c_uint32(0)
+            r1 = iphlp.GetExtendedTcpTable(None, ctypes.byref(size), False, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            if r1 == 5 or size.value == 0:
+                continue
+            buf = (ctypes.c_ubyte * size.value)()
+            r2 = iphlp.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            if r2 != 0 or size.value < 4:
+                continue
+            any_accessible = True
+            num = ctypes.c_uint32.from_buffer(buf, 0).value
+            if af == 2:
+                for i in range(num):
+                    off = 4 + i * 24
+                    if off + 24 > size.value:
+                        break
+                    row = (ctypes.c_uint32 * 6).from_buffer(buf, off)
+                    if row[5] in pids and row[0] == 2:
+                        p = ((row[2] & 0xFF) << 8) | ((row[2] >> 8) & 0xFF)
+                        if p:
+                            ports.append(p)
+            else:
+                for i in range(num):
+                    base = 4 + i * 56
+                    if base + 56 > size.value:
+                        break
+                    lport_nbo = ctypes.c_uint32.from_buffer(buf, base + 20).value
+                    state = ctypes.c_uint32.from_buffer(buf, base + 48).value
+                    owner = ctypes.c_uint32.from_buffer(buf, base + 52).value
+                    if owner in pids and state == 2:
+                        p = ((lport_nbo & 0xFF) << 8) | ((lport_nbo >> 8) & 0xFF)
+                        if p:
+                            ports.append(p)
+        return sorted(set(ports)) if any_accessible else None
+    except Exception:
+        return None
+
+
+def _kill_pid_tree(pid: int) -> None:
+    """Terminate a process and all its descendant processes across platforms."""
+    if not pid:
+        return
+    if os.name == "nt":
+        for p in reversed(_get_pid_tree(pid)):
+            try:
+                os.kill(p, 9)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    else:
+        try:
+            import signal
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:
+            try:
+                os.kill(pid, 9)
+            except Exception:
+                pass
+
+
+def _extract_candidate_ports_for_cmd(cmd: str, workspace: Optional[Any]) -> List[int]:
+    """Scan the target script referenced by *cmd* (or active buffer) for server listen ports."""
+    ports: List[int] = []
+    texts: List[str] = [cmd or ""]
+    if workspace is not None:
+        m_file = re.search(r'["\']?([^\s"\']+\.(?:js|mjs|cjs|ts|py))["\']?', cmd or "", re.IGNORECASE)
+        cand_path = m_file.group(1) if m_file else getattr(workspace, "active_file", None)
+        if cand_path:
+            try:
+                content, _, _ = workspace.read_file(cand_path)
+                if content:
+                    texts.append(content)
+            except Exception:
+                pass
+    port_patterns = (
+        r"\.listen\s*\(\s*(\d{2,5})\b",
+        r"\b(?:PORT|port)\s*[:=]\s*(?:process\.env\.[A-Z0-9_]+\s*\|\|\s*)?(\d{2,5})\b",
+        r"--port(?:=|\s+)(\d{2,5})\b",
+    )
+    for txt in texts:
+        for pat in port_patterns:
+            for p_str in re.findall(pat, txt):
+                try:
+                    p = int(p_str)
+                    if 80 <= p <= 65535 and p not in ports:
+                        ports.append(p)
+                except ValueError:
+                    pass
+    return ports[:6]
+
+
+def _probe_local_http_url(
+    text: str,
+    candidate_ports: Optional[List[int]] = None,
+) -> Tuple[Optional[Tuple[str, int, int]], bool]:
+    """Probe localhost URLs from output or candidate ports; return `(hit_tuple_or_None, was_socket_blocked)`."""
+    targets: List[Tuple[str, int, str]] = []
+    seen_probe: set = set()
+    for raw_url, port_str in _LOCAL_URL_RE.findall(text or ""):
+        try:
+            port = int(port_str)
+        except Exception:
+            port = 0
+        for probe_url in (
+            re.sub(r"://(?:0\.0\.0\.0|localhost):", "://127.0.0.1:", raw_url, flags=re.IGNORECASE),
+            re.sub(r"://0\.0\.0\.0:", "://127.0.0.1:", raw_url, flags=re.IGNORECASE),
+        ):
+            if probe_url not in seen_probe:
+                seen_probe.add(probe_url)
+                targets.append((probe_url, port, raw_url))
+
+    for cp in candidate_ports or []:
+        u = f"http://127.0.0.1:{cp}/"
+        if u not in seen_probe:
+            seen_probe.add(u)
+            targets.append((u, cp, f"http://localhost:{cp}"))
+
+    blocked = False
+    for probe_url, port, disp_url in targets:
+        try:
+            with urllib.request.urlopen(probe_url, timeout=1.0) as resp:
+                return (disp_url, port, int(getattr(resp, "status", 200) or 200)), False
+        except urllib.error.HTTPError as exc:
+            return (disp_url, port, int(getattr(exc, "code", 200) or 200)), False
+        except urllib.error.URLError as exc:
+            if isinstance(getattr(exc, "reason", None), PermissionError):
+                blocked = True
+        except PermissionError:
+            blocked = True
+        except Exception:
+            continue
+    return None, blocked
+
+
+def _is_server_launch_cmd(cmd: str) -> bool:
+    low = (cmd or "").strip().lower()
+    if re.match(r"^(?:node|python3?|py|tsx|npx|npm\s+(?:start|run\s+(?:dev|start|serve))|yarn\s+(?:start|dev)|pnpm\s+(?:start|dev)|uvicorn|flask|fastapi)\b", low):
+        if any(flag in low for flag in (" -v", " --version", " -c ", " --check", " -e ")):
+            return False
+        return True
+    return False
+
+
+def _cleanup_managed_server(cwd: str) -> None:
+    """Stop any prior Shilpi-managed dev server spawned in the same workspace before re-launching."""
+    key = _norm_key(cwd)
+    entry = _MANAGED_SERVERS.pop(key, None)
+    if entry and entry.get("pid"):
+        _kill_pid_tree(int(entry["pid"]))
+        time.sleep(0.15)
+    cdir = entry.get("cleanup_dir") if entry else None
+    if cdir and os.path.isdir(cdir):
+        shutil.rmtree(cdir, ignore_errors=True)
+
+
 class WorkspaceOverlay:
     """Unified disk + virtual buffer store so unsaved editor files (e.g. unsaved/ashish.c) and disk workspaces work identically."""
 
@@ -743,6 +1136,7 @@ class WorkspaceOverlay:
         active_file: Optional[str] = None,
         open_files: Optional[List[Dict[str, Any]]] = None,
         write_to_disk: bool = True,
+        network_off: bool = False,
     ):
         self.workspace_root = (
             os.path.abspath(workspace_root)
@@ -751,6 +1145,7 @@ class WorkspaceOverlay:
         )
         self.active_file = active_file.strip() if active_file and active_file.strip() else None
         self.write_to_disk = bool(write_to_disk)
+        self.network_off = bool(network_off)
 
         self.buffers: Dict[str, str] = {}           # canonical_key -> latest content
         self.display_paths: Dict[str, str] = {}     # canonical_key -> caller path
@@ -1113,33 +1508,259 @@ class WorkspaceOverlay:
                         continue
         return "\n".join(hits) if hits else "No matches found."
 
-    def _run_subprocess(self, cmd: str, exec_cwd: str, display_cwd: str, timeout: int) -> Tuple[int, str, str]:
-        """Execute a subprocess command without interactive stdin hang and sanitize output."""
+    def _run_subprocess(
+        self,
+        cmd: str,
+        exec_cwd: str,
+        display_cwd: str,
+        timeout: int,
+        *,
+        allow_persist: bool = True,
+        cleanup_dir: Optional[str] = None,
+    ) -> Tuple[int, str, str]:
+        """Execute a command cleanly, auto-verifying live local HTTP/dev servers without false timeouts."""
+        is_srv_cmd = _is_server_launch_cmd(cmd)
+        if is_srv_cmd and allow_persist:
+            _cleanup_managed_server(display_cwd)
+
+        def _cleanup_overlay_dir() -> None:
+            if cleanup_dir and os.path.isdir(cleanup_dir):
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
+
+        kept_background = False
         try:
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=exec_cwd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            if exec_cwd != display_cwd:
-                out = out.replace(exec_cwd + os.sep, "").replace(exec_cwd + "/", "")
-            return proc.returncode, out, display_cwd
-        except subprocess.TimeoutExpired:
-            return 124, f"Command timed out after {timeout}s (if the program waits for scanf/input, supply non-interactive demo or run in interactive terminal).", display_cwd
+            popen_kwargs: Dict[str, Any] = {
+                "shell": True,
+                "cwd": exec_cwd,
+                "env": sec_sandbox_env(os.environ, network_off=self.network_off),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            out_lines: deque = deque(maxlen=400)
+            err_lines: deque = deque(maxlen=200)
+            lock = threading.Lock()
+
+            def _reader(stream: Any, target: deque) -> None:
+                try:
+                    for ln in stream:
+                        with lock:
+                            target.append(ln)
+                except Exception:
+                    pass
+
+            t_out = threading.Thread(target=_reader, args=(proc.stdout, out_lines), daemon=True)
+            t_err = threading.Thread(target=_reader, args=(proc.stderr, err_lines), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            def _collect_text() -> str:
+                with lock:
+                    s_out = "".join(out_lines)
+                    s_err = "".join(err_lines)
+                combined = (s_out + ("\n" + s_err if s_err.strip() else "")).strip()
+                if exec_cwd != display_cwd:
+                    combined = combined.replace(exec_cwd + os.sep, "").replace(exec_cwd + "/", "")
+                return combined
+
+            def _stop_proc_and_wait() -> None:
+                _kill_pid_tree(proc.pid)
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+            cand_ports = _extract_candidate_ports_for_cmd(cmd, self) if is_srv_cmd else []
+            start_t = time.monotonic()
+            deadline = start_t + max(3, int(timeout))
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    t_out.join(timeout=0.5)
+                    t_err.join(timeout=0.5)
+                    return rc, _collect_text(), display_cwd
+
+                elapsed = time.monotonic() - start_t
+                if elapsed >= 1.8:
+                    partial = _collect_text()
+                    listen_ports = _get_listening_ports_for_pids(proc.pid) if is_srv_cmd else None
+                    has_ready_text = bool(_SERVER_READY_RE.search(partial))
+                    if listen_ports:
+                        probe_ports = list(dict.fromkeys(listen_ports + cand_ports))
+                    elif listen_ports is None:
+                        probe_ports = cand_ports
+                    else:
+                        probe_ports = []
+
+                    probe_hit, probe_blocked = _probe_local_http_url(partial, candidate_ports=probe_ports)
+                    srv_live = bool(
+                        listen_ports
+                        or probe_hit
+                        or (has_ready_text and (elapsed >= 2.5 or probe_blocked))
+                        or (is_srv_cmd and listen_ports is None and cand_ports and probe_blocked and elapsed >= 2.8)
+                    )
+                    if srv_live:
+                        if probe_hit:
+                            url_str, port_num, status_code = probe_hit
+                        elif listen_ports:
+                            port_num = listen_ports[0]
+                            url_str, status_code = f"http://localhost:{port_num}", 0
+                        else:
+                            url_str, port_num, status_code = "", (cand_ports[0] if cand_ports else 0), 0
+
+                        if allow_persist:
+                            kept_background = True
+                            _MANAGED_SERVERS[_norm_key(display_cwd)] = {
+                                "pid": proc.pid,
+                                "port": port_num,
+                                "cmd": cmd,
+                                "cleanup_dir": cleanup_dir,
+                            }
+                            if probe_hit:
+                                live_note = (
+                                    f"[Live Server Verified] Listening cleanly (PID {proc.pid}) — "
+                                    f"verified {url_str} (HTTP {status_code})."
+                                )
+                            elif port_num:
+                                live_note = (
+                                    f"[Live Server Verified] Listening cleanly on port {port_num} (PID {proc.pid}) — "
+                                    f"open http://localhost:{port_num} in your browser."
+                                )
+                            else:
+                                live_note = f"[Live Server Verified] Running in background (PID {proc.pid})."
+                        else:
+                            _stop_proc_and_wait()
+                            if probe_hit:
+                                live_note = (
+                                    f"[Live Server Verified] Server started cleanly and responded at {url_str} (HTTP {status_code})."
+                                )
+                            elif port_num:
+                                live_note = (
+                                    f"[Live Server Verified] Server started cleanly on port {port_num} in scratch test."
+                                )
+                            else:
+                                live_note = "[Live Server Verified] Server started cleanly in scratch test."
+                        out_txt = f"{partial}\n\n{live_note}".strip()
+                        return 0, out_txt, display_cwd
+
+                if time.monotonic() >= deadline:
+                    partial = _collect_text()
+                    _stop_proc_and_wait()
+                    hint = f"\n\nPartial output:\n{partial[:1500]}" if partial else ""
+                    return (
+                        124,
+                        f"Command timed out after {timeout}s — the program likely starts a long-running server without ready output or waits for stdin input.{hint}",
+                        display_cwd,
+                    )
+                time.sleep(0.15)
         except Exception as exc:
             return 1, f"Command failed: {exc}", display_cwd
+        finally:
+            if not kept_background:
+                _cleanup_overlay_dir()
 
     def run_shell_command(self, cmd: str, *, timeout: int = 15) -> Tuple[int, str, str]:
-        """Run a command inside workspace_root or a materialized temp copy of unsaved virtual files."""
+        """Run a command inside workspace_root (overlaying unsaved buffers cleanly) or a scratch temp dir."""
         if self.workspace_root and os.path.isdir(self.workspace_root):
-            return self._run_subprocess(cmd, self.workspace_root, self.workspace_root, timeout)
+            ws_abs = os.path.abspath(self.workspace_root)
+            dirty_rel_files: Dict[str, str] = {}
+            for key in self.initial_open_keys:
+                dp = self.display_paths.get(key, "")
+                if not dp or _is_virtual_path(dp):
+                    continue
+                abs_p = os.path.abspath(dp if os.path.isabs(dp) else os.path.join(ws_abs, dp))
+                try:
+                    if os.path.commonpath([ws_abs, abs_p]) != ws_abs:
+                        continue
+                except ValueError:
+                    continue
+                buf_val = self.buffers.get(key, "")
+                disk_val: Optional[str] = None
+                if os.path.isfile(abs_p):
+                    try:
+                        with open(abs_p, "r", encoding="utf-8", errors="replace") as f:
+                            disk_val = f.read()
+                    except Exception:
+                        disk_val = None
+                if disk_val != buf_val:
+                    dirty_rel_files[os.path.relpath(abs_p, ws_abs)] = buf_val
 
-        with tempfile.TemporaryDirectory(prefix="shilpi_run_") as tmpdir:
+            if not dirty_rel_files:
+                return self._run_subprocess(cmd, ws_abs, ws_abs, timeout, allow_persist=True)
+
+            # Materialize lightweight overlay with unsaved editor buffers so user disk stays untouched under Review mode
+            overlay_dir = tempfile.mkdtemp(prefix="shilpi_ws_run_")
+            try:
+                skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "out", "build"}
+                for dirpath, dirnames, filenames in os.walk(ws_abs):
+                    rel_dir = os.path.relpath(dirpath, ws_abs)
+                    if rel_dir == ".":
+                        rel_dir = ""
+                    # Junction node_modules / venv if present instead of copying thousands of files
+                    for dname in list(dirnames):
+                        if dname in skip_dirs:
+                            dirnames.remove(dname)
+                            if not rel_dir and dname in ("node_modules", ".venv", "venv"):
+                                src_sub = os.path.join(dirpath, dname)
+                                dst_sub = os.path.join(overlay_dir, dname)
+                                try:
+                                    os.symlink(src_sub, dst_sub, target_is_directory=True)
+                                except Exception:
+                                    pass
+                    dest_dir = os.path.join(overlay_dir, rel_dir) if rel_dir else overlay_dir
+                    Path(dest_dir).mkdir(parents=True, exist_ok=True)
+                    for fname in filenames:
+                        src_f = os.path.join(dirpath, fname)
+                        try:
+                            if os.path.getsize(src_f) <= 5 * 1024 * 1024:
+                                shutil.copy2(src_f, os.path.join(dest_dir, fname))
+                        except Exception:
+                            pass
+
+                for rel_p, buf_val in dirty_rel_files.items():
+                    dest_p = os.path.abspath(os.path.join(overlay_dir, rel_p))
+                    if os.path.commonpath([overlay_dir, dest_p]) != overlay_dir:
+                        continue
+                    Path(dest_p).parent.mkdir(parents=True, exist_ok=True)
+                    with open(dest_p, "w", encoding="utf-8") as f:
+                        f.write(buf_val)
+
+                ws_alt = ws_abs.replace("\\", "/")
+                run_cmd = re.sub(
+                    rf"(?:{re.escape(ws_abs)}|{re.escape(ws_alt)})",
+                    lambda _: overlay_dir,
+                    cmd,
+                    flags=re.IGNORECASE,
+                )
+                rc, out, disp = self._run_subprocess(
+                    run_cmd,
+                    overlay_dir,
+                    ws_abs,
+                    timeout,
+                    allow_persist=True,
+                    cleanup_dir=overlay_dir,
+                )
+                dirty_list = ", ".join(sorted(dirty_rel_files.keys())[:3])
+                note = f"[Note: Used unsaved editor buffer for {dirty_list} — press Ctrl+S to save to disk]"
+                return rc, (f"{out}\n\n{note}".strip() if out else note), disp
+            except Exception:
+                shutil.rmtree(overlay_dir, ignore_errors=True)
+                return self._run_subprocess(cmd, ws_abs, ws_abs, timeout, allow_persist=True)
+
+        with tempfile.TemporaryDirectory(prefix="shilpi_run_", ignore_cleanup_errors=True) as tmpdir:
             for key, buf in self.buffers.items():
                 dp = self.display_paths.get(key, key).replace("\\", "/")
                 rel = dp
@@ -1154,7 +1775,7 @@ class WorkspaceOverlay:
                 Path(dest).parent.mkdir(parents=True, exist_ok=True)
                 with open(dest, "w", encoding="utf-8") as f:
                     f.write(buf)
-            return self._run_subprocess(cmd, tmpdir, "unsaved", timeout)
+            return self._run_subprocess(cmd, tmpdir, "unsaved", timeout, allow_persist=False)
 
     def final_changes(self) -> List[Dict[str, Any]]:
         """Return deduplicated list of real non-noop file changes."""
@@ -1376,6 +1997,31 @@ def parse_universal_tool_calls(text: str) -> List[Dict[str, Any]]:
     if calls:
         return calls
 
+    # 2b. Prefixed single-line tool syntax like `run_command: {"command": "node index.js"}`
+    for idx, m in enumerate(
+        re.finditer(r"(?:^|\n)\s*([a-zA-Z_]+)\s*:\s*(\{[^\r\n]+\})", text)
+    ):
+        raw_name = (m.group(1) or "").strip().lower()
+        canon = _TOOL_NAME_ALIASES.get(raw_name)
+        if not canon:
+            continue
+        raw_obj_txt = m.group(2)
+        try:
+            try:
+                obj = json.loads(raw_obj_txt)
+            except json.JSONDecodeError:
+                obj = json.loads(re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', raw_obj_txt))
+            if isinstance(obj, dict):
+                args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or obj.get("params") or obj
+                if isinstance(args, str):
+                    args = json.loads(args)
+                if isinstance(args, dict):
+                    calls.append({"id": obj.get("id") or f"pref_{idx}", "name": canon, "args": args})
+        except Exception:
+            continue
+    if calls:
+        return calls
+
     # 3. Balanced JSON objects inside fenced ```json``` or bare text
     candidates = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
     if not candidates and "{" in text:
@@ -1415,7 +2061,10 @@ def parse_universal_tool_calls(text: str) -> List[Dict[str, Any]]:
 
     for idx, raw_json in enumerate(candidates):
         try:
-            obj = json.loads(raw_json)
+            try:
+                obj = json.loads(raw_json)
+            except json.JSONDecodeError:
+                obj = json.loads(re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', raw_json))
             if not isinstance(obj, dict):
                 continue
             raw_name = str(obj.get("name") or obj.get("tool") or "").strip().lower()
@@ -1538,17 +2187,105 @@ def is_code_edit_request(instruction: str, *, has_images: bool = False) -> bool:
     return any(re.search(rf"(?:^|\b){re.escape(t)}(?:\b|$)", low) for t in edit_triggers)
 
 
-def is_new_file_request(instruction: str) -> bool:
-    """Detect phrases asking Shilpi to create a brand-new / separate file rather than edit active_file."""
+_INTRA_FILE_CONSTRUCT_RE = re.compile(
+    r"\b(?:function|method|class|struct|enum|route|endpoint|handler|"
+    r"feature|option|setting|button|input|tab|field|property|column|row|test|"
+    r"unit\s+test|case|line|import|variable|constant|comment|section|helper)\b",
+    re.IGNORECASE,
+)
+
+_GREENFIELD_NOUN_RE = re.compile(
+    r"\b(?:app|application|program|script|server|game|calculator|todo|to-do|quiz|"
+    r"chat|timer|clock|converter|dashboard|website|web\s*app|page|tracker|manager|"
+    r"bot|api|cli|tool|system|project|widget|utility|clone|portal)\b",
+    re.IGNORECASE,
+)
+
+_WHOLE_ARTIFACT_NOUN_RE = re.compile(
+    r"\b(?:file|app|application|program|script|server|game|website|web\s*app|project|system|tool)\b",
+    re.IGNORECASE,
+)
+
+
+def _targets_whole_artifact(text: str) -> bool:
+    """True unless text describes an intra-file addition (route/endpoint/function) without a whole-app noun."""
+    return bool(text) and (not _INTRA_FILE_CONSTRUCT_RE.search(text) or bool(_WHOLE_ARTIFACT_NOUN_RE.search(text)))
+
+
+def is_new_file_request(instruction: str, workspace: Optional["WorkspaceOverlay"] = None) -> bool:
+    """Detect requests asking Shilpi to build a brand-new standalone file/app rather than modify active_file."""
     low = (instruction or "").strip().lower()
     if not low:
         return False
-    return bool(
-        re.search(
-            r"\b(?:in\s+(?:a\s+|an\s+|another|different|separate|new|its\s+own)\s+file|another\s+file|new\s+file|separate\s+file|different\s+file|create\s+(?:a\s+)?file)\b",
-            low,
-        )
+
+    # 1. Explicit phrase mentioning a separate/new file always wins
+    if re.search(
+        r"\b(?:in\s+(?:a\s+|an\s+|another|different|separate|new|its\s+own)\s+file|another\s+file|new\s+file|separate\s+file|different\s+file|create\s+(?:a\s+)?file)\b",
+        low,
+    ):
+        return True
+
+    # 2. Explicit references to the current active file mean edit in place
+    if re.search(
+        r"\b(?:in\s+(?:this|the\s+same|current)\s+file|this\s+(?:file|code|script|program|app)|current\s+(?:file|code|script|program)|same\s+file|here|above|to\s+it|in\s+it|for\s+it|existing\s+(?:file|code|app))\b",
+        low,
+    ):
+        return False
+
+    active_stem = ""
+    active_buf = ""
+    if workspace is not None and workspace.active_file:
+        active_base = workspace.active_file.replace("\\", "/").split("/")[-1].lower()
+        if active_base and active_base in low:
+            return False
+        active_stem = re.sub(r"\.[a-z0-9]+$", "", active_base)
+        if active_stem and len(active_stem) >= 3 and re.search(rf"\b{re.escape(active_stem)}\b", low):
+            return False
+        try:
+            content, _, _ = workspace.read_file(workspace.active_file)
+            active_buf = content or ""
+            for sym in _extract_code_symbols_detail(active_buf):
+                if len(sym) >= 3 and re.search(rf"\b{re.escape(sym.lower())}\b", low):
+                    return False
+        except Exception:
+            active_buf = ""
+
+    # 3. Explicit "make/create/build/want ... a new/another/separate/fresh/standalone <app/project/tool>"
+    for m in re.finditer(
+        r"\b(?:make|create|build|write|start|generate|design|develop|want|need)\s+(?:me\s+)?(?:to\s+make\s+(?:me\s+)?)?(?:a\s+|an\s+)?(?:brand[- ]?new|new|another|separate|fresh|standalone)\s+([a-z0-9\s-]{1,45})",
+        low,
+    ):
+        tail = (m.group(1) or "").strip()
+        if _targets_whole_artifact(tail):
+            return True
+
+    m_qual = re.search(
+        r"\b(?:brand[- ]?new|another|separate|standalone)\s+([a-z0-9\s-]{0,30})" + _GREENFIELD_NOUN_RE.pattern,
+        low,
     )
+    if m_qual and _targets_whole_artifact(m_qual.group(0) or ""):
+        return True
+
+    # 4. Topic shift: user says "make me a <todo list app>" (even without "new") while active_file already has unrelated working code
+    if active_buf:
+        has_edit_verb = bool(
+            re.search(
+                r"\b(?:fix|update|edit|refactor|modify|debug|repair|improve|enhance|upgrade|convert|rewrite|extend|integrate|change)\b",
+                low,
+            )
+        )
+        has_greenfield_build = bool(
+            re.search(r"\b(?:make|create|build|write|generate|develop)\s+(?:me\s+)?(?:a|an)\b", low)
+            and _GREENFIELD_NOUN_RE.search(low)
+            and _targets_whole_artifact(low)
+        )
+        if not has_edit_verb and has_greenfield_build:
+            orig_lines = _count_non_comment_code_lines(active_buf)
+            orig_syms = _extract_code_symbols_detail(active_buf)
+            if orig_lines >= 15 and orig_syms:
+                return True
+
+    return False
 
 
 def _infer_new_file_path(
@@ -1583,11 +2320,14 @@ def _infer_new_file_path(
 
     stopwords = {
         "make", "create", "write", "right", "build", "generate", "implement", "add",
+        "want", "would", "like", "need", "help", "give", "show", "could", "should", "will",
+        "just", "only", "also", "some", "something", "my", "your", "this", "that", "it",
         "in", "a", "an", "the", "to", "for", "with", "of", "and", "or", "by", "on", "me",
-        "new", "another", "separate", "different", "file", "code", "program", "script",
-        "system", "managment", "management", "please", "pls", "can", "you", "using", "own",
-        "fresh", "ok", "okay", "nice", "good", "modern", "simple", "basic", "ui", "gui",
-        "interface", "app", "application", "project", "web", "website",
+        "into", "from", "about", "new", "another", "separate", "different", "standalone",
+        "brand", "file", "code", "program", "script", "system", "managment", "management",
+        "please", "pls", "can", "you", "using", "own", "fresh", "ok", "okay", "nice",
+        "good", "modern", "simple", "basic", "ui", "gui", "interface", "app",
+        "application", "project", "web", "website",
         "c", "cpp", "python", "js", "ts", "node", "nodejs", "javascript", "typescript", "express", "react",
     }
     words = [w for w in re.findall(r"[a-zA-Z][a-zA-Z0-9]*", low) if w not in stopwords and len(w) >= 2]
@@ -1632,7 +2372,7 @@ def infer_target_file_from_prompt(
             continue
         return workspace.resolve_path(cand)
 
-    if is_new_file_request(instruction):
+    if is_new_file_request(instruction, workspace):
         return _infer_new_file_path(instruction, workspace, code_hint=code_hint)
 
     if workspace.active_file:
@@ -1645,7 +2385,7 @@ def infer_target_file_from_prompt(
 
 
 def strip_large_code_blocks_for_summary(text: str, files_changed: List[Dict[str, Any]]) -> str:
-    """When code was written to files, prevent dumping raw edited files into the chat response."""
+    """When code was written to files, strip large code dumps while preserving diagnostic output blocks."""
     if not files_changed:
         return text.strip()
     cleaned = re.sub(r"<file\s+[^>]+>.*?</file>", "", text or "", flags=re.DOTALL | re.IGNORECASE)
@@ -1653,16 +2393,22 @@ def strip_large_code_blocks_for_summary(text: str, files_changed: List[Dict[str,
     cleaned = re.sub(r"<patch\s+[^>]+>.*?</patch>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r"<edit\s+[^>]+>.*?</edit>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r"<tool_call>.*?</tool_call>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
-    # Strip multi-line fenced code blocks >= 4 lines (closed or trailing unclosed) that duplicate file contents
-    def _repl(m: re.Match) -> str:
+
+    # Scan matched code fences left-to-right so closing ``` delimiters never match as trailing unclosed openers
+    output_fence_langs = {"output", "text", "txt", "log", "stderr", "stdout", "console", "diagnostics"}
+    parts: List[str] = []
+    pos = 0
+    fence_re = re.compile(r"```([^\r\n`]*)\r?\n(.*?)```", re.DOTALL)
+    for m in fence_re.finditer(cleaned):
+        parts.append(cleaned[pos:m.start()])
+        lang = (m.group(1) or "").strip().lower()
         body = m.group(2) or ""
-        if len(body.splitlines()) >= 4:
-            return ""
-        return m.group(0)
-    cleaned = re.sub(r"```([^\r\n`]*)\r?\n(.*?)```", _repl, cleaned, flags=re.DOTALL)
-    cleaned = re.sub(r"```[^\r\n`]*\r?\n.*$", "", cleaned, flags=re.DOTALL)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    return cleaned
+        if lang in output_fence_langs or len(body.splitlines()) < 4:
+            parts.append(m.group(0))
+        pos = m.end()
+    tail = re.sub(r"```[^\r\n`]*\r?\n.*$", "", cleaned[pos:], flags=re.DOTALL)
+    parts.append(tail)
+    return re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
 
 
 def _extract_code_symbols_detail(code: str) -> List[str]:
@@ -2094,6 +2840,11 @@ def _format_tool_label(tool_name: str, args: Dict[str, Any]) -> Tuple[str, str]:
         "todo_write": "Planning",
         "verify": "Checking syntax",
     }
+    if tool_name.startswith("mcp__"):
+        parts = tool_name.split("__", 2)
+        if len(parts) == 3:
+            return "Calling MCP", f"{parts[1]}/{parts[2]}"
+        return "Calling MCP", tool_name
     return mapping.get(tool_name, tool_name), short_target or "workspace"
 
 
@@ -2129,6 +2880,35 @@ def _format_rejection_failure_message(
         f"Did not create `{target_name}` because no complete working implementation was generated{model_part}."
         f"{details}"
         "\n\nTip: Click **Use Auto** above or switch to a working coding model and click **Redo**."
+    )
+
+
+def _format_syntax_stop_message(
+    target_name: str,
+    check_count: int,
+    model_name: str,
+    staged_for_review: bool,
+    verification_notes: List[str],
+    fallback_errors: Optional[List[str]] = None,
+) -> str:
+    """Format a clear final summary when auto-repair halts after repeated syntax failures."""
+    draft_note = (
+        "(the draft remains open in the editor so you can inspect or reject it)."
+        if staged_for_review
+        else "(preserved your existing file without saving syntax errors)."
+    )
+    raw_issue = (verification_notes[-1] if verification_notes else "").strip()
+    if not raw_issue and fallback_errors:
+        raw_issue = "\n".join(fallback_errors[:2]).strip()
+    issue_block = ""
+    if raw_issue:
+        safe_issue = raw_issue[:550].replace("```", "'''").strip()
+        issue_block = f"\n\n**Latest issue:**\n```output\n{safe_issue}\n```"
+    return (
+        f"Stopped syntax auto-repair for `{target_name}` after {max(1, check_count)} failed syntax checks on `{model_name}` "
+        f"{draft_note}"
+        f"{issue_block}\n\n"
+        "Tip: Click **Use Auto** above or switch to another working coding model and click **Redo**."
     )
 
 
@@ -2191,6 +2971,9 @@ class ClaudeCodeHookEngine:
         is_run: bool = False,
         target_hint: Optional[str] = None,
         is_new_file: bool = False,
+        context_instructions: Optional[str] = None,
+        mcp_docs: Optional[str] = None,
+        auto_learn_knowledge: bool = False,
     ) -> str:
         open_list = [workspace.display_paths[k] for k in workspace.buffers]
         files_preview = ", ".join(workspace.list_dir()[:35]) or "(empty workspace)"
@@ -2284,14 +3067,14 @@ class ClaudeCodeHookEngine:
                 "- To fix specific lines in an existing file WITHOUT risking breaking working lines, prefer:\n"
                 "  `<patch path=\"TARGET_PATH\" lines=\"START-END\">...fixed lines...</patch>` OR `<edit path=\"TARGET_PATH\"><old>...exact lines...</old><new>...fixed lines...</new></edit>`.\n"
                 "- Do NOT call `create_dir` or `list_dir` — parent directories are created automatically when writing the file.\n"
-                "- To execute/compile/run code in the terminal, emit: `<tool_call>{\"name\": \"run_command\", \"arguments\": {\"command\": \"shell_cmd\"}}</tool_call>`.\n"
+                "- To execute/compile/run code in the terminal, emit: `<tool_call>{\"name\": \"run_command\", \"arguments\": {\"command\": \"node index.js\"}}</tool_call>`.\n"
                 "IMPORTANT: Implement every function, route, and UI in full. NEVER skip code with ellipsis or placeholder comments like `// rest of implementation`."
             )
         else:
             tool_doc = (
                 "To create or modify files, emit `<file path=\"TARGET_PATH\">...</file>`, surgical `<patch path=\"TARGET_PATH\" lines=\"START-END\">...</patch>`, `<edit path=\"TARGET_PATH\">...</edit>`, OR `<tool_call>` JSON blocks.\n"
                 "Available tool_call names: read_file, write_file, edit_file, patch_lines, list_dir, grep_files, create_dir, run_command.\n"
-                "- To execute/compile/run code in the terminal, emit: `<tool_call>{\"name\": \"run_command\", \"arguments\": {\"command\": \"shell_cmd\"}}</tool_call>`.\n"
+                "- To execute/compile/run code in the terminal, emit: `<tool_call>{\"name\": \"run_command\", \"arguments\": {\"command\": \"node index.js\"}}</tool_call>`.\n"
                 "- To organize code cleanly across modules/folders, emit multiple `<file path=\"folder/name.ext\">` blocks.\n"
                 "- When modifying an existing file, prefer `edit_file` / `patch_lines` / `<patch>` OR output the COMPLETE updated file (ALL existing definitions preserved).\n"
                 "IMPORTANT: NEVER omit code with ellipsis, NEVER write comment-only stub functions, and NEVER paste code in plain markdown instead of `<file>` / `<patch>` / `<edit>`."
@@ -2323,18 +3106,37 @@ class ClaudeCodeHookEngine:
             )
         )
 
+        active_label = (
+            f"{active_info} (unrelated — do NOT overwrite or edit this tab)"
+            if is_new_file and prompt_target and active_info != "(none)"
+            else active_info
+        )
+
+        context_block = f"\n{context_instructions.strip()}\n\n" if (context_instructions and context_instructions.strip()) else ""
+        mcp_section = f"\n{mcp_docs.strip()}\n\n" if (mcp_docs and mcp_docs.strip()) else ""
+        knowledge_note = (
+            "\nOptional Workspace Knowledge Learning:\n"
+            "If during this task you verify an important, non-obvious architectural convention, build command, or codebase pitfall "
+            "worth remembering for future turns, you may append up to 2 concise `<knowledge topic=\"Short Title\" category=\"architecture|conventions|pitfalls|commands|general\">Fact here.</knowledge>` tags at the end of your reply.\n"
+            if auto_learn_knowledge
+            else ""
+        )
+
         return (
             "You are Shilpi, an autonomous Claude-Code-grade software engineering agent.\n"
             f"Workspace: {root_desc}\n"
             f"Files visible: {files_preview}\n"
             f"Open tabs: {', '.join(open_list) or '(none)'}\n"
-            f"Active tab: {active_info}\n"
+            f"Active tab: {active_label}\n"
+            f"{context_block}"
             f"{active_snippet}"
             f"{attached_section}"
             f"{preserve_note}"
             f"{run_hint}"
             f"{os_hint}\n"
+            f"{mcp_section}"
             f"{tool_doc}\n\n"
+            f"{knowledge_note}"
             "Strict Engineering Rules:\n"
             "1. UNDERSTAND INTENT: Read existing project files first. Preserve ALL existing working data structures, logic, and functions unless explicitly told to delete them.\n"
             "2. NO STUBS / NO TRUNCATION: Every function MUST be fully implemented with real runnable statements and compile/parse cleanly. Never leave `...`, `// existing code`, or placeholder comments.\n"
@@ -2501,6 +3303,65 @@ class ClaudeCodeHookEngine:
         history: Optional[List[Dict[str, str]]] = None,
         ask_before_editing: bool = False,
         auto_approve_commands: bool = False,
+        context_instructions: Optional[str] = None,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        auto_learn_knowledge: bool = False,
+        security_policy: Optional[Dict[str, Any]] = None,
+        hooks: Optional[List[Dict[str, Any]]] = None,
+        provider_override: Optional[str] = None,
+        api_key_override: Optional[str] = None,
+        base_url_override: Optional[str] = None,
+        emit: Optional[EventCallback] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        mcp_mgr: Optional[McpToolManager] = McpToolManager() if mcp_servers else None
+        try:
+            if mcp_mgr is not None and mcp_servers:
+                await mcp_mgr.connect_servers(mcp_servers, cwd=workspace_root)
+            return await self._run_inner(
+                instruction=instruction,
+                model_name=model_name,
+                workspace_root=workspace_root,
+                active_file=active_file,
+                open_files=open_files,
+                images=images,
+                context_files=context_files,
+                history=history,
+                ask_before_editing=ask_before_editing,
+                auto_approve_commands=auto_approve_commands,
+                context_instructions=context_instructions,
+                mcp_mgr=mcp_mgr,
+                auto_learn_knowledge=auto_learn_knowledge,
+                security_policy=security_policy,
+                hooks=hooks,
+                provider_override=provider_override,
+                api_key_override=api_key_override,
+                base_url_override=base_url_override,
+                emit=emit,
+                is_cancelled=is_cancelled,
+            )
+        finally:
+            if mcp_mgr is not None:
+                await mcp_mgr.close()
+
+    async def _run_inner(
+        self,
+        *,
+        instruction: str,
+        model_name: Optional[str] = None,
+        workspace_root: Optional[str] = None,
+        active_file: Optional[str] = None,
+        open_files: Optional[List[Dict[str, Any]]] = None,
+        images: Optional[List[Dict[str, Any]]] = None,
+        context_files: Optional[List[Dict[str, Any]]] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+        ask_before_editing: bool = False,
+        auto_approve_commands: bool = False,
+        context_instructions: Optional[str] = None,
+        mcp_mgr: Optional[McpToolManager] = None,
+        auto_learn_knowledge: bool = False,
+        security_policy: Optional[Dict[str, Any]] = None,
+        hooks: Optional[List[Dict[str, Any]]] = None,
         provider_override: Optional[str] = None,
         api_key_override: Optional[str] = None,
         base_url_override: Optional[str] = None,
@@ -2550,46 +3411,81 @@ class ClaudeCodeHookEngine:
             finally:
                 _PENDING_COMMAND_APPROVALS.pop(approval_id, None)
 
+        sec_policy = security_policy or {}
+        inj_guard_enabled = bool(sec_policy.get("promptInjectionGuard", True))
+        ws_only_fs = bool(sec_policy.get("workspaceOnlyFs", True))
+        try:
+            from agent.coding.lifecycle_hooks import load_lifecycle_hooks, run_pre_tool_hooks, fire_lifecycle_hooks
+            lifecycle_rules = load_lifecycle_hooks(workspace_root, hooks)
+        except Exception:
+            lifecycle_rules = []
+            run_pre_tool_hooks = None  # type: ignore
+            fire_lifecycle_hooks = None  # type: ignore
         workspace = WorkspaceOverlay(
             workspace_root=workspace_root,
             active_file=active_file,
             open_files=open_files,
             write_to_disk=not ask_before_editing,
+            network_off=bool(sec_policy.get("sandboxNetworkOff", False)),
         )
         for cf in context_files or []:
             if isinstance(cf, dict):
                 workspace.attach_context_file(str(cf.get("path") or cf.get("name") or ""), str(cf.get("content") or ""))
 
         norm_images = _normalize_image_attachments(images)
-        is_new_file = is_new_file_request(instruction)
+        is_new_file = is_new_file_request(instruction, workspace)
         is_edit = is_code_edit_request(instruction, has_images=bool(norm_images))
         is_run = is_code_run_request(instruction)
         target_hint = infer_target_file_from_prompt(instruction, workspace)
+        target_exists = bool(target_hint and workspace.read_working_file(target_hint)[0] is not None)
         is_creating_separate = bool(
             target_hint
             and workspace.active_file
             and _norm_key(target_hint) != _norm_key(workspace.active_file)
             and is_new_file
         )
-        is_create_mode = bool(target_hint and (is_creating_separate or not workspace.active_file))
+        is_create_mode = bool(
+            is_edit
+            and target_hint
+            and not target_exists
+            and (is_creating_separate or not workspace.active_file)
+        )
 
         resolved_model_arg = model_name
-        if (not resolved_model_arg or resolved_model_arg.strip().lower() == "auto") and not provider_override:
-            try:
-                auto_pick = await pick_best_auto_coding_model(self.config, has_images=bool(norm_images))
-                if auto_pick:
-                    resolved_model_arg = auto_pick
-            except Exception:
-                pass
+        eff_provider_override = provider_override
+        if (not resolved_model_arg or resolved_model_arg.strip().lower() == "auto") and not eff_provider_override:
+            coding_role = ((self.config or {}).get("llm", {}).get("roles") or {}).get("coding") or {}
+            role_pid = str(coding_role.get("providerId") or "").strip()
+            role_mod = str(coding_role.get("model") or "").strip()
+            if role_pid and role_pid.lower() not in ("auto", "inherit") and role_mod and role_mod.lower() != "auto":
+                eff_provider_override = role_pid
+                resolved_model_arg = role_mod
+            elif role_pid.lower() == "inherit":
+                gen_role = ((self.config or {}).get("llm", {}).get("roles") or {}).get("general") or {}
+                eff_provider_override = str(gen_role.get("providerId") or "").strip() or None
+                resolved_model_arg = str(gen_role.get("model") or "").strip() or None
+            else:
+                try:
+                    auto_pick = await pick_best_auto_coding_model(self.config, has_images=bool(norm_images))
+                    if auto_pick:
+                        resolved_model_arg = auto_pick
+                except Exception:
+                    pass
+
+        all_tools: List[Any] = list(_NATIVE_TOOLS)
+        if mcp_mgr:
+            all_tools.extend(mcp_mgr.get_langchain_tool_schemas())
+        mcp_docs = mcp_mgr.get_prompt_docs() if mcp_mgr else ""
 
         raw_llm, active_llm, model_meta = resolve_coding_llm(
             self.config,
             model_name=resolved_model_arg,
-            tools=_NATIVE_TOOLS,
+            tools=all_tools,
             temperature=0.1,
-            provider_override=provider_override,
+            provider_override=eff_provider_override,
             api_key_override=api_key_override,
             base_url_override=base_url_override,
+            role="coding",
         )
 
         # Initial task checklist emitted immediately so UI looks alive right away
@@ -2654,6 +3550,9 @@ class ClaudeCodeHookEngine:
             is_run=is_run,
             target_hint=target_hint,
             is_new_file=is_create_mode,
+            context_instructions=context_instructions,
+            mcp_docs=mcp_docs,
+            auto_learn_knowledge=auto_learn_knowledge,
         )
         messages: List[Any] = [SystemMessage(content=sys_prompt)]
         _BAD_HIST_MARKERS = (
@@ -2703,7 +3602,9 @@ class ClaudeCodeHookEngine:
                 ):
                     js_hint = (
                         "\nWrite ONE complete self-contained Node.js script (around 40-80 lines) using CommonJS (`require('http')`) "
-                        "with an in-memory data array, working request handlers, and complete inline HTML/JS UI inside `res.end(...)`."
+                        "with an in-memory data array, working request handlers, and complete inline HTML/JS UI inside `res.end(...)`. "
+                        "ALWAYS wrap multi-line HTML strings in backticks (`` ` ``) — NEVER single quotes `'...'` or double quotes `\"...\"` — "
+                        "and do NOT put backticks or `${...}` inside `'...'`."
                     )
                 user_prompt += (
                     f'{js_hint}\nRespond ONLY with `<file path="{prompt_target}">` containing the FULL working source code and `</file>`, '
@@ -2713,10 +3614,16 @@ class ClaudeCodeHookEngine:
             suggested_cmd = _build_default_run_command(target_hint, workspace)
             if suggested_cmd:
                 user_prompt += f"\n\nRun this in terminal via `run_command`: {suggested_cmd}"
-        if norm_images and model_meta.get("is_small_local") and not is_creating_separate and workspace.active_file:
-            abuf, _, _ = workspace.read_file(workspace.active_file)
-            if abuf:
-                user_prompt += f"\n\nCurrent code in `{workspace.active_file}`:\n```\n{abuf[:2500]}\n```"
+        ref_file = target_hint or workspace.active_file
+        if ref_file and not is_create_mode:
+            ref_buf, ref_disp, _ = workspace.read_working_file(ref_file)
+            if ref_buf is not None and (
+                (norm_images and model_meta.get("is_small_local") and not is_creating_separate)
+                or not is_edit
+                or not model_meta.get("supports_native_tools")
+            ):
+                disp_ref = (ref_disp or ref_file).replace("\\", "/")
+                user_prompt += f"\n\nCurrent contents of `{disp_ref}`:\n```\n{ref_buf[:4000]}\n```"
 
         if norm_images and model_meta.get("supports_vision"):
             img_names = ", ".join(img["name"] for img in norm_images[:4])
@@ -2747,6 +3654,8 @@ class ClaudeCodeHookEngine:
         max_rounds = 6 if model_meta["is_small_local"] else 16
         nudged_for_tools = False
         ran_command = False
+        run_attempts = 0
+        failed_shell_cmds: set[str] = set()
         last_had_repair = False
         last_run_rc: Optional[int] = None
         last_run_cmd: str = ""
@@ -2758,6 +3667,7 @@ class ClaudeCodeHookEngine:
         pre_turn_valid: Dict[str, bool] = {}
         staged_draft_info: Dict[str, Tuple[str, str, str]] = {}
         last_failed_hashes: Dict[str, str] = {}
+        last_syntax_sigs: Dict[str, Tuple[str, int]] = {}
         rejection_reasons: List[str] = []
         verification_notes: List[str] = []
         thought_fragments: List[str] = []
@@ -2825,7 +3735,14 @@ class ClaudeCodeHookEngine:
             verif_failed = bool(vnote and ("error" in vnote.lower() or "issue" in vnote.lower()))
             if verif_failed:
                 code_hash = hashlib.sha256(new_code.encode("utf-8")).hexdigest()[:16]
-                identical = last_failed_hashes.get(key) == code_hash
+                raw_sig = (vnote or "").splitlines()[0].strip().lower()
+                verif_sig = re.sub(r"\d+", "#", raw_sig)
+                prev_sig, sig_repeats = last_syntax_sigs.get(key, ("", 0))
+                sig_repeats = (sig_repeats + 1) if (verif_sig and verif_sig == prev_sig) else 1
+                last_syntax_sigs[key] = (verif_sig, sig_repeats)
+                identical = (last_failed_hashes.get(key) == code_hash) or (
+                    model_meta.get("is_small_local") and sig_repeats >= 3
+                )
                 last_failed_hashes[key] = code_hash
                 staged_fp = workspace.stage_draft(resolved_fp, new_code) or resolved_fp
                 staged_draft_info[key] = (staged_fp, new_code, vnote or "Syntax verification failed.")
@@ -2836,7 +3753,7 @@ class ClaudeCodeHookEngine:
                     "label": verb,
                     "target": disp_target,
                     "status": "error",
-                    "detail": f"Syntax check failed (repairing draft):\n{(vnote or '')[:220]}",
+                    "detail": f"Syntax check failed (repairing draft):\n{(vnote or '')[:380]}",
                     "duration_ms": max(1, int((time.time() - t_started) * 1000)),
                 })
                 return {
@@ -2897,10 +3814,13 @@ class ClaudeCodeHookEngine:
                 err_ln = _extract_error_line(s_note, s_fp)
                 tot_lns = len(s_code.splitlines())
                 if err_ln and tot_lns > 0:
-                    w_s = max(1, err_ln - 10)
-                    w_e = min(tot_lns, err_ln + 10)
+                    if tot_lns <= 95:
+                        w_s, w_e = 1, tot_lns
+                    else:
+                        w_s = max(1, err_ln - 10)
+                        w_e = min(tot_lns, err_ln + 10)
                     numbered_win = _format_numbered_code(s_code, w_s, w_e, highlight_line=err_ln)
-                    snippet_section = f"\nCurrent failing lines in `{repair_tgt}` (of {tot_lns} lines):\n```\n{numbered_win}\n```\n"
+                    snippet_section = f"\nCurrent failing lines in `{repair_tgt}` (lines {w_s}-{w_e} of {tot_lns}):\n```\n{numbered_win}\n```\n"
                     patch_guide = (
                         f"Option A (FASTEST & SAFEST — patch only the broken lines without breaking working code):\n"
                         f'<patch path="{repair_tgt}" lines="{w_s}-{w_e}">\n...fixed lines {w_s}..{w_e}...\n</patch>\n'
@@ -2945,7 +3865,89 @@ class ClaudeCodeHookEngine:
                 tasks[1]["status"] = "in_progress"
             await _emit({"type": "task_update", "tasks": tasks})
 
-        for round_idx in range(max_rounds):
+        fast_run_done = False
+        is_simple_run_req = bool(
+            is_run
+            and not is_edit
+            and not norm_images
+            and re.match(
+                r"^\s*(?:please\s+)?(?:run|execute|start|launch)(?:\s+(?:the|this|my|current))?\s*(?:project|app|server|script|code|program|file|it)?[.!?]*\s*$",
+                instruction or "",
+                re.IGNORECASE,
+            )
+        )
+        if is_simple_run_req:
+            direct_cmd = _build_default_run_command(target_hint, workspace)
+            if direct_cmd:
+                allow_direct = True
+                if not allow_terminal_always and _is_install_or_mutating_cmd(direct_cmd):
+                    decision = await _ask_command_permission(
+                        direct_cmd,
+                        "Shilpi wants to run this command in the workspace terminal.",
+                    )
+                    if decision == "always":
+                        allow_terminal_always = True
+                    allow_direct = decision != "reject"
+
+                if allow_direct:
+                    call_id = "fast_run_0"
+                    t_cmd = time.time()
+                    await _emit({"type": "status", "phase": "reading", "text": f"Shilpi is running `{direct_cmd[:48]}`..."})
+                    await _emit({
+                        "type": "tool_start",
+                        "id": call_id,
+                        "tool": "run_command",
+                        "label": "Running",
+                        "target": direct_cmd,
+                    })
+                    rc, out, _ = await self._execute_terminal_command(workspace, direct_cmd, _emit)
+                    ran_command = True
+                    run_attempts += 1
+                    last_run_cmd = direct_cmd
+                    last_run_rc = rc
+                    last_run_output = out or ""
+                    clean_fast_out = (out or "(no output)").strip()
+                    if len(clean_fast_out) > 2000:
+                        clean_fast_out = clean_fast_out[:2000] + "\n...[truncated]"
+                    verification_notes.append(f"Terminal command `{direct_cmd}` exited with code {rc}")
+                    await _emit({
+                        "type": "tool_done",
+                        "id": call_id,
+                        "tool": "run_command",
+                        "label": "Running",
+                        "target": direct_cmd,
+                        "status": "error" if rc != 0 else "done",
+                        "detail": f"exit={rc}\n{clean_fast_out[:400]}".strip(),
+                        "duration_ms": max(1, int((time.time() - t_cmd) * 1000)),
+                    })
+                    if rc == 0:
+                        final_prose = (
+                            f"Executed `{direct_cmd}` in the terminal (exit code `0`).\n\n"
+                            f"**Output:**\n```text\n{clean_fast_out}\n```"
+                        )
+                        fast_run_done = True
+                    else:
+                        failed_shell_cmds.add(_cmd_sig(direct_cmd))
+                        if model_meta["is_small_local"] or rc == 124 or not raw_llm:
+                            advice = _format_run_output_advice(out or "", workspace)
+                            final_prose = (
+                                f"Ran `{direct_cmd}` in the terminal — exited with code `{rc}`.\n\n"
+                                f"**Terminal output / errors:**\n```text\n{clean_fast_out}\n```{advice}"
+                            )
+                            fast_run_done = True
+                        else:
+                            messages.append(
+                                HumanMessage(
+                                    content=(
+                                        f"SYSTEM HOOK: Direct execution of `{direct_cmd}` failed (exit={rc}).\n"
+                                        f"Terminal output:\n{clean_fast_out}\n\n"
+                                        "Diagnose the real error concisely in 2-4 sentences (do NOT edit files unless asked, and do NOT emit `run_command:` prefixes)."
+                                    )
+                                )
+                            )
+
+        effective_max_rounds = 1 if is_simple_run_req else (3 if (is_run and not is_edit) else max_rounds)
+        for round_idx in ([] if fast_run_done else range(effective_max_rounds)):
             if is_cancelled and is_cancelled():
                 raise asyncio.CancelledError("Stopped by user")
 
@@ -2982,6 +3984,9 @@ class ClaudeCodeHookEngine:
                             is_run=is_run,
                             target_hint=target_hint,
                             is_new_file=is_create_mode,
+                            context_instructions=context_instructions,
+                            mcp_docs=mcp_docs,
+                            auto_learn_knowledge=auto_learn_knowledge,
                         )
                     )
                     response = await active_llm.ainvoke(messages)
@@ -2989,34 +3994,74 @@ class ClaudeCodeHookEngine:
                     round_idx == 0
                     and not workspace.touched_keys
                     and (not model_name or model_name.strip().lower() == "auto")
-                    and any(tok in msg_low for tok in ("410", "retired", "402", "payment", "credits", "404", "not found", "more system memory", "insufficient memory", "out of memory"))
+                    and any(
+                        tok in msg_low
+                        for tok in (
+                            "410",
+                            "retired",
+                            "402",
+                            "payment",
+                            "credits",
+                            "403",
+                            "permission_denied",
+                            "free tier",
+                            "billing",
+                            "429",
+                            "quota",
+                            "rate limit",
+                            "resource_exhausted",
+                            "404",
+                            "not found",
+                            "more system memory",
+                            "insufficient memory",
+                            "out of memory",
+                        )
+                    )
                 ):
                     from agent.core.llm_provider import mark_coding_model_unavailable
 
-                    if "410" in msg_low or "retired" in msg_low:
-                        reason = "retired"
-                    elif "402" in msg_low or "payment" in msg_low or "credits" in msg_low:
-                        reason = "payment_required"
-                    elif "memory" in msg_low:
-                        reason = "insufficient_memory"
-                    else:
-                        reason = "not_found"
-                    mark_coding_model_unavailable(model_meta["model_name"], reason)
-                    fallback_pick = await pick_best_auto_coding_model(self.config, has_images=bool(norm_images))
-                    if fallback_pick and fallback_pick != model_meta["model_name"]:
+                    excluded_auto: set[str] = set()
+                    cur_exc: Exception = exc
+                    switched_ok = False
+                    for _attempt in range(4):
+                        cur_low = str(cur_exc).lower()
+                        if "410" in cur_low or "retired" in cur_low:
+                            reason = "retired"
+                        elif "402" in cur_low or "payment" in cur_low or "credits" in cur_low:
+                            reason = "payment_required"
+                        elif "403" in cur_low or "permission_denied" in cur_low or "free tier" in cur_low or "billing" in cur_low:
+                            reason = "permission_denied"
+                        elif "429" in cur_low or "quota" in cur_low or "rate limit" in cur_low or "resource_exhausted" in cur_low:
+                            reason = "rate_limited"
+                        elif "memory" in cur_low:
+                            reason = "insufficient_memory"
+                        else:
+                            reason = "not_found"
+                        failed_name = model_meta.get("model_name") or ""
+                        if failed_name:
+                            excluded_auto.add(failed_name.strip().lower())
+                            mark_coding_model_unavailable(failed_name, reason)
+                        fallback_pick = await pick_best_auto_coding_model(
+                            self.config,
+                            has_images=bool(norm_images),
+                            exclude_models=excluded_auto,
+                        )
+                        if not fallback_pick or fallback_pick.strip().lower() in excluded_auto:
+                            break
                         await _emit({
                             "type": "thought",
-                            "text": f"`{model_meta['model_name']}` is unavailable ({reason}); switching Auto to `{fallback_pick}`.",
+                            "text": f"`{failed_name}` is unavailable ({reason}); switching Auto to `{fallback_pick}`.",
                             "duration_ms": max(1, int((time.time() - t_round) * 1000)),
                         })
                         raw_llm, active_llm, model_meta = resolve_coding_llm(
                             self.config,
                             model_name=fallback_pick,
-                            tools=_NATIVE_TOOLS,
+                            tools=all_tools,
                             temperature=0.1,
                             provider_override=provider_override,
                             api_key_override=api_key_override,
                             base_url_override=base_url_override,
+                            role="coding",
                         )
                         messages[0] = SystemMessage(
                             content=self._build_system_prompt(
@@ -3025,10 +4070,18 @@ class ClaudeCodeHookEngine:
                                 is_run=is_run,
                                 target_hint=target_hint,
                                 is_new_file=is_create_mode,
+                                context_instructions=context_instructions,
+                                mcp_docs=mcp_docs,
+                                auto_learn_knowledge=auto_learn_knowledge,
                             )
                         )
-                        response = await active_llm.ainvoke(messages)
-                    else:
+                        try:
+                            response = await active_llm.ainvoke(messages)
+                            switched_ok = True
+                            break
+                        except Exception as fb_exc:
+                            cur_exc = fb_exc
+                    if not switched_ok:
                         await _emit({
                             "type": "tool_done",
                             "id": gen_id,
@@ -3036,10 +4089,10 @@ class ClaudeCodeHookEngine:
                             "label": gen_verb,
                             "target": gen_target,
                             "status": "error",
-                            "detail": str(exc)[:200],
+                            "detail": str(cur_exc)[:200],
                             "duration_ms": max(1, int((time.time() - t_round) * 1000)),
                         })
-                        raise
+                        raise cur_exc
                 else:
                     await _emit({
                         "type": "tool_done",
@@ -3125,6 +4178,16 @@ class ClaudeCodeHookEngine:
                                 messages.append(HumanMessage(content=f"[Tool Output `{tname}`]\n{skip_msg}"))
                             continue
 
+                    if (
+                        tname == "write_file"
+                        and is_creating_separate
+                        and target_hint
+                        and workspace.active_file
+                        and _norm_key(workspace.resolve_path(str(targs.get("file_path") or ""))) == _norm_key(workspace.active_file)
+                        and os.path.basename(workspace.active_file).lower() not in (instruction or "").lower()
+                    ):
+                        targs = dict(targs, file_path=target_hint)
+
                     verb, disp_target = _format_tool_label(tname, targs)
                     if tname == "write_file":
                         wf_raw = str(targs.get("file_path") or "")
@@ -3141,10 +4204,35 @@ class ClaudeCodeHookEngine:
 
                     # PreToolUse hooks
                     blocked_reason = None
-                    for hook in self.hooks.pre_tool_hooks:
-                        blocked_reason = hook(tname, targs, workspace)
-                        if blocked_reason:
-                            break
+                    if (
+                        tname in ("edit_file", "patch_lines")
+                        and is_creating_separate
+                        and target_hint
+                        and workspace.active_file
+                        and _norm_key(workspace.resolve_path(str(targs.get("file_path") or ""))) == _norm_key(workspace.active_file)
+                        and os.path.basename(workspace.active_file).lower() not in (instruction or "").lower()
+                    ):
+                        blocked_reason = (
+                            f"Do NOT modify unrelated active file `{os.path.basename(workspace.active_file)}`. "
+                            f"Create `{prompt_target or target_hint}` via `write_file` / `<file path=\"{prompt_target or target_hint}\">`."
+                        )
+                    if not blocked_reason and ws_only_fs and workspace.workspace_root and tname in ("read_file", "write_file", "edit_file", "patch_lines", "create_dir"):
+                        chk_fp = str(targs.get("file_path") or targs.get("dir_path") or targs.get("path") or "")
+                        resolved_scope = workspace.resolve_path(chk_fp)
+                        if resolved_scope and not sec_in_workspace(resolved_scope, workspace.workspace_root):
+                            blocked_reason = f"Security policy blocked accessing path outside trusted workspace: {resolved_scope}"
+                    if not blocked_reason:
+                        for hook in self.hooks.pre_tool_hooks:
+                            blocked_reason = hook(tname, targs, workspace)
+                            if blocked_reason:
+                                break
+                    if not blocked_reason and lifecycle_rules and run_pre_tool_hooks is not None:
+                        try:
+                            blocked_reason, targs = await run_pre_tool_hooks(
+                                lifecycle_rules, tname, targs, workspace.workspace_root
+                            )
+                        except Exception:
+                            pass
 
                     status = "done"
                     result_str = ""
@@ -3159,14 +4247,23 @@ class ClaudeCodeHookEngine:
                         round_blocked_reasons.append(blocked_reason)
                         rejection_reasons.append(blocked_reason)
                     elif tname == "read_file":
-                        data, resolved, err = workspace.read_working_file(str(targs.get("file_path") or ""))
-                        if err:
+                        req_fp = str(targs.get("file_path") or "")
+                        resolved_chk = workspace.resolve_path(req_fp)
+                        if ws_only_fs and workspace.workspace_root and resolved_chk and not sec_in_workspace(resolved_chk, workspace.workspace_root):
                             status = "error"
-                            result_str = err
-                            tool_detail = err[:160]
+                            result_str = f"Security policy blocked reading outside workspace: {resolved_chk}"
+                            tool_detail = result_str[:160]
                         else:
-                            result_str = f"File: {resolved}\n{_format_numbered_code(data)[:9000]}"
-                            tool_detail = f"Read {len(data.splitlines())} line(s)"
+                            data, resolved, err = workspace.read_working_file(req_fp)
+                            if err:
+                                status = "error"
+                                result_str = err
+                                tool_detail = err[:160]
+                            else:
+                                numbered_data = _format_numbered_code(data)[:9000]
+                                guarded_data, inj_hit, _ = sec_guard_text(numbered_data, f"file:{resolved}", enabled=inj_guard_enabled)
+                                result_str = f"File: {resolved}\n{guarded_data}"
+                                tool_detail = f"Read {len(data.splitlines())} line(s)" + (" [injection guarded]" if inj_hit else "")
                     elif tname in ("write_file", "edit_file", "patch_lines"):
                         round_attempted_edit = True
                         target_fp = str(targs.get("file_path") or "")
@@ -3262,44 +4359,58 @@ class ClaudeCodeHookEngine:
                         result_str = workspace.grep_files(str(targs.get("pattern") or ""), targs.get("path"))
                         tool_detail = result_str.splitlines()[0][:160] if result_str else "No matches"
                     elif tname == "run_command":
-                        cmd = str(targs.get("command") or "").strip()
+                        cmd, cmd_err = _normalize_shell_command(targs.get("command"), targs.get("args"))
+                        if not cmd and is_run:
+                            fallback_cmd = _build_default_run_command(target_hint, workspace)
+                            if fallback_cmd and _cmd_sig(fallback_cmd) not in failed_shell_cmds:
+                                cmd = fallback_cmd
                         if not cmd:
                             status = "error"
-                            result_str = "Missing `command` argument for run_command."
+                            result_str = cmd_err or "Missing `command` argument for run_command."
                             tool_detail = result_str
                         else:
-                            needs_perm = (
-                                not allow_terminal_always
-                                and (_is_install_or_mutating_cmd(cmd) or not is_run)
-                            )
-                            decision = "allow"
-                            if needs_perm:
-                                decision = await _ask_command_permission(
-                                    cmd,
-                                    "Shilpi wants to run this command in the workspace terminal.",
-                                )
-                                if decision == "always":
-                                    allow_terminal_always = True
-                            if decision == "reject":
+                            policy_dec, policy_reason = sec_eval_cmd(cmd, sec_policy)
+                            if policy_dec == "deny":
                                 status = "error"
-                                result_str = (
-                                    f"User declined running `{cmd}` in the terminal. "
-                                    "Solve the problem directly in code without running that command "
-                                    "(for Node.js apps without `node_modules`, use Node's built-in `http` module)."
-                                )
-                                tool_detail = "Declined by user"
+                                result_str = f"Security policy denied command `{cmd}`: {policy_reason}"
+                                tool_detail = policy_reason[:160]
                             else:
-                                ran_command = True
-                                last_run_cmd = cmd
-                                await _emit({"type": "status", "phase": "reading", "text": f"Shilpi is running `{cmd[:48]}`..."})
-                                rc, out, _ = await self._execute_terminal_command(workspace, cmd, _emit)
-                                last_run_rc = rc
-                                last_run_output = out or ""
-                                result_str = f"exit={rc}\n{out[:4000]}"
-                                tool_detail = f"exit={rc}" + (f"\n{out[:220]}" if out else "")
-                                verification_notes.append(f"Terminal command `{cmd}` exited with code {rc}")
-                                if rc != 0:
+                                needs_perm = (
+                                    policy_dec == "ask"
+                                    and not allow_terminal_always
+                                    and (_is_install_or_mutating_cmd(cmd) or not is_run)
+                                )
+                                decision = "allow"
+                                if needs_perm:
+                                    decision = await _ask_command_permission(
+                                        cmd,
+                                        policy_reason or "Shilpi wants to run this command in the workspace terminal.",
+                                    )
+                                    if decision == "always":
+                                        allow_terminal_always = True
+                                if decision == "reject":
                                     status = "error"
+                                    result_str = (
+                                        f"User declined running `{cmd}` in the terminal. "
+                                        "Solve the problem directly in code without running that command "
+                                        "(for Node.js apps without `node_modules`, use Node's built-in `http` module)."
+                                    )
+                                    tool_detail = "Declined by user"
+                                else:
+                                    ran_command = True
+                                    run_attempts += 1
+                                    last_run_cmd = cmd
+                                    await _emit({"type": "status", "phase": "reading", "text": f"Shilpi is running `{cmd[:48]}`..."})
+                                    rc, out, _ = await self._execute_terminal_command(workspace, cmd, _emit)
+                                    last_run_rc = rc
+                                    last_run_output = out or ""
+                                    guarded_out, _, _ = sec_guard_text((out or "")[:4000], f"terminal:{cmd[:40]}", enabled=inj_guard_enabled)
+                                    result_str = f"exit={rc}\n{guarded_out}"
+                                    tool_detail = f"exit={rc}" + (f"\n{out[:220]}" if out else "")
+                                    verification_notes.append(f"Terminal command `{cmd}` exited with code {rc}")
+                                    if rc != 0:
+                                        status = "error"
+                                        failed_shell_cmds.add(_cmd_sig(cmd))
                     elif tname == "todo_write":
                         raw_todos = targs.get("todos") or []
                         if isinstance(raw_todos, list) and raw_todos:
@@ -3314,6 +4425,16 @@ class ClaudeCodeHookEngine:
                             ]
                             await _emit({"type": "task_update", "tasks": tasks})
                         result_str = "Updated task list."
+                    elif mcp_mgr and mcp_mgr.is_mcp_tool(tname):
+                        try:
+                            res_txt = await mcp_mgr.call_tool(tname, targs)
+                            guarded_mcp, _, _ = sec_guard_text(res_txt[:9000], f"mcp:{tname}", enabled=inj_guard_enabled)
+                            result_str = guarded_mcp
+                            tool_detail = res_txt[:220] if res_txt else "Completed"
+                        except Exception as m_exc:
+                            status = "error"
+                            result_str = f"MCP tool `{tname}` error: {m_exc}"
+                            tool_detail = result_str[:180]
                     else:
                         status = "error"
                         result_str = f"Unknown tool: {tname}"
@@ -3335,6 +4456,22 @@ class ClaudeCodeHookEngine:
                             "added": None,
                             "removed": None,
                         })
+
+                    if lifecycle_rules and fire_lifecycle_hooks is not None:
+                        try:
+                            await fire_lifecycle_hooks(
+                                lifecycle_rules,
+                                "PostToolUse",
+                                {
+                                    "tool": tname,
+                                    "args": targs,
+                                    "status": status,
+                                    "result": result_str[:1200],
+                                },
+                                workspace.workspace_root,
+                            )
+                        except Exception:
+                            pass
 
                     if active_llm is not raw_llm and getattr(response, "tool_calls", None):
                         messages.append(ToolMessage(content=result_str, tool_call_id=tc_id))
@@ -3375,16 +4512,13 @@ class ClaudeCodeHookEngine:
                 ):
                     t_disp = (prompt_target or target_hint or "target file").replace("\\", "/").split("/")[-1]
                     any_staged_rev, _ = await _finalize_failed_drafts()
-                    draft_note = (
-                        "(the draft remains open in the editor so you can inspect or reject it)."
-                        if any_staged_rev
-                        else "(preserved your existing file without saving syntax errors)."
-                    )
-                    final_prose = (
-                        f"Stopped syntax auto-repair for `{t_disp}` after {consecutive_syntax_errors} failed syntax checks on `{model_meta['model_name']}` "
-                        f"{draft_note}\n\n"
-                        f"**Latest issue:**\n```\n{verification_notes[-1][:550]}\n```\n\n"
-                        "Tip: Click **Use Auto** above or switch to another working coding model and click **Redo**."
+                    final_prose = _format_syntax_stop_message(
+                        t_disp,
+                        consecutive_syntax_errors,
+                        model_meta["model_name"],
+                        any_staged_rev,
+                        verification_notes,
+                        round_syntax_errors,
                     )
                     break
 
@@ -3445,16 +4579,30 @@ class ClaudeCodeHookEngine:
                             ran_command = True
                             final_prose = f"{final_prose}\n\n{run_summary}".strip() if final_prose else run_summary
                     break
-                if is_run and not is_edit and ran_command and model_meta["is_small_local"]:
+                if is_run and not is_edit and ran_command:
                     clean_out = (last_run_output or "(no output)").strip()
                     if len(clean_out) > 2000:
                         clean_out = clean_out[:2000] + "\n...[truncated]"
                     if last_run_rc == 0:
                         final_prose = f"Executed `{last_run_cmd}` in the terminal (exit code `0`).\n\n**Output:**\n```text\n{clean_out}\n```"
-                    else:
-                        advice = _format_run_output_advice(last_run_output, workspace)
+                        break
+                    advice = _format_run_output_advice(last_run_output, workspace)
+                    fallback_cmd = _build_default_run_command(target_hint, workspace)
+                    if bool(advice) or round_idx + 1 >= effective_max_rounds or run_attempts >= 2:
                         final_prose = f"Ran `{last_run_cmd}` in the terminal — exited with code `{last_run_rc}`.\n\n**Terminal output / errors:**\n```text\n{clean_out}\n```{advice}"
-                    break
+                        break
+                    hint_part = (
+                        f" Run `{fallback_cmd}` via `run_command` now."
+                        if fallback_cmd and _cmd_sig(fallback_cmd) not in failed_shell_cmds
+                        else " Invoke `run_command` directly with the corrected plain shell command."
+                    )
+                    messages.append(HumanMessage(
+                        content=(
+                            f"SYSTEM HOOK: The previous command `{last_run_cmd}` failed (exit={last_run_rc}). "
+                            "Do NOT tell the user to run a command manually." + hint_part
+                        )
+                    ))
+                    continue
                 continue
 
             # ── No tool calls in LLM reply ──
@@ -3464,8 +4612,11 @@ class ClaudeCodeHookEngine:
                 for (h, c) in raw_fenced
                 if (h or "").split(":")[0].split("=")[0].strip().lower() not in _SHELL_FENCE_LANGS
             ]
-            suggested_shell_cmds = _extract_shell_commands_from_markdown(raw_text)
-            if (is_edit or is_run) and not workspace.touched_keys and not staged_draft_info and not ran_command and not code_blocks and suggested_shell_cmds:
+            suggested_shell_cmds = [
+                c for c in _extract_shell_commands_from_markdown(raw_text)
+                if _cmd_sig(c) not in failed_shell_cmds
+            ]
+            if (is_edit or is_run) and not is_simple_run_req and not workspace.touched_keys and not staged_draft_info and run_attempts < 3 and not code_blocks and suggested_shell_cmds:
                 cand_cmd = suggested_shell_cmds[0]
                 call_id = f"shell_perm_{round_idx}"
                 t_cmd = time.time()
@@ -3476,12 +4627,18 @@ class ClaudeCodeHookEngine:
                     "label": "Running",
                     "target": cand_cmd,
                 })
-                decision = await _ask_command_permission(
-                    cand_cmd,
-                    "Shilpi suggested running this terminal command to fix the issue.",
+                needs_perm = (
+                    not allow_terminal_always
+                    and (_is_install_or_mutating_cmd(cand_cmd) or not is_run)
                 )
-                if decision == "always":
-                    allow_terminal_always = True
+                decision = "allow"
+                if needs_perm:
+                    decision = await _ask_command_permission(
+                        cand_cmd,
+                        "Shilpi suggested running this terminal command to fix the issue.",
+                    )
+                    if decision == "always":
+                        allow_terminal_always = True
                 if decision == "reject":
                     await _emit({
                         "type": "tool_done",
@@ -3493,6 +4650,9 @@ class ClaudeCodeHookEngine:
                         "detail": "Declined by user",
                         "duration_ms": max(1, int((time.time() - t_cmd) * 1000)),
                     })
+                    if not is_edit:
+                        final_prose = f"Skipped running `{cand_cmd}` in the terminal."
+                        break
                     tpath = target_hint or "target_file"
                     messages.append(HumanMessage(
                         content=(
@@ -3505,11 +4665,14 @@ class ClaudeCodeHookEngine:
                     continue
 
                 ran_command = True
+                run_attempts += 1
                 last_run_cmd = cand_cmd
                 await _emit({"type": "status", "phase": "reading", "text": f"Shilpi is running `{cand_cmd[:48]}`..."})
                 rc, out, _ = await self._execute_terminal_command(workspace, cand_cmd, _emit)
                 last_run_rc = rc
                 last_run_output = out or ""
+                if rc != 0:
+                    failed_shell_cmds.add(_cmd_sig(cand_cmd))
                 verification_notes.append(f"Terminal command `{cand_cmd}` exited with code {rc}")
                 await _emit({
                     "type": "tool_done",
@@ -3577,6 +4740,14 @@ class ClaudeCodeHookEngine:
                     blk_identical_syntax = False
 
                     for b_idx, (tgt_path, blk_code) in enumerate(blocks_to_apply):
+                        if (
+                            is_creating_separate
+                            and target_hint
+                            and workspace.active_file
+                            and _norm_key(workspace.resolve_path(tgt_path)) == _norm_key(workspace.active_file)
+                            and os.path.basename(workspace.active_file).lower() not in (instruction or "").lower()
+                        ):
+                            tgt_path = target_hint
                         tgt_path = _clamp_hallucinated_path_to_workspace(tgt_path, workspace, prompt_target)
                         call_id = f"auto_write_{round_idx}_{b_idx}"
                         disp = tgt_path.replace("\\", "/").split("/")[-1]
@@ -3665,16 +4836,13 @@ class ClaudeCodeHookEngine:
                         t_disp = (prompt_target or target_hint or "target file").replace("\\", "/").split("/")[-1]
                         if repair_syntax_errs:
                             any_staged_rev, _ = await _finalize_failed_drafts()
-                            draft_note = (
-                                "(the draft remains open in the editor so you can inspect or reject it)."
-                                if any_staged_rev
-                                else "(preserved your existing file without saving syntax errors)."
-                            )
-                            final_prose = (
-                                f"Stopped syntax auto-repair for `{t_disp}` after {consecutive_syntax_errors} failed syntax checks on `{model_meta['model_name']}` "
-                                f"{draft_note}\n\n"
-                                + "\n".join(f"- {r}" for r in repair_syntax_errs[:2])
-                                + "\n\nTip: Click **Use Auto** above or switch to another working coding model and click **Redo**."
+                            final_prose = _format_syntax_stop_message(
+                                t_disp,
+                                consecutive_syntax_errors,
+                                model_meta["model_name"],
+                                any_staged_rev,
+                                verification_notes,
+                                repair_syntax_errs,
                             )
                         else:
                             final_prose = _format_rejection_failure_message(
@@ -3755,16 +4923,12 @@ class ClaudeCodeHookEngine:
             t_disp = (prompt_target or target_hint or "target file").replace("\\", "/").split("/")[-1]
             any_staged_rev, _ = await _finalize_failed_drafts()
             if not final_prose.strip():
-                draft_note = (
-                    "(the draft remains open in the editor so you can inspect or reject it)."
-                    if any_staged_rev
-                    else "(preserved your existing file without saving syntax errors)."
-                )
-                final_prose = (
-                    f"Stopped syntax auto-repair for `{t_disp}` after {max(1, consecutive_syntax_errors)} failed syntax checks on `{model_meta['model_name']}` "
-                    f"{draft_note}\n\n"
-                    + (f"**Latest issue:**\n```\n{verification_notes[-1][:550]}\n```\n\n" if verification_notes else "")
-                    + "Tip: Click **Use Auto** above or switch to another working coding model and click **Redo**."
+                final_prose = _format_syntax_stop_message(
+                    t_disp,
+                    consecutive_syntax_errors,
+                    model_meta["model_name"],
+                    any_staged_rev,
+                    verification_notes,
                 )
 
         if is_run and not ran_command and not final_prose:
@@ -3810,6 +4974,26 @@ class ClaudeCodeHookEngine:
                     t["status"] = "completed"
         await _emit({"type": "task_update", "tasks": tasks})
 
+        if auto_learn_knowledge and final_prose:
+            k_pattern = re.compile(r"<knowledge\s+([^>]*)>([\s\S]*?)</knowledge>", re.IGNORECASE)
+            emitted_k = 0
+            for k_match in k_pattern.finditer(final_prose):
+                if emitted_k >= 5:
+                    break
+                attrs_raw, body_raw = k_match.group(1), (k_match.group(2) or "").strip()
+                if not body_raw:
+                    continue
+                topic_m = re.search(r'topic=["\']([^"\']+)["\']', attrs_raw, re.IGNORECASE)
+                cat_m = re.search(r'category=["\']([^"\']+)["\']', attrs_raw, re.IGNORECASE)
+                await _emit({
+                    "type": "knowledge_learned",
+                    "topic": (topic_m.group(1).strip() if topic_m else "Workspace Insight")[:80],
+                    "category": (cat_m.group(1).strip().lower() if cat_m else "general")[:32],
+                    "content": body_raw[:800],
+                })
+                emitted_k += 1
+            final_prose = k_pattern.sub("", final_prose).strip()
+
         cleaned_prose = strip_large_code_blocks_for_summary(final_prose, files_changed)
         summary = _build_grounded_summary(
             files_changed,
@@ -3833,6 +5017,17 @@ class ClaudeCodeHookEngine:
             "model_used": model_meta["model_name"],
             "provider_used": model_meta["provider"],
         }
+        if lifecycle_rules and fire_lifecycle_hooks is not None:
+            try:
+                await fire_lifecycle_hooks(
+                    lifecycle_rules,
+                    "OnStop",
+                    {"summary": summary, "filesChangedCount": len(files_changed)},
+                    workspace.workspace_root,
+                )
+            except Exception:
+                pass
+
         await _emit(payload)
         return payload
 

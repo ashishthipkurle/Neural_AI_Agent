@@ -57,7 +57,7 @@ async def intent_node(state: AgentState, config: RunnableConfig) -> Dict[str, An
         return {}
 
     app_config = config.get("configurable", {}).get("app_config", {})
-    llm = get_llm(app_config, temperature=0.1)
+    llm = get_llm(app_config, temperature=0.1, role="fast")
 
     goal = state.get("goal", "")
     memory_ctx = state.get("world_state", {}).get("memory_context", "")
