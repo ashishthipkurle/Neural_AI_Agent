@@ -6,8 +6,9 @@ echo ============================================
 echo.
 
 :: Enable AMD/Vulkan GPU acceleration for Ollama and clear Electron node-mode override
-set OLLAMA_VULKAN=1
-set ELECTRON_RUN_AS_NODE=
+set "OLLAMA_VULKAN=1"
+set "ELECTRON_RUN_AS_NODE="
+if /I "%~1"=="/dry-run" goto :dry_done
 
 :: Start Ollama LLM server (GPU-accelerated via Vulkan)
 echo [1/3] Checking Ollama LLM server...
@@ -29,14 +30,14 @@ timeout /t 2 /nobreak > nul
 
 :: Start Python API server in new window
 echo [3/3] Starting Python API server (Indra) on port 8000...
-start "Python API Server" cmd /k "cd /d %~dp0 && set OLLAMA_VULKAN=1 && python -m agent.api_server"
+start "Python API Server" /D "%~dp0." cmd /k "set OLLAMA_VULKAN=1 && python -m agent.api_server"
 
 :: Wait a moment for Python to start
 timeout /t 5 /nobreak > nul
 
 :: Start React frontend in new window
 echo Starting React frontend on port 5173...
-start "React Frontend" cmd /k "cd /d %~dp0desktop && npm run dev"
+start "React Frontend" /D "%~dp0desktop" cmd /k "npm run dev"
 
 echo.
 echo ============================================
@@ -50,3 +51,8 @@ echo.
 echo Open http://localhost:5173 in your browser!
 echo.
 pause
+goto :eof
+
+:dry_done
+echo [DRY-RUN] start-all.bat syntax OK.
+goto :eof
