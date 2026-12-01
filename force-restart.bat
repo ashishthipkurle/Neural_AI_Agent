@@ -1,28 +1,33 @@
 @echo off
-title Force Restart - Neural AI Agent
+title Force Restart - Shilpi AI Agent
 echo.
 echo ==================================================
-echo   FORCE KILLING ALL SERVICES
+echo   SAFE RESTART - SHILPI SERVICES
 echo ==================================================
 echo.
 
 set OLLAMA_VULKAN=1
-echo [1/4] Killing Ollama...
-taskkill /F /IM ollama.exe >NUL 2>&1
-taskkill /F /IM "ollama app.exe" >NUL 2>&1
-taskkill /F /IM "Ollama Helper.exe" >NUL 2>&1
+set ELECTRON_RUN_AS_NODE=
 
-echo [2/4] Killing Python Processes (API & INDRA)...
-taskkill /F /IM python.exe >NUL 2>&1
-taskkill /FI "WINDOWTITLE eq INDRA Service" /F >NUL 2>&1
+if /I "%~1"=="/all" (
+    echo [1/4] Stopping Ollama...
+    taskkill /F /IM ollama.exe >NUL 2>&1
+    taskkill /F /IM "ollama app.exe" >NUL 2>&1
+    taskkill /F /IM "Ollama Helper.exe" >NUL 2>&1
+) else (
+    echo [1/4] Keeping existing Ollama instance (pass /all to restart Ollama too)...
+)
 
-echo [3/4] Killing Node/React...
-taskkill /F /IM node.exe >NUL 2>&1
+echo [2/4] Stopping Shilpi Python API & Electron Desktop Processes...
+powershell -NoProfile -Command ^
+  "$ports = 8000,5173,8765;" ^
+  "$portPids = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in $ports } | Select-Object -ExpandProperty OwningProcess -Unique;" ^
+  "$procPids = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'agent\.api_server|agent\.acp_server|electron-vite|neural-ai-agent|My AI Agent\\\\desktop' } | Select-Object -ExpandProperty ProcessId;" ^
+  "$targets = @($portPids + $procPids | Where-Object { $_ -and $_ -ne $PID } | Sort-Object -Unique);" ^
+  "foreach ($id in $targets) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }"
 
-echo.
-echo Clean up complete. Waiting 3 seconds...
-timeout /t 3 /nobreak > nul
+echo [3/4] Waiting 2 seconds for ports to release...
+timeout /t 2 /nobreak > nul
 
-echo.
-echo [4/4] Restarting everything...
-call start-all.bat
+echo [4/4] Starting fresh Shilpi backend & desktop app...
+call "%~dp0start-all.bat"

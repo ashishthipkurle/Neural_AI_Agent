@@ -5,8 +5,9 @@ echo   Starting AI Agent Services
 echo ============================================
 echo.
 
-:: Enable AMD/Vulkan GPU acceleration for Ollama
+:: Enable AMD/Vulkan GPU acceleration for Ollama and clear Electron node-mode override
 set OLLAMA_VULKAN=1
+set ELECTRON_RUN_AS_NODE=
 
 :: Start Ollama LLM server (GPU-accelerated via Vulkan)
 echo [1/3] Checking Ollama LLM server...
