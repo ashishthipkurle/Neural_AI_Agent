@@ -531,3 +531,137 @@ export function resolveComposerPrompt(
         usedKinds: Array.from(usedKinds),
     }
 }
+
+// ─── Prompt history navigation (Up/Down arrow recall) ────────────────────────
+
+const PROMPT_HISTORY_STORAGE_KEY = 'shilpi-composer-prompt-history-v1'
+const DEFAULT_PROMPT_HISTORY_LIMIT = 50
+
+export interface PromptHistoryNavState {
+    historyIndex: number
+    draftBeforeHistory: string
+}
+
+export interface PromptHistoryStepResult {
+    handled: boolean
+    nextValue: string
+    nextState: PromptHistoryNavState
+}
+
+export function loadComposerPromptHistory(
+    storage?: Pick<Storage, 'getItem'>
+): string[] {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
+    if (!store) return []
+    try {
+        const raw = store.getItem(PROMPT_HISTORY_STORAGE_KEY)
+        if (!raw) return []
+        const parsed = JSON.parse(raw)
+        if (!Array.isArray(parsed)) return []
+        return parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    } catch {
+        return []
+    }
+}
+
+export function recordComposerPromptHistory(
+    prompt: string,
+    storage?: Pick<Storage, 'getItem' | 'setItem'>,
+    maxItems = DEFAULT_PROMPT_HISTORY_LIMIT
+): string[] {
+    const clean = String(prompt || '').trim()
+    if (!clean) return loadComposerPromptHistory(storage)
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
+    const existing = loadComposerPromptHistory(store)
+    const next = [clean, ...existing.filter((p) => p !== clean)].slice(0, maxItems)
+    if (store && 'setItem' in store) {
+        try {
+            store.setItem(PROMPT_HISTORY_STORAGE_KEY, JSON.stringify(next))
+        } catch {
+            // ignore storage quota errors
+        }
+    }
+    return next
+}
+
+export function buildComposerPromptHistory(
+    entries: Array<{ role: string; content?: string }>,
+    persisted: string[] = [],
+    maxItems = DEFAULT_PROMPT_HISTORY_LIMIT
+): string[] {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i]
+        if (entry?.role !== 'user') continue
+        const clean = String(entry.content || '').trim()
+        if (!clean || seen.has(clean)) continue
+        seen.add(clean)
+        out.push(clean)
+        if (out.length >= maxItems) return out
+    }
+    for (const item of persisted) {
+        const clean = String(item || '').trim()
+        if (!clean || seen.has(clean)) continue
+        seen.add(clean)
+        out.push(clean)
+        if (out.length >= maxItems) break
+    }
+    return out
+}
+
+export function stepPromptHistory(params: {
+    direction: 'up' | 'down'
+    currentValue: string
+    selectionStart: number
+    selectionEnd: number
+    history: string[]
+    state: PromptHistoryNavState
+    browsingUnedited?: boolean
+}): PromptHistoryStepResult {
+    const { direction, currentValue, selectionStart, selectionEnd, history, state, browsingUnedited } = params
+    if (history.length === 0 || selectionStart !== selectionEnd) {
+        return { handled: false, nextValue: currentValue, nextState: state }
+    }
+
+    if (direction === 'up') {
+        const isFirstLine = !currentValue.slice(0, selectionStart).includes('\n')
+        const isMultiline = currentValue.includes('\n')
+        if (state.historyIndex === -1) {
+            if (!isFirstLine || (isMultiline && selectionStart !== 0)) {
+                return { handled: false, nextValue: currentValue, nextState: state }
+            }
+        } else if (!isFirstLine && !browsingUnedited) {
+            return { handled: false, nextValue: currentValue, nextState: state }
+        }
+        const draftBeforeHistory = state.historyIndex === -1 ? currentValue : state.draftBeforeHistory
+        const nextIndex = Math.min(history.length - 1, state.historyIndex + 1)
+        return {
+            handled: true,
+            nextValue: history[nextIndex],
+            nextState: { historyIndex: nextIndex, draftBeforeHistory },
+        }
+    }
+
+    // direction === 'down'
+    if (state.historyIndex < 0) {
+        return { handled: false, nextValue: currentValue, nextState: state }
+    }
+    const isLastLine = !currentValue.slice(selectionStart).includes('\n')
+    if (!isLastLine && !browsingUnedited) {
+        return { handled: false, nextValue: currentValue, nextState: state }
+    }
+    if (state.historyIndex === 0) {
+        return {
+            handled: true,
+            nextValue: state.draftBeforeHistory,
+            nextState: { historyIndex: -1, draftBeforeHistory: '' },
+        }
+    }
+    const nextIndex = state.historyIndex - 1
+    return {
+        handled: true,
+        nextValue: history[nextIndex],
+        nextState: { historyIndex: nextIndex, draftBeforeHistory: state.draftBeforeHistory },
+    }
+}

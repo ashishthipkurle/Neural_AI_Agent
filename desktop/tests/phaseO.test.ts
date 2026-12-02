@@ -597,4 +597,95 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
         assert.equal(shouldIgnoreWatchFilename('.git\\index.lock'), true);
         assert.equal(shouldIgnoreWatchFilename('tmp\\scratch.tmp'), true);
     });
+
+    unitTest('composer Up/Down prompt history navigates recent messages and restores draft safely', async () => {
+        const {
+            buildComposerPromptHistory,
+            loadComposerPromptHistory,
+            recordComposerPromptHistory,
+            stepPromptHistory,
+        } = await import('../src/renderer/src/components/CodeEditor/mentionSlashTypes');
+
+        const store = createMemoryStorage();
+        recordComposerPromptHistory('older question', store);
+        recordComposerPromptHistory('first question', store);
+        assert.deepEqual(loadComposerPromptHistory(store), ['first question', 'older question']);
+
+        const history = buildComposerPromptHistory(
+            [
+                { role: 'user', content: 'first question' },
+                { role: 'turn', content: '' },
+                { role: 'user', content: 'second question' },
+                { role: 'user', content: 'second question' },
+            ],
+            loadComposerPromptHistory(store)
+        );
+        assert.deepEqual(history, ['second question', 'first question', 'older question']);
+
+        let state = { historyIndex: -1, draftBeforeHistory: '' };
+        // Up from unsent draft saves draft and recalls newest
+        let res = stepPromptHistory({
+            direction: 'up',
+            currentValue: 'wip draft',
+            selectionStart: 9,
+            selectionEnd: 9,
+            history,
+            state,
+        });
+        assert.equal(res.handled, true);
+        assert.equal(res.nextValue, 'second question');
+        state = res.nextState;
+
+        // Up again goes to older prompt
+        res = stepPromptHistory({
+            direction: 'up',
+            currentValue: res.nextValue,
+            selectionStart: res.nextValue.length,
+            selectionEnd: res.nextValue.length,
+            history,
+            state,
+            browsingUnedited: true,
+        });
+        assert.equal(res.handled, true);
+        assert.equal(res.nextValue, 'first question');
+        state = res.nextState;
+
+        // Down returns to newer prompt, then restores draft
+        res = stepPromptHistory({
+            direction: 'down',
+            currentValue: res.nextValue,
+            selectionStart: res.nextValue.length,
+            selectionEnd: res.nextValue.length,
+            history,
+            state,
+            browsingUnedited: true,
+        });
+        assert.equal(res.handled, true);
+        assert.equal(res.nextValue, 'second question');
+        state = res.nextState;
+
+        res = stepPromptHistory({
+            direction: 'down',
+            currentValue: res.nextValue,
+            selectionStart: res.nextValue.length,
+            selectionEnd: res.nextValue.length,
+            history,
+            state,
+            browsingUnedited: true,
+        });
+        assert.equal(res.handled, true);
+        assert.equal(res.nextValue, 'wip draft');
+        assert.equal(res.nextState.historyIndex, -1);
+
+        // Multiline draft with cursor on line 2 does not hijack Up arrow
+        const multiRes = stepPromptHistory({
+            direction: 'up',
+            currentValue: 'line one\nline two',
+            selectionStart: 17,
+            selectionEnd: 17,
+            history,
+            state: { historyIndex: -1, draftBeforeHistory: '' },
+        });
+        assert.equal(multiRes.handled, false);
+    });
 }

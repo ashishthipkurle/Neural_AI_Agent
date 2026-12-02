@@ -81,6 +81,11 @@ import {
     loadSavedPrompts,
     saveCustomPrompt,
     deleteCustomPrompt,
+    loadComposerPromptHistory,
+    recordComposerPromptHistory,
+    buildComposerPromptHistory,
+    stepPromptHistory,
+    type PromptHistoryNavState,
     type MentionItem,
     type ComposerTriggerMatch,
     type SlashCommand,
@@ -558,6 +563,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const popoverRef = useRef<MentionSlashPopoverHandle>(null)
     const [composerTrigger, setComposerTrigger] = useState<ComposerTriggerMatch | null>(null)
     const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>(() => loadSavedPrompts())
+    const [persistedPromptHistory, setPersistedPromptHistory] = useState<string[]>(() => loadComposerPromptHistory())
+    const promptHistoryNavRef = useRef<PromptHistoryNavState>({ historyIndex: -1, draftBeforeHistory: '' })
+    const promptHistoryBrowsingUneditedRef = useRef(false)
+
+    useEffect(() => {
+        promptHistoryNavRef.current = { historyIndex: -1, draftBeforeHistory: '' }
+        promptHistoryBrowsingUneditedRef.current = false
+    }, [activeSessionId])
 
     useEffect(() => {
         if (!composerDraftRequest || !composerDraftRequest.text) return
@@ -720,12 +733,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         return [...base, ...skillCmds]
     }, [savedPrompts, contextSkills])
 
+    const promptHistory = React.useMemo(
+        () => buildComposerPromptHistory(timeline, persistedPromptHistory),
+        [timeline, persistedPromptHistory]
+    )
+
     const refreshTriggerAtCursor = (val: string, cursorPos: number) => {
         setComposerTrigger(detectComposerTrigger(val, cursorPos))
     }
 
     const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
         const val = e.target.value
+        promptHistoryNavRef.current = { historyIndex: -1, draftBeforeHistory: '' }
+        promptHistoryBrowsingUneditedRef.current = false
         setInput(val)
         refreshTriggerAtCursor(val, e.target.selectionStart ?? val.length)
     }
@@ -1170,6 +1190,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         const trimmed = input.trim()
         if (!trimmed && pendingImages.length === 0 && pendingFiles.length === 0) return
         const finalText = trimmed || (pendingImages.length > 0 ? 'Inspect the attached error/UI screenshot and fix the issue in the code.' : 'Use the attached file(s) as context.')
+        if (trimmed) {
+            setPersistedPromptHistory(recordComposerPromptHistory(trimmed))
+        }
+        promptHistoryNavRef.current = { historyIndex: -1, draftBeforeHistory: '' }
+        promptHistoryBrowsingUneditedRef.current = false
         onSendMessage(finalText, {
             images: pendingImages.length > 0 ? pendingImages : undefined,
             files: pendingFiles.length > 0 ? pendingFiles : undefined,
@@ -1188,6 +1213,38 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             if (handled) {
                 return
             }
+        }
+        if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+            const selStart = e.currentTarget.selectionStart ?? input.length
+            const selEnd = e.currentTarget.selectionEnd ?? input.length
+            const step = stepPromptHistory({
+                direction: e.key === 'ArrowUp' ? 'up' : 'down',
+                currentValue: input,
+                selectionStart: selStart,
+                selectionEnd: selEnd,
+                history: promptHistory,
+                state: promptHistoryNavRef.current,
+                browsingUnedited: promptHistoryBrowsingUneditedRef.current,
+            })
+            if (step.handled) {
+                e.preventDefault()
+                promptHistoryNavRef.current = step.nextState
+                promptHistoryBrowsingUneditedRef.current = step.nextState.historyIndex >= 0
+                setInput(step.nextValue)
+                setComposerTrigger(null)
+                window.requestAnimationFrame(() => {
+                    const el = composerInputRef.current
+                    if (el) {
+                        el.focus()
+                        const pos = step.nextValue.length
+                        el.setSelectionRange(pos, pos)
+                    }
+                })
+                return
+            }
+        }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+            promptHistoryBrowsingUneditedRef.current = false
         }
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault()
@@ -2920,7 +2977,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         value={input}
                         onChange={handleComposerChange}
                         onKeyDown={handleKeyDown}
-                        onClick={(e) => refreshTriggerAtCursor(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+                        onClick={(e) => {
+                            promptHistoryBrowsingUneditedRef.current = false
+                            refreshTriggerAtCursor(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)
+                        }}
                         onKeyUp={(e) => refreshTriggerAtCursor(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
                         onPaste={handleComposerPaste}
                         onDragOver={(e) => {
