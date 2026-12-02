@@ -298,7 +298,7 @@ function renderInlineMarkdown(
                         key={idx}
                         type="button"
                         onClick={() => onOpenFile(inner)}
-                        className="px-1.5 py-0.5 mx-0.5 rounded-md bg-[#5b46e8]/[0.08] dark:bg-white/[0.08] hover:bg-[#5b46e8]/[0.16] text-[#4c38d4] dark:text-indigo-300 font-mono text-[11px] transition-colors"
+                        className="px-1.5 py-0.5 mx-0.5 rounded-md bg-[#5b46e8]/[0.08] dark:bg-white/[0.08] hover:bg-[#5b46e8]/[0.16] text-[#4c38d4] dark:text-indigo-300 font-mono text-[11px] transition-colors break-words [overflow-wrap:anywhere] max-w-full text-left"
                         title={`Open ${inner}`}
                     >
                         {inner}
@@ -308,7 +308,7 @@ function renderInlineMarkdown(
             return (
                 <code
                     key={idx}
-                    className="px-1.5 py-0.5 mx-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.08] text-[#4b495d] dark:text-amber-300 font-mono text-[11px]"
+                    className="px-1.5 py-0.5 mx-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.08] text-[#4b495d] dark:text-amber-300 font-mono text-[11px] break-words [overflow-wrap:anywhere]"
                 >
                     {inner}
                 </code>
@@ -342,7 +342,7 @@ const MarkdownContent: React.FC<{
     }
 
     return (
-        <div className="flex flex-col gap-1.5 text-[12.5px] leading-[1.6] text-[var(--ink)] dark:text-slate-200 select-text">
+        <div className="flex flex-col gap-1.5 text-[12.5px] leading-[1.6] text-[var(--ink)] dark:text-slate-200 select-text min-w-0 max-w-full break-words [overflow-wrap:anywhere]">
             {segments.map((seg, sIdx) => {
                 if (seg.kind === 'code') {
                     const langLow = (seg.lang || 'text').toLowerCase()
@@ -351,7 +351,7 @@ const MarkdownContent: React.FC<{
                     return (
                         <div
                             key={sIdx}
-                            className="rounded-xl border border-black/[0.08] dark:border-white/10 bg-[#171823] text-slate-100 overflow-hidden my-1"
+                            className="rounded-xl border border-black/[0.08] dark:border-white/10 bg-[#171823] text-slate-100 overflow-hidden my-1 min-w-0 max-w-full"
                         >
                             <div className="flex items-center justify-between px-2.5 py-1 bg-white/[0.04] border-b border-white/[0.08] text-[10px] font-mono text-slate-400">
                                 <span>{seg.lang || 'code'}</span>
@@ -388,14 +388,14 @@ const MarkdownContent: React.FC<{
 
                 const lines = seg.body.split(/\r?\n/)
                 return (
-                    <div key={sIdx} className="flex flex-col gap-1">
+                    <div key={sIdx} className="flex flex-col gap-1 min-w-0">
                         {lines.map((rawLine, lIdx) => {
                             const line = rawLine.trimEnd()
                             if (!line.trim()) return <div key={lIdx} className="h-0.5" />
                             const headingMatch = line.match(/^(#{1,3})\s+(.+)$/)
                             if (headingMatch) {
                                 return (
-                                    <div key={lIdx} className="font-semibold text-[12.5px] text-[var(--ink)] dark:text-white mt-0.5">
+                                    <div key={lIdx} className="font-semibold text-[12.5px] text-[var(--ink)] dark:text-white mt-0.5 break-words [overflow-wrap:anywhere]">
                                         {renderInlineMarkdown(headingMatch[2], onOpenFile)}
                                     </div>
                                 )
@@ -403,22 +403,22 @@ const MarkdownContent: React.FC<{
                             const bulletMatch = line.match(/^\s*[-*•]\s+(.+)$/)
                             if (bulletMatch) {
                                 return (
-                                    <div key={lIdx} className="flex items-start gap-2 pl-0.5">
+                                    <div key={lIdx} className="flex items-start gap-2 pl-0.5 min-w-0">
                                         <span className="w-1 h-1 rounded-full bg-[var(--ink-3)] dark:bg-slate-400 mt-[8px] shrink-0" />
-                                        <span className="flex-1 min-w-0">{renderInlineMarkdown(bulletMatch[1], onOpenFile)}</span>
+                                        <span className="flex-1 min-w-0 break-words [overflow-wrap:anywhere]">{renderInlineMarkdown(bulletMatch[1], onOpenFile)}</span>
                                     </div>
                                 )
                             }
                             const numMatch = line.match(/^\s*(\d+\.)\s+(.+)$/)
                             if (numMatch) {
                                 return (
-                                    <div key={lIdx} className="flex items-start gap-1.5 pl-0.5">
+                                    <div key={lIdx} className="flex items-start gap-1.5 pl-0.5 min-w-0">
                                         <span className="font-mono text-[11px] text-[var(--ink-3)] shrink-0 mt-0.5">{numMatch[1]}</span>
-                                        <span className="flex-1 min-w-0">{renderInlineMarkdown(numMatch[2], onOpenFile)}</span>
+                                        <span className="flex-1 min-w-0 break-words [overflow-wrap:anywhere]">{renderInlineMarkdown(numMatch[2], onOpenFile)}</span>
                                     </div>
                                 )
                             }
-                            return <div key={lIdx}>{renderInlineMarkdown(line, onOpenFile)}</div>
+                            return <div key={lIdx} className="min-w-0 break-words [overflow-wrap:anywhere]">{renderInlineMarkdown(line, onOpenFile)}</div>
                         })}
                     </div>
                 )
@@ -1724,7 +1724,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </div>
 
             {/* 3. Minimalist Antigravity Conversation Timeline */}
-            <div className="flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-4 font-['Geist'] text-xs min-h-0 shilpi-chat-selectable select-text cursor-auto">
+            <div className="flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 flex flex-col gap-4 font-['Geist'] text-xs min-h-0 shilpi-chat-selectable select-text cursor-auto">
                 {timeline.map((entry, idx) => {
                     // User Prompt Bubble + Image/File attachments + Copy / Redo controls
                     if (entry.role === 'user') {
@@ -1760,7 +1760,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         ))}
                                     </div>
                                 )}
-                                <div className="max-w-[90%] px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-[#edeafd] dark:bg-[#272445] text-[#16151f] dark:text-[#f3f2f8] border border-[#5b46e8]/18 dark:border-[#7c5cff]/25 leading-[1.55] text-[12.5px] select-text">
+                                <div className="max-w-[90%] px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-[#edeafd] dark:bg-[#272445] text-[#16151f] dark:text-[#f3f2f8] border border-[#5b46e8]/18 dark:border-[#7c5cff]/25 leading-[1.55] text-[12.5px] select-text min-w-0 break-words [overflow-wrap:anywhere]">
                                     {msgText}
                                 </div>
                                 <div className="flex items-center gap-1 pr-0.5 text-[10.5px] text-[var(--ink-3)] dark:text-slate-400">
@@ -2353,12 +2353,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         return (
                             <div
                                 key={entry.id}
-                                className="p-3 rounded-xl border border-rose-500/25 bg-rose-500/[0.04] flex flex-col gap-2"
+                                className="p-3 rounded-xl border border-rose-500/25 bg-rose-500/[0.04] flex flex-col gap-2 min-w-0 max-w-full overflow-hidden"
                             >
-                                <div className="flex items-center justify-between gap-2 text-rose-600 dark:text-rose-400">
-                                    <div className="flex items-center gap-2 min-w-0">
-                                        <AlertCircle size={14} className="shrink-0" />
-                                        <span className="font-semibold text-xs text-[var(--ink)] dark:text-white">
+                                <div className="flex items-start justify-between gap-2 text-rose-600 dark:text-rose-400 min-w-0">
+                                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                                        <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                                        <span className="font-semibold text-xs text-[var(--ink)] dark:text-white min-w-0 break-words [overflow-wrap:anywhere]">
                                             {is410 ? 'Model retired' : err.title || 'Unable to complete'}
                                         </span>
                                     </div>
@@ -2372,12 +2372,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         <span>{copiedMsgId === `${entry.id}-err` ? 'Copied' : 'Copy'}</span>
                                     </button>
                                 </div>
-                                <p className="text-xs text-[var(--ink-2)] dark:text-slate-300 leading-relaxed select-text">
+                                <p className="text-xs text-[var(--ink-2)] dark:text-slate-300 leading-relaxed select-text min-w-0 break-words [overflow-wrap:anywhere]">
                                     {is410
                                         ? `Selected model was retired. Suggested replacement: ${err.suggestedModel || 'phi3:mini'}.`
                                         : err.message}
                                 </p>
-                                <div className="flex flex-col gap-1.5 pt-0.5">
+                                <div className="flex flex-col gap-1.5 pt-0.5 min-w-0">
                                     {err.suggestedModel && (
                                         <button
                                             onClick={() => {
@@ -2392,12 +2392,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                     })
                                                 }
                                             }}
-                                            className="w-full py-1.5 rounded-lg bg-[#5b46e8] hover:bg-[#4c38d4] text-white font-medium text-xs transition-colors"
+                                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#5b46e8] hover:bg-[#4c38d4] text-white font-medium text-xs transition-colors whitespace-normal break-words [overflow-wrap:anywhere] text-center"
                                         >
                                             Switch to {err.suggestedModel} & retry
                                         </button>
                                     )}
-                                    <div className="flex items-center gap-1.5">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
                                         <span className="text-[10px] text-[var(--ink-3)]">Try:</span>
                                         {(() => {
                                             const activeBare = (selectedModel || '')
@@ -2437,9 +2437,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         {showTechnicalDetails[entry.id] ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
                                     </button>
                                     {showTechnicalDetails[entry.id] && (
-                                        <div className="mt-1.5 p-2 rounded-lg bg-black/[0.03] dark:bg-black/30 text-[10px] font-mono text-[var(--ink-2)] dark:text-slate-300 flex flex-col gap-1 overflow-x-auto">
+                                        <div className="mt-1.5 p-2 rounded-lg bg-black/[0.03] dark:bg-black/30 text-[10px] font-mono text-[var(--ink-2)] dark:text-slate-300 flex flex-col gap-1 overflow-x-auto min-w-0">
                                             <div>Status: {err.code || 500}</div>
-                                            <div className="text-rose-600 dark:text-rose-400">{err.raw || err.message}</div>
+                                            <div className="text-rose-600 dark:text-rose-400 break-words [overflow-wrap:anywhere]">{err.raw || err.message}</div>
                                             {err.suggestedModel && !/^auto$/i.test(err.suggestedModel) && !/^(google|gemini|anthropic|openai|openrouter|deepseek|groq|huggingface_api)[/:]/i.test(err.suggestedModel) && !/^(gemini-|gemma-|claude-|gpt-|o[134]-)/i.test(err.suggestedModel) && !/(:cloud|-cloud)$/i.test(err.suggestedModel) && (
                                                 <div className="pt-1 flex items-center justify-between">
                                                     <span>ollama pull {err.suggestedModel}</span>

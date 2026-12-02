@@ -198,6 +198,11 @@ const workspaceAPI = {
         const handler = (_: any, record: any) => callback(record)
         ipcRenderer.on('workspace:ipcLog', handler)
         return () => ipcRenderer.removeListener('workspace:ipcLog', handler)
+    },
+    onFilesChanged: (callback: (ev: { roots: string[]; filename?: string | null }) => void): (() => void) => {
+        const handler = (_: any, ev: { roots: string[]; filename?: string | null }) => callback(ev)
+        ipcRenderer.on('workspace:filesChanged', handler)
+        return () => ipcRenderer.removeListener('workspace:filesChanged', handler)
     }
 }
 

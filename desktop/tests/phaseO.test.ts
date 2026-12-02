@@ -560,4 +560,41 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
             compactStatusLabel: true,
         });
     });
+
+    unitTest('classifyTerminalTabForCommand routes setup, tests, servers, explicit tags, and concurrent calls', async () => {
+        const { classifyTerminalTabForCommand } = await import('../src/main/ipc/opencodeHelpers');
+
+        assert.deepEqual(classifyTerminalTabForCommand('npm install typescript'), {
+            tab_name: 'setup',
+            create_new_tab: true,
+        });
+        assert.deepEqual(classifyTerminalTabForCommand('npm test'), {
+            tab_name: 'tests',
+            create_new_tab: true,
+        });
+        assert.deepEqual(classifyTerminalTabForCommand('# tab: db\ndocker compose up'), {
+            tab_name: 'db',
+            create_new_tab: true,
+        });
+        assert.deepEqual(
+            classifyTerminalTabForCommand('node server.js', { executeInPty: true }),
+            { tab_name: 'server', create_new_tab: true }
+        );
+        assert.deepEqual(
+            classifyTerminalTabForCommand('echo hello', { isConcurrent: true, concurrentIndex: 2 }),
+            { tab_name: 'agent-2', create_new_tab: true }
+        );
+        assert.deepEqual(classifyTerminalTabForCommand('node --check index.js'), {});
+    });
+
+    unitTest('shouldIgnoreWatchFilename filters git and nested node_modules churn while allowing workspace updates', async () => {
+        const { shouldIgnoreWatchFilename } = await import('../src/main/ipc/workspace.ipc');
+
+        assert.equal(shouldIgnoreWatchFilename('package.json'), false);
+        assert.equal(shouldIgnoreWatchFilename('src\\Employee.ts'), false);
+        assert.equal(shouldIgnoreWatchFilename('node_modules'), false);
+        assert.equal(shouldIgnoreWatchFilename('node_modules\\typescript\\package.json'), true);
+        assert.equal(shouldIgnoreWatchFilename('.git\\index.lock'), true);
+        assert.equal(shouldIgnoreWatchFilename('tmp\\scratch.tmp'), true);
+    });
 }

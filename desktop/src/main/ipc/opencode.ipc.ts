@@ -16,6 +16,7 @@ import {
     advanceShilpi2Tasks,
     buildShilpi2DefaultTasks,
     buildShilpi2GroundedSummary,
+    classifyTerminalTabForCommand,
     compactDiagnosticsForPrompt,
     detectReasoningLoop,
     extractTerminalEventFromToolPart,
@@ -1215,6 +1216,25 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
         let bashApprovedInTurn = Boolean(runState.sessionAllowAllBash)
         const ranCommands: Shilpi2RanCommandRecord[] = []
         const emittedTerminalCallIds = new Set<string>()
+        const activeBashCallIds = new Set<string>()
+        const bashTabMetaByCallId = new Map<string, { tab_name?: string; create_new_tab?: boolean }>()
+        const touchedFiles = new Set<string>()
+        const restoreReviewDiskSnapshots = () => {
+            if (!payload.askBeforeEditing || !workspaceRoot) return
+            for (const [absPath, beforeContent] of preTurnSnapshots.entries()) {
+                if (!touchedFiles.has(absPath)) continue
+                try {
+                    if (beforeContent === null) {
+                        if (fs.existsSync(absPath)) fs.unlinkSync(absPath)
+                    } else {
+                        fs.mkdirSync(path.dirname(absPath), { recursive: true })
+                        fs.writeFileSync(absPath, beforeContent, 'utf8')
+                    }
+                } catch {
+                    // ignore rollback errors
+                }
+            }
+        }
         let defaultTasks: ShilpiTaskStep[] = buildShilpi2DefaultTasks(payload.instruction, payload.activeFile)
 
         const emitModelTodoUpdate = (rawTodos: unknown) => {
@@ -1265,7 +1285,6 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             const messageRoleById = new Map<string, string>()
             const compactionMessageIds = new Set<string>()
             const textPartsById = new Map<string, { messageID: string; text: string }>()
-            const touchedFiles = new Set<string>()
             const lastEmittedContentByPath = new Map<string, string>()
             let assistantMessageID: string | undefined
             let sessionErrorMessage: string | null = null
@@ -1624,6 +1643,26 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             label: formatToolLabel(part.tool, input),
                                             target: candPath,
                                         })
+                                        if (['bash', 'shell', 'exec', 'terminal'].includes(lowerTool)) {
+                                            activeBashCallIds.add(callId)
+                                            const rawCmd =
+                                                (typeof input?.command === 'string' && input.command) ||
+                                                (typeof input?.cmd === 'string' && input.cmd) ||
+                                                ''
+                                            const explicitTab =
+                                                (typeof input?.tab_name === 'string' && input.tab_name) ||
+                                                (typeof input?.tabName === 'string' && input.tabName) ||
+                                                undefined
+                                            bashTabMetaByCallId.set(
+                                                callId,
+                                                classifyTerminalTabForCommand(rawCmd, {
+                                                    explicitTabName: explicitTab,
+                                                    createNewTab: Boolean(input?.new_tab ?? input?.create_new_tab),
+                                                    isConcurrent: activeBashCallIds.size > 1,
+                                                    concurrentIndex: activeBashCallIds.size,
+                                                })
+                                            )
+                                        }
                                         if (lowerTool === 'todowrite') {
                                             emitModelTodoUpdate(input?.todos ?? (part.state as any).metadata?.todos)
                                         }
@@ -1631,6 +1670,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                         if (lowerTool === 'todowrite') {
                                             emitModelTodoUpdate(input?.todos ?? (part.state as any).metadata?.todos)
                                         }
+                                        activeBashCallIds.delete(callId)
                                         const termEv = extractTerminalEventFromToolPart(
                                             part.tool,
                                             status,
@@ -1646,6 +1686,15 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                                 output: termEv.output,
                                                 exitCode: termEv.exit_code,
                                             })
+                                            const tabMeta =
+                                                bashTabMetaByCallId.get(callId) ||
+                                                classifyTerminalTabForCommand(termEv.command, {
+                                                    explicitTabName:
+                                                        (typeof input?.tab_name === 'string' && input.tab_name) ||
+                                                        (typeof input?.tabName === 'string' && input.tabName) ||
+                                                        undefined,
+                                                    createNewTab: Boolean(input?.new_tab ?? input?.create_new_tab),
+                                                })
                                             emitEvent({
                                                 runId,
                                                 type: 'terminal_cmd',
@@ -1653,6 +1702,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                                 cwd: termEv.cwd,
                                                 output: termEv.output,
                                                 exit_code: termEv.exit_code,
+                                                ...tabMeta,
                                             })
                                         }
                                         const isEditTool = ['edit', 'write', 'apply_patch', 'multiedit', 'patch'].includes(lowerTool)
@@ -1705,6 +1755,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             ...(typeof liveRemoved === 'number' ? { removed: liveRemoved } : {}),
                                         })
                                     } else if (status === 'error') {
+                                        activeBashCallIds.delete(callId)
                                         const termEv = extractTerminalEventFromToolPart(
                                             part.tool,
                                             status,
@@ -1720,6 +1771,15 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                                 output: termEv.output,
                                                 exitCode: termEv.exit_code,
                                             })
+                                            const tabMeta =
+                                                bashTabMetaByCallId.get(callId) ||
+                                                classifyTerminalTabForCommand(termEv.command, {
+                                                    explicitTabName:
+                                                        (typeof input?.tab_name === 'string' && input.tab_name) ||
+                                                        (typeof input?.tabName === 'string' && input.tabName) ||
+                                                        undefined,
+                                                    createNewTab: Boolean(input?.new_tab ?? input?.create_new_tab),
+                                                })
                                             emitEvent({
                                                 runId,
                                                 type: 'terminal_cmd',
@@ -1727,6 +1787,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                                 cwd: termEv.cwd,
                                                 output: termEv.output,
                                                 exit_code: termEv.exit_code,
+                                                ...tabMeta,
                                             })
                                         }
                                         void getHooksManager().runEvent({
@@ -1888,10 +1949,12 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             const baseSystem = isTightTpm
                 ? 'You are Shilpi 2 inside Sutra Code IDE with full bash/terminal and file tools. ' +
                   'For multi-step tasks, call todowrite early with 2-5 short, specific steps tailored to this request (never generic filler) and update each step in_progress -> completed as you work. ' +
+                  'When running multiple tasks (setup/install, tests, dev server), you may run parallel bash calls or prefix `# tab: name` to open separate terminal tabs cleanly. ' +
                   'When asked to run/start/execute code or a project: inspect first, run/verify in bash (stop any temporary test child server before finishing so the port stays free), only edit files if an actual blocker prevents running, and report real output. ' +
                   'When fixing bugs, avoid unescaped backticks ` or ${...} inside JS template literal <script> blocks and explain why, how fixed, and checks concisely.'
                 : 'You are Shilpi 2 integrated inside Sutra Code IDE with full bash/terminal and file tools. ' +
                   'For multi-step tasks, call todowrite early with 2-5 short, specific, actionable steps tailored directly to the user request (never generic boilerplate) and update step statuses live as you complete them. ' +
+                  'When running multiple workflows (install/setup, tests, dev servers), you may invoke parallel bash calls or prefix `# tab: name` so Shilpi opens separate terminal tabs automatically. ' +
                   'When asked to run, start, launch, or test a project/file: check the entry file/config first, run and verify it via bash (do not make unrequested rewrites if it already runs, and stop any temporary background test process started inside bash before finishing so the port stays free). ' +
                   'Follow coding standards strictly, use complete provided file contents directly instead of redundant reads, and verify syntax cleanly (avoid unescaped backticks ` or ${...} inside JS template literal <script> blocks). ' +
                   'When solving bugs or making edits, always explain concisely in your final reply: (1) why the issue was happening, (2) how you fixed or implemented it, and (3) what checks passed.'
@@ -1927,21 +1990,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             await eventConsumer.catch(() => undefined)
 
             if (runState.cancelled) {
-                // Restore any partial edits if cancelled in Review mode
-                if (payload.askBeforeEditing) {
-                    for (const [absPath, beforeContent] of preTurnSnapshots.entries()) {
-                        if (!touchedFiles.has(absPath)) continue
-                        try {
-                            if (beforeContent === null) {
-                                if (fs.existsSync(absPath)) fs.unlinkSync(absPath)
-                            } else {
-                                fs.writeFileSync(absPath, beforeContent, 'utf8')
-                            }
-                        } catch {
-                            // ignore
-                        }
-                    }
-                }
+                restoreReviewDiskSnapshots()
                 emitEvent({ runId, type: 'aborted', text: 'Stopped by user.' })
                 return { ok: false, aborted: true }
             }
@@ -1961,6 +2010,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
 
             if (resolvedError) {
                 sessionByWorkspace.delete(sessionKey)
+                restoreReviewDiskSnapshots()
                 let errStr = String(resolvedError)
                 if (/unexpected server error|session.*not found|messagedecodeerror|unknown.?error/i.test(errStr)) {
                     if (!sessionErrorMessage && recentServerLogs.length > 0) {
@@ -1974,7 +2024,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     payload.autoFallback &&
                     (Boolean(loopAbortReason) ||
                         isOpencodeOverflowOrRateError(errStr) ||
-                        /does not support tools|tool.*not support|more system memory|insufficient memory|unexpected server error|unknown.?error|server error|model not found|provider.*error|not found|404|connect|refused|econn|enotfound|etimedout/i.test(errStr))
+                        /does not support tools|tool.*not support|more system memory|insufficient memory|unexpected server error|unknown.?error|server error|model not found|provider.*error|not found|404|connect|refused|econn|enotfound|etimedout|fetch\s*failed/i.test(errStr))
                 )
                 if (shouldFallback) {
                     return { ok: false, fallbackToClassic: true, error: errStr }
@@ -2137,6 +2187,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                         command: candidateLaunchCmd,
                         cwd: workspaceRoot,
                         execute_in_pty: true,
+                        ...classifyTerminalTabForCommand(candidateLaunchCmd, { executeInPty: true }),
                     })
                 }
             }
@@ -2197,6 +2248,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             return { ok: true, finalEvent: finalPayload }
         } catch (err: any) {
             sessionByWorkspace.delete(sessionKey)
+            restoreReviewDiskSnapshots()
             if (runState.cancelled && !loopAbortReason) {
                 emitEvent({ runId, type: 'aborted', text: 'Stopped by user.' })
                 return { ok: false, aborted: true }

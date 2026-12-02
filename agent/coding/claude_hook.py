@@ -1835,8 +1835,8 @@ def _build_native_tools_schema() -> List[Any]:
         return ""
 
     @lc_tool
-    def run_command(command: str) -> str:
-        """Execute a terminal command inside the workspace (compile, run tests, check status)."""
+    def run_command(command: str, tab_name: Optional[str] = None, new_tab: bool = False) -> str:
+        """Execute a terminal command inside the workspace (compile, run tests, check status). Pass tab_name or new_tab=True to open a separate terminal tab."""
         return ""
 
     @lc_tool
@@ -3156,16 +3156,25 @@ class ClaudeCodeHookEngine:
         workspace: WorkspaceOverlay,
         cmd: str,
         emit_fn: EventCallback,
+        tab_name: Optional[str] = None,
+        new_tab: bool = False,
     ) -> Tuple[int, str, str]:
         """Run a shell command in the active/materialized workspace and stream its output to Terminal."""
         rc, out, exec_cwd = await asyncio.to_thread(workspace.run_shell_command, cmd, timeout=15)
-        await emit_fn({
+        resolved_tab = (tab_name or "").strip() or ("server" if _is_server_launch_cmd(cmd) else None)
+        ev_payload: Dict[str, Any] = {
             "type": "terminal_cmd",
             "command": cmd,
             "cwd": exec_cwd,
             "output": out[:8000],
             "exit_code": rc,
-        })
+        }
+        if resolved_tab:
+            ev_payload["tab_name"] = resolved_tab[:18]
+            ev_payload["create_new_tab"] = True
+        elif new_tab:
+            ev_payload["create_new_tab"] = True
+        await emit_fn(ev_payload)
         return rc, out, exec_cwd
 
     async def _run_fallback_command(
@@ -4434,7 +4443,15 @@ class ClaudeCodeHookEngine:
                                     run_attempts += 1
                                     last_run_cmd = cmd
                                     await _emit({"type": "status", "phase": "reading", "text": f"Shilpi is running `{cmd[:48]}`..."})
-                                    rc, out, _ = await self._execute_terminal_command(workspace, cmd, _emit)
+                                    req_tab_name = str(targs.get("tab_name") or "").strip() or None
+                                    req_new_tab = bool(targs.get("new_tab", False))
+                                    rc, out, _ = await self._execute_terminal_command(
+                                        workspace,
+                                        cmd,
+                                        _emit,
+                                        tab_name=req_tab_name,
+                                        new_tab=req_new_tab,
+                                    )
                                     last_run_rc = rc
                                     last_run_output = out or ""
                                     guarded_out, _, _ = sec_guard_text((out or "")[:4000], f"terminal:{cmd[:40]}", enabled=inj_guard_enabled)

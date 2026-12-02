@@ -760,6 +760,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         return out;
     }, [rootPath, extraRoots]);
     const [fileTree, setFileTree] = useState<FileNode[]>([]);
+    const fileTreeRef = useRef<FileNode[]>(fileTree);
     const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
     const [activeFile, setActiveFile] = useState<string | null>(null);
     const [agentMessages, setAgentMessages] = useState<{ role: 'user' | 'agent'; text: string }[]>([
@@ -834,9 +835,16 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const lspChangeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const onGoToFileRef = useRef<((filePath: string, line: number, column?: number) => Promise<void>) | null>(null);
     const executeAgentPromptRef = useRef<((promptText: string, options?: any) => Promise<void>) | null>(null);
+    const refreshFileTreeRef = useRef<() => Promise<void>>(async () => {});
+    const refreshGitStatusRef = useRef<(targetPath?: string) => Promise<void>>(async () => {});
+    const liveRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const liveRefreshInFlightRef = useRef<boolean>(false);
+    const liveRefreshQueuedRef = useRef<boolean>(false);
+    const scheduleLiveWorkspaceRefreshRef = useRef<(delayMs?: number) => void>(() => {});
     useEffect(() => { rootPathRef.current = rootPath; }, [rootPath]);
     useEffect(() => { extraRootsRef.current = extraRoots; }, [extraRoots]);
     useEffect(() => { workspaceRootsRef.current = workspaceRoots; }, [workspaceRoots]);
+    useEffect(() => { fileTreeRef.current = fileTree; }, [fileTree]);
     useEffect(() => { openFilesRef.current = openFiles; }, [openFiles]);
     useEffect(() => { pendingPatchesRef.current = pendingPatches; }, [pendingPatches]);
     useEffect(() => { changedFilesRef.current = changedFiles; }, [changedFiles]);
@@ -2898,6 +2906,37 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             return items;
         };
 
+        const freshExpandedByPath = new Map<string, FileNode[]>();
+        if (options?.preserveExpanded && window.electronAPI?.fs) {
+            const expandedDirs: string[] = [];
+            const seenDirs = new Set<string>();
+            const collectExpanded = (list: FileNode[]) => {
+                for (const item of list) {
+                    if (item.type === 'folder' && item.expanded) {
+                        const key = normalizePathKey(item.path);
+                        if (!item.isWorkspaceRoot && !seenDirs.has(key)) {
+                            seenDirs.add(key);
+                            expandedDirs.push(item.path);
+                        }
+                        if (item.children) collectExpanded(item.children);
+                    }
+                }
+            };
+            collectExpanded(fileTreeRef.current);
+            if (expandedDirs.length > 0) {
+                await Promise.all(
+                    expandedDirs.slice(0, 40).map(async (dirPath) => {
+                        try {
+                            const subEntries = await window.electronAPI!.fs.listDir(dirPath);
+                            freshExpandedByPath.set(normalizePathKey(dirPath), mapDirEntries(subEntries));
+                        } catch {
+                            // folder may have been deleted or become inaccessible
+                        }
+                    })
+                );
+            }
+        }
+
         const preserveExpanded = (freshNodes: FileNode[], prevNodes: FileNode[]): FileNode[] => {
             const expandedByPath = new Map<string, FileNode>();
             const walk = (list: FileNode[]) => {
@@ -2912,12 +2951,22 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             if (expandedByPath.size === 0) return freshNodes;
             return freshNodes.map((n) => {
                 if (n.type !== 'folder') return n;
-                const old = expandedByPath.get(normalizePathKey(n.path));
+                const key = normalizePathKey(n.path);
+                const old = expandedByPath.get(key);
                 if (!old) return n;
-                const mergedChildren = n.isWorkspaceRoot && old.children && n.children
-                    ? preserveExpanded(n.children, old.children)
-                    : (old.children || n.children);
-                return { ...n, expanded: true, isLoaded: old.isLoaded ?? n.isLoaded, children: mergedChildren };
+                const freshSub = freshExpandedByPath.get(key);
+                const baseChildren = n.isWorkspaceRoot
+                    ? n.children
+                    : (freshSub ?? old.children ?? n.children);
+                const mergedChildren = baseChildren && old.children
+                    ? preserveExpanded(baseChildren, old.children)
+                    : baseChildren;
+                return {
+                    ...n,
+                    expanded: true,
+                    isLoaded: freshSub !== undefined ? true : (old.isLoaded ?? n.isLoaded),
+                    children: mergedChildren,
+                };
             });
         };
 
@@ -2962,6 +3011,16 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                         const base = options?.preserveExpanded ? preserveExpanded(nodes, prev) : nodes;
                         return mergePendingFilesIntoTree(base, stagedPaths, roots);
                     });
+
+                    if (options?.preserveExpanded && api.workspace?.detectProject && roots[0]) {
+                        api.workspace.detectProject(roots[0])
+                            .then((info) => {
+                                if (isSamePath(rootPathRef.current || '', roots[0])) {
+                                    setDetectedProject(info);
+                                }
+                            })
+                            .catch(() => {});
+                    }
 
                     if (window.electronAPI?.fs?.listFilesRecursive) {
                         Promise.all(roots.map(async (rp) => {
@@ -4656,7 +4715,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     }, [initialProjectPath]);
 
     const refreshGitStatus = React.useCallback(async (targetPath?: string) => {
-        const pathToCheck = targetPath || rootPath;
+        const pathToCheck = targetPath || rootPathRef.current || rootPath;
         if (!pathToCheck || !api?.git?.status) {
             setGitBranch('');
             setGitSyncCounts({ ahead: 0, behind: 0 });
@@ -5990,6 +6049,58 @@ User request: ${requestText}
             console.error('Failed to refresh file tree:', err);
         }
     };
+
+    refreshFileTreeRef.current = refreshFileTree;
+    refreshGitStatusRef.current = refreshGitStatus;
+
+    const scheduleLiveWorkspaceRefresh = useCallback((delayMs = 180) => {
+        if (liveRefreshTimerRef.current !== null) {
+            clearTimeout(liveRefreshTimerRef.current);
+        }
+        liveRefreshTimerRef.current = setTimeout(async () => {
+            liveRefreshTimerRef.current = null;
+            if (liveRefreshInFlightRef.current) {
+                liveRefreshQueuedRef.current = true;
+                return;
+            }
+            liveRefreshInFlightRef.current = true;
+            try {
+                await Promise.allSettled([
+                    refreshFileTreeRef.current(),
+                    refreshGitStatusRef.current(),
+                ]);
+            } finally {
+                liveRefreshInFlightRef.current = false;
+                if (liveRefreshQueuedRef.current) {
+                    liveRefreshQueuedRef.current = false;
+                    scheduleLiveWorkspaceRefreshRef.current(120);
+                }
+            }
+        }, delayMs);
+    }, []);
+    scheduleLiveWorkspaceRefreshRef.current = scheduleLiveWorkspaceRefresh;
+
+    useEffect(() => {
+        const unsub = api.workspace?.onFilesChanged?.((ev) => {
+            const activeRoots = workspaceRootsRef.current.length > 0
+                ? workspaceRootsRef.current
+                : (rootPathRef.current ? [rootPathRef.current] : []);
+            if (activeRoots.length === 0) return;
+            const changedRoots = Array.isArray(ev?.roots) ? ev.roots : [];
+            const matchesActive = changedRoots.length === 0 || changedRoots.some((r) =>
+                activeRoots.some((ar) => isSamePath(ar, r))
+            );
+            if (!matchesActive) return;
+            scheduleLiveWorkspaceRefresh(150);
+        });
+        return () => {
+            unsub?.();
+            if (liveRefreshTimerRef.current !== null) {
+                clearTimeout(liveRefreshTimerRef.current);
+                liveRefreshTimerRef.current = null;
+            }
+        };
+    }, [scheduleLiveWorkspaceRefresh]);
 
     const saveCurrentFile = () => {
         if (currentFile) {
@@ -7779,9 +7890,13 @@ USER REQUEST: ${originalMessage}`,
                         }];
                     return { ...t, tools: nextTools };
                 });
+                if (/^(edit|write|patch|create_dir|create_file|delete_file|bash|run_command|execute|terminal)/i.test(String(ev.tool || ''))) {
+                    scheduleLiveWorkspaceRefreshRef.current(150);
+                }
             } else if (ev.type === 'terminal_cmd') {
                 setTerminalOpen(true);
                 window.dispatchEvent(new CustomEvent('shilpi:terminal-run', { detail: ev }));
+                scheduleLiveWorkspaceRefreshRef.current(150);
             } else if (ev.type === 'command_approval' && ev.approval_id) {
                 setPendingCommandApproval({
                     approvalId: ev.approval_id,
@@ -7824,6 +7939,7 @@ USER REQUEST: ${originalMessage}`,
                         totalRemoved: nextFiles.reduce((a, b) => a + b.removed, 0),
                     };
                 });
+                scheduleLiveWorkspaceRefreshRef.current(180);
             } else if (ev.type === 'final') {
                 receivedFinal = true;
                 const finalFiles: FileChangeRecord[] = Array.isArray(ev.files_changed)
@@ -7924,6 +8040,7 @@ USER REQUEST: ${originalMessage}`,
                 ]);
                 setEditorStage('error');
                 void refreshCodingModels();
+                scheduleLiveWorkspaceRefreshRef.current(80);
             } else if (ev.type === 'knowledge_learned' && ev.content) {
                 const ctxApi = (window.electronAPI || window.api)?.context;
                 if (ctxApi?.upsertKnowledge) {
@@ -8389,7 +8506,7 @@ USER REQUEST: ${originalMessage}`,
                 setPendingCommandApproval(null);
                 abortControllerRef.current = null;
                 setEditorStage((prev) => (prev === 'error' ? prev : 'idle'));
-                if (rootPath) {
+                if (rootPathRef.current) {
                     refreshFileTree();
                     void refreshGitStatus();
                 }

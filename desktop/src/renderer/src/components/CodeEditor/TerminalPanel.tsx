@@ -256,10 +256,15 @@ export default function TerminalPanel({
     const [shellStatesByTab, setShellStatesByTab] = useState<Record<string, TerminalShellState>>({});
     const [showShellHistory, setShowShellHistory] = useState(false);
     const pendingAgentTermWritesByProjRef = useRef<Map<string, string[]>>(new Map());
+    const pendingAgentTermWritesByTabIdRef = useRef<Map<string, string[]>>(new Map());
     const pendingPtyExecCommandsByProjRef = useRef<Map<string, string[]>>(new Map());
+    const pendingPtyExecCommandsByTabIdRef = useRef<Map<string, string[]>>(new Map());
     const aiPtyBusyTabsRef = useRef<Set<string>>(new Set());
     const allTabsRef = useRef<TerminalTab[]>(allTabs);
     allTabsRef.current = allTabs;
+    const activeTabByProjectRef = useRef<Record<string, string>>(activeTabByProject);
+    activeTabByProjectRef.current = activeTabByProject;
+    const sendCommandToPtyTabRef = useRef<(tabId: string, command: string, delayMs?: number) => void>(() => {});
     const onOpenFileRef = useRef(onOpenFile);
     onOpenFileRef.current = onOpenFile;
     const onTerminalOutputRef = useRef(onTerminalOutput);
@@ -463,7 +468,9 @@ export default function TerminalPanel({
             };
 
             ensurePtySubscription(id, targetProj);
-            setAllTabs((prev) => [...prev, newTab]);
+            allTabsRef.current = [...allTabsRef.current, newTab];
+            activeTabByProjectRef.current = { ...activeTabByProjectRef.current, [targetProj]: id };
+            setAllTabs((prev) => (prev.some((t) => t.id === id) ? prev : [...prev, newTab]));
             setActiveTabByProject((prev) => ({ ...prev, [targetProj]: id }));
             setShowShellDropdown(false);
             setActiveView("terminal");
@@ -544,6 +551,9 @@ export default function TerminalPanel({
             ptyCleanupsRef.current.delete(tabId);
         }
         earlyDataBuffersRef.current.delete(tabId);
+        pendingAgentTermWritesByTabIdRef.current.delete(tabId);
+        pendingPtyExecCommandsByTabIdRef.current.delete(tabId);
+        aiPtyBusyTabsRef.current.delete(tabId);
         shellTrackersRef.current.delete(tabId);
         setShellStatesByTab((prev) => {
             if (!(tabId in prev)) return prev;
@@ -600,6 +610,7 @@ export default function TerminalPanel({
             initializedProjectsRef.current.delete(closedProjId);
             userEmptiedProjectsRef.current.delete(closedProjId);
             pendingAgentTermWritesByProjRef.current.delete(closedProjId);
+            pendingPtyExecCommandsByProjRef.current.delete(closedProjId);
         };
         window.addEventListener("shilpi:terminal-close-project", onProjectClosed);
         return () => window.removeEventListener("shilpi:terminal-close-project", onProjectClosed);
@@ -873,10 +884,24 @@ export default function TerminalPanel({
                 earlyBuffered.forEach((chunk) => term.write(chunk));
             }
 
+            const pendingTabWrites = pendingAgentTermWritesByTabIdRef.current.get(tab.id);
+            if (pendingTabWrites && pendingTabWrites.length > 0) {
+                pendingAgentTermWritesByTabIdRef.current.delete(tab.id);
+                pendingTabWrites.forEach((chunk) => term.write(chunk));
+            }
+
             const pendingAgent = pendingAgentTermWritesByProjRef.current.get(tab.projectId);
             if (pendingAgent && pendingAgent.length > 0) {
                 pendingAgentTermWritesByProjRef.current.delete(tab.projectId);
                 pendingAgent.forEach((chunk) => term.write(chunk));
+            }
+
+            const pendingTabPtyCmds = pendingPtyExecCommandsByTabIdRef.current.get(tab.id);
+            if (pendingTabPtyCmds && pendingTabPtyCmds.length > 0 && tab.aiWritable) {
+                pendingPtyExecCommandsByTabIdRef.current.delete(tab.id);
+                pendingTabPtyCmds.forEach((queuedCmd, idx) => {
+                    sendCommandToPtyTabRef.current(tab.id, queuedCmd, 380 + idx * 200);
+                });
             }
 
             term.focus();
@@ -920,6 +945,7 @@ export default function TerminalPanel({
         },
         []
     );
+    sendCommandToPtyTabRef.current = sendCommandToPtyTab;
 
     useEffect(() => {
         if (!isOpen || !activeTabId) return;
@@ -941,20 +967,109 @@ export default function TerminalPanel({
             const proj = activeProjectKeyRef.current;
             setActiveView("terminal");
 
+            const curProjTabs = allTabsRef.current.filter((t) => t.projectId === proj);
+            const activeForProj = activeTabByProjectRef.current[proj];
+            const rawActiveId = activeForProj && curProjTabs.some((t) => t.id === activeForProj)
+                ? activeForProj
+                : curProjTabs[0]?.id;
+            const requestedTabName = String(detail.tab_name ?? detail.tabName ?? "").trim();
+            const forceNewTab = Boolean(detail.create_new_tab || detail.createNewTab);
+            const explicitCwd = detail.cwd || effectiveProjectCwd;
+
+            const pickOrCreateAgentTab = (isPtyExec: boolean): { tabId: string | undefined; created: boolean } => {
+                if (requestedTabName) {
+                    const normalizedReq = requestedTabName.toLowerCase();
+                    const matching = curProjTabs.find(
+                        (t) => t.name.trim().toLowerCase() === normalizedReq && t.aiWritable
+                    );
+                    if (matching) {
+                        const matchingBusy =
+                            aiPtyBusyTabsRef.current.has(matching.id) ||
+                            shellStatesByTab[matching.id]?.phase === "executing";
+                        if (forceNewTab && matchingBusy && normalizedReq !== "server") {
+                            let suffix = 2;
+                            while (
+                                curProjTabs.some(
+                                    (t) => t.name.trim().toLowerCase() === `${normalizedReq}-${suffix}`
+                                )
+                            ) {
+                                suffix += 1;
+                            }
+                            const newId = createTab("powershell", `${requestedTabName}-${suffix}`, proj, explicitCwd);
+                            return { tabId: newId, created: true };
+                        }
+                        if (activeTabByProjectRef.current[proj] !== matching.id) {
+                            activeTabByProjectRef.current = { ...activeTabByProjectRef.current, [proj]: matching.id };
+                            setActiveTabByProject((prev) => ({ ...prev, [proj]: matching.id }));
+                        }
+                        return { tabId: matching.id, created: false };
+                    }
+                    const newId = createTab("powershell", requestedTabName, proj, explicitCwd);
+                    return { tabId: newId, created: true };
+                }
+
+                if (forceNewTab) {
+                    const baseName = isPtyExec ? "server" : "agent";
+                    let label = baseName;
+                    if (curProjTabs.some((t) => t.name.trim().toLowerCase() === label)) {
+                        let suffix = 2;
+                        while (curProjTabs.some((t) => t.name.trim().toLowerCase() === `${baseName}-${suffix}`)) {
+                            suffix += 1;
+                        }
+                        label = `${baseName}-${suffix}`;
+                    }
+                    const newId = createTab("powershell", label, proj, explicitCwd);
+                    return { tabId: newId, created: true };
+                }
+
+                if (!rawActiveId) {
+                    const newId = createTab(
+                        "powershell",
+                        isPtyExec ? "server" : undefined,
+                        proj,
+                        explicitCwd
+                    );
+                    return { tabId: newId, created: true };
+                }
+
+                const targetTab = curProjTabs.find((t) => t.id === rawActiveId);
+                if (targetTab && !targetTab.aiWritable) {
+                    return { tabId: undefined, created: false };
+                }
+
+                if (
+                    !isPtyExec &&
+                    rawActiveId &&
+                    (aiPtyBusyTabsRef.current.has(rawActiveId) ||
+                        shellStatesByTab[rawActiveId]?.phase === "executing")
+                ) {
+                    const reusableIdle = curProjTabs.find(
+                        (t) =>
+                            t.id !== rawActiveId &&
+                            t.aiWritable &&
+                            !aiPtyBusyTabsRef.current.has(t.id) &&
+                            shellStatesByTab[t.id]?.phase !== "executing"
+                    );
+                    if (reusableIdle) {
+                        return { tabId: reusableIdle.id, created: false };
+                    }
+                    const newId = createTab("powershell", "agent", proj, explicitCwd);
+                    return { tabId: newId, created: true };
+                }
+
+                return { tabId: rawActiveId, created: false };
+            };
+
             if (detail.execute_in_pty || detail.executeInPty) {
                 const cmd = String(detail.command).trim();
                 if (!cmd) return;
-                const curProjTabs = allTabsRef.current.filter((t) => t.projectId === proj);
-                const targetId = activeTabId && curProjTabs.some((t) => t.id === activeTabId)
-                    ? activeTabId
-                    : curProjTabs[0]?.id;
-                const targetTab = curProjTabs.find((t) => t.id === targetId);
-                if (targetTab && !targetTab.aiWritable) return;
+                const { tabId: targetId, created } = pickOrCreateAgentTab(true);
+                if (!targetId) return;
 
-                if (!targetId) {
-                    const arr = pendingPtyExecCommandsByProjRef.current.get(proj) || [];
+                if (!termInstances.current.has(targetId)) {
+                    const arr = pendingPtyExecCommandsByTabIdRef.current.get(targetId) || [];
                     arr.push(cmd);
-                    pendingPtyExecCommandsByProjRef.current.set(proj, arr);
+                    pendingPtyExecCommandsByTabIdRef.current.set(targetId, arr);
                     return;
                 }
 
@@ -963,11 +1078,17 @@ export default function TerminalPanel({
                     // Gracefully interrupt previous AI-started foreground process before restarting cleanly
                     api.terminal.input({ id: targetId, data: "\x03" });
                     sendCommandToPtyTab(targetId, cmd, 320);
-                } else if (shState?.phase === "executing") {
-                    const runTabId = createTab("powershell", "run", proj, detail.cwd || effectiveProjectCwd);
-                    sendCommandToPtyTab(runTabId, cmd, 420);
+                } else if (!created && shState?.phase === "executing") {
+                    const runTabId = createTab("powershell", "run", proj, explicitCwd);
+                    if (!termInstances.current.has(runTabId)) {
+                        const arr = pendingPtyExecCommandsByTabIdRef.current.get(runTabId) || [];
+                        arr.push(cmd);
+                        pendingPtyExecCommandsByTabIdRef.current.set(runTabId, arr);
+                    } else {
+                        sendCommandToPtyTab(runTabId, cmd, 420);
+                    }
                 } else {
-                    sendCommandToPtyTab(targetId, cmd, termInstances.current.has(targetId) ? 0 : 350);
+                    sendCommandToPtyTab(targetId, cmd, created ? 420 : 0);
                 }
                 return;
             }
@@ -985,20 +1106,16 @@ export default function TerminalPanel({
             const formatted = `${cmdLine}${body}${exitLine}`;
             appendRecentTerminalText(`$ ${String(detail.command)}\n${outStr}\n[Exited with code ${exitCode}]\n`);
 
-            const curProjTabs = allTabsRef.current.filter((t) => t.projectId === proj);
-            const targetId = activeTabId && curProjTabs.some((t) => t.id === activeTabId)
-                ? activeTabId
-                : curProjTabs[0]?.id;
-            const targetTab = curProjTabs.find((t) => t.id === targetId);
-            if (targetTab && !targetTab.aiWritable) return;
+            const { tabId: targetId } = pickOrCreateAgentTab(false);
+            if (!targetId) return;
 
-            const rec = targetId ? termInstances.current.get(targetId) : undefined;
+            const rec = termInstances.current.get(targetId);
             if (rec) {
                 rec.term.write(formatted);
             } else {
-                const arr = pendingAgentTermWritesByProjRef.current.get(proj) || [];
+                const arr = pendingAgentTermWritesByTabIdRef.current.get(targetId) || [];
                 arr.push(formatted);
-                pendingAgentTermWritesByProjRef.current.set(proj, arr);
+                pendingAgentTermWritesByTabIdRef.current.set(targetId, arr);
             }
         };
 
@@ -1145,66 +1262,10 @@ export default function TerminalPanel({
                         })}
                     </div>
 
-                    {/* Right Controls: Only THIS Project's Shell Tabs + Actions */}
+                    {/* Right Controls: Terminal Actions (Open Shell Tabs Live in Right-Edge Sidebar) */}
                     <div className="flex items-center gap-1 min-w-0 ml-2">
                         {activeView === "terminal" ? (
                             <>
-                                {/* Open Shell Pills for THIS project */}
-                                <div className="flex items-center gap-1 overflow-x-auto max-w-[260px]">
-                                    {projectTabs.map((tab) => {
-                                        const isCur = activeTabId === tab.id;
-                                        return (
-                                            <div
-                                                key={tab.id}
-                                                onClick={() =>
-                                                    setActiveTabByProject((prev) => ({ ...prev, [projectKey]: tab.id }))
-                                                }
-                                                onDoubleClick={(e) => handleStartRename(tab.id, tab.name, e)}
-                                                className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-mono cursor-pointer group transition-colors shrink-0 ${
-                                                    isCur
-                                                        ? "bg-white dark:bg-white/[0.10] border border-black/[0.09] dark:border-transparent text-[#16151f] dark:text-white shadow-2xs"
-                                                        : "text-[#6b6780] dark:text-slate-400 hover:bg-black/[0.04] dark:hover:bg-white/[0.05] hover:text-[#16151f] dark:hover:text-slate-200"
-                                                }`}
-                                                title={tab.cwd || "Workspace Terminal"}
-                                            >
-                                                <TerminalIcon
-                                                    size={11}
-                                                    className={isCur ? "text-[#5b46e8] dark:text-[#a78bfa]" : "text-[#6b6780] dark:text-slate-400"}
-                                                />
-                                                {editingTabId === tab.id ? (
-                                                    <input
-                                                        type="text"
-                                                        value={editingTabName}
-                                                        onChange={(e) => setEditingTabName(e.target.value)}
-                                                        onKeyDown={(e) => {
-                                                            if (e.key === "Enter") handleCommitRename(tab.id);
-                                                            if (e.key === "Escape") setEditingTabId(null);
-                                                        }}
-                                                        onBlur={() => handleCommitRename(tab.id)}
-                                                        autoFocus
-                                                        className="w-16 px-1 py-0 border border-[#5b46e8] rounded text-[11px] bg-white dark:bg-[#121319] text-[#16151f] dark:text-white outline-none"
-                                                    />
-                                                ) : (
-                                                    <span>{tab.name}</span>
-                                                )}
-                                                <button
-                                                    type="button"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        closeTab(tab.id);
-                                                    }}
-                                                    className="opacity-0 group-hover:opacity-80 hover:!opacity-100 text-[#6b6780] dark:text-slate-400 hover:text-rose-500"
-                                                    title="Kill terminal"
-                                                >
-                                                    <X size={10} />
-                                                </button>
-                                            </div>
-                                        );
-                                    })}
-                                </div>
-
-                                <div className="w-px h-3.5 bg-black/[0.10] dark:bg-white/10 mx-0.5 shrink-0" />
-
                                 {/* New Terminal + Shell Profile Picker */}
                                 <div className="relative flex items-center shrink-0" ref={shellDropdownRef}>
                                     <button
@@ -1539,76 +1600,154 @@ export default function TerminalPanel({
                         : "hidden"
                 }
             >
-                {projectTabs.length === 0 && (
-                    <div className="flex-1 min-h-0 flex items-center justify-center text-[#6b6780] dark:text-slate-400 bg-white dark:bg-[#121319]">
-                        <div className="text-center">
-                            <TerminalIcon size={26} className="mx-auto mb-2 opacity-50 text-[#5b46e8] dark:text-[#a78bfa]" />
-                            <p className="text-xs text-[#16151f] dark:text-slate-300">No terminals active</p>
-                            <button
-                                type="button"
-                                onClick={() => createTab("powershell")}
-                                className="mt-2.5 px-3.5 py-1.5 bg-[#5b46e8] text-white rounded-lg text-xs font-medium hover:brightness-110 transition-colors"
-                            >
-                                New Terminal
-                            </button>
+                <div className="flex-1 min-w-0 min-h-0 flex">
+                    {projectTabs.length === 0 && (
+                        <div className="flex-1 min-h-0 flex items-center justify-center text-[#6b6780] dark:text-slate-400 bg-white dark:bg-[#121319]">
+                            <div className="text-center">
+                                <TerminalIcon size={26} className="mx-auto mb-2 opacity-50 text-[#5b46e8] dark:text-[#a78bfa]" />
+                                <p className="text-xs text-[#16151f] dark:text-slate-300">No terminals active</p>
+                                <button
+                                    type="button"
+                                    onClick={() => createTab("powershell")}
+                                    className="mt-2.5 px-3.5 py-1.5 bg-[#5b46e8] text-white rounded-lg text-xs font-medium hover:brightness-110 transition-colors"
+                                >
+                                    New Terminal
+                                </button>
+                            </div>
                         </div>
-                    </div>
-                )}
+                    )}
 
-                {allTabs.map((tab) => {
-                    const isInActiveProj = tab.projectId === projectKey;
-                    const isPrimary = isInActiveProj && tab.id === activeTabId;
-                    const isSecondary = isInActiveProj && tab.id === splitTabId && splitTabId !== activeTabId;
-                    const visible = activeView === "terminal" && (isPrimary || isSecondary);
-                    return (
-                        <div
-                            key={tab.id}
-                            onClick={() => termInstances.current.get(tab.id)?.term.focus()}
-                            onContextMenu={(e) => void handlePasteContextMenu(e, tab.id)}
-                            style={{ order: isSecondary ? 2 : 1 }}
-                            className={
-                                visible
-                                    ? `flex-1 min-w-0 min-h-0 flex flex-col px-2.5 py-1.5 ${
-                                          isSecondary
-                                              ? "border-l border-black/[0.08] dark:border-white/[0.08]"
-                                              : ""
-                                      }`
-                                    : "hidden"
-                            }
-                        >
-                            {splitTabId && isInActiveProj && (isPrimary || isSecondary) && (
-                                <div className="text-[10px] font-mono text-[#6b6780] dark:text-slate-400 px-1 py-0.5 mb-1 border-b border-black/[0.06] dark:border-white/[0.06] flex justify-between items-center shrink-0">
-                                    <span>{tab.name}</span>
-                                    {isSecondary ? (
-                                        <button
-                                            type="button"
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                setSplitTabByProject((prev) => ({ ...prev, [projectKey]: null }));
-                                            }}
-                                            className="hover:text-rose-500"
-                                            title="Close split"
-                                        >
-                                            <X size={10} />
-                                        </button>
-                                    ) : (
-                                        <span className="text-[9.5px] opacity-75 truncate max-w-[200px]">
-                                            {tab.cwd || ""}
-                                        </span>
-                                    )}
-                                </div>
-                            )}
+                    {allTabs.map((tab) => {
+                        const isInActiveProj = tab.projectId === projectKey;
+                        const isPrimary = isInActiveProj && tab.id === activeTabId;
+                        const isSecondary = isInActiveProj && tab.id === splitTabId && splitTabId !== activeTabId;
+                        const visible = activeView === "terminal" && (isPrimary || isSecondary);
+                        return (
                             <div
-                                ref={(el) => {
-                                    if (el && !termInstances.current.has(tab.id)) {
-                                        ensureXTermMounted(tab, el);
-                                    }
-                                }}
-                                className="flex-1 min-h-0 w-full h-full"
-                            />
-                        </div>
-                    );
-                })}
+                                key={tab.id}
+                                onClick={() => termInstances.current.get(tab.id)?.term.focus()}
+                                onContextMenu={(e) => void handlePasteContextMenu(e, tab.id)}
+                                style={{ order: isSecondary ? 2 : 1 }}
+                                className={
+                                    visible
+                                        ? `flex-1 min-w-0 min-h-0 flex flex-col px-2.5 py-1.5 ${
+                                              isSecondary
+                                                  ? "border-l border-black/[0.08] dark:border-white/[0.08]"
+                                                  : ""
+                                          }`
+                                        : "hidden"
+                                }
+                            >
+                                {splitTabId && isInActiveProj && (isPrimary || isSecondary) && (
+                                    <div className="text-[10px] font-mono text-[#6b6780] dark:text-slate-400 px-1 py-0.5 mb-1 border-b border-black/[0.06] dark:border-white/[0.06] flex justify-between items-center shrink-0">
+                                        <span>{tab.name}</span>
+                                        {isSecondary ? (
+                                            <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    setSplitTabByProject((prev) => ({ ...prev, [projectKey]: null }));
+                                                }}
+                                                className="hover:text-rose-500"
+                                                title="Close split"
+                                            >
+                                                <X size={10} />
+                                            </button>
+                                        ) : (
+                                            <span className="text-[9.5px] opacity-75 truncate max-w-[200px]">
+                                                {tab.cwd || ""}
+                                            </span>
+                                        )}
+                                    </div>
+                                )}
+                                <div
+                                    ref={(el) => {
+                                        if (el && !termInstances.current.has(tab.id)) {
+                                            ensureXTermMounted(tab, el);
+                                        }
+                                    }}
+                                    className="flex-1 min-h-0 w-full h-full"
+                                />
+                            </div>
+                        );
+                    })}
+                </div>
+
+                {/* VS Code-style Right-Edge Vertical Terminal Tabs Sidebar */}
+                {projectTabs.length > 0 && (
+                    <aside
+                        aria-label="Open terminals"
+                        className="w-[140px] shrink-0 border-l border-black/[0.08] dark:border-white/[0.08] bg-[#f8f9fc] dark:bg-[#161821] flex flex-col overflow-y-auto py-1 select-none"
+                    >
+                        {projectTabs.map((tab) => {
+                            const isCur = activeTabId === tab.id;
+                            const isSplit = splitTabId === tab.id && splitTabId !== activeTabId;
+                            const isBusy = shellStatesByTab[tab.id]?.phase === "executing";
+                            return (
+                                <div
+                                    key={tab.id}
+                                    onClick={() => {
+                                        activeTabByProjectRef.current = { ...activeTabByProjectRef.current, [projectKey]: tab.id };
+                                        setActiveTabByProject((prev) => ({ ...prev, [projectKey]: tab.id }));
+                                    }}
+                                    onDoubleClick={(e) => handleStartRename(tab.id, tab.name, e)}
+                                    title={`${tab.name}${tab.cwd ? ` · ${tab.cwd}` : ""} (double-click to rename)`}
+                                    className={`group flex items-center gap-1.5 px-2 py-1 text-[11.5px] font-mono cursor-pointer border-l-2 transition-colors min-w-0 ${
+                                        isCur
+                                            ? "border-[#5b46e8] dark:border-[#a78bfa] bg-[#5b46e8]/[0.08] dark:bg-white/[0.08] text-[#16151f] dark:text-white font-medium"
+                                            : isSplit
+                                            ? "border-[#5b46e8]/40 dark:border-[#a78bfa]/40 bg-black/[0.03] dark:bg-white/[0.04] text-[#16151f] dark:text-slate-200"
+                                            : "border-transparent text-[#6b6780] dark:text-slate-400 hover:bg-black/[0.04] dark:hover:bg-white/[0.05] hover:text-[#16151f] dark:hover:text-slate-200"
+                                    }`}
+                                >
+                                    <TerminalIcon
+                                        size={12}
+                                        className={`shrink-0 ${
+                                            isCur
+                                                ? "text-[#5b46e8] dark:text-[#a78bfa]"
+                                                : "text-[#6b6780] dark:text-slate-400"
+                                        }`}
+                                    />
+                                    {editingTabId === tab.id ? (
+                                        <input
+                                            type="text"
+                                            value={editingTabName}
+                                            onChange={(e) => setEditingTabName(e.target.value)}
+                                            onKeyDown={(e) => {
+                                                if (e.key === "Enter") handleCommitRename(tab.id);
+                                                if (e.key === "Escape") setEditingTabId(null);
+                                            }}
+                                            onBlur={() => handleCommitRename(tab.id)}
+                                            autoFocus
+                                            className="flex-1 min-w-0 px-1 py-0 border border-[#5b46e8] rounded text-[11px] bg-white dark:bg-[#121319] text-[#16151f] dark:text-white outline-none"
+                                        />
+                                    ) : (
+                                        <span className="flex-1 min-w-0 truncate">{tab.name}</span>
+                                    )}
+                                    {isBusy && (
+                                        <span
+                                            className="w-1.5 h-1.5 rounded-full bg-[#5b46e8] dark:bg-[#a78bfa] animate-pulse shrink-0"
+                                            title="Command running"
+                                        />
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            closeTab(tab.id);
+                                        }}
+                                        className={`shrink-0 p-0.5 rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.12] hover:text-rose-500 transition-opacity ${
+                                            isCur ? "opacity-70 hover:opacity-100" : "opacity-0 group-hover:opacity-80 hover:!opacity-100"
+                                        }`}
+                                        title="Kill terminal"
+                                    >
+                                        <X size={10} />
+                                    </button>
+                                </div>
+                            );
+                        })}
+                    </aside>
+                )}
             </div>
 
             {activeView === "debug" && (

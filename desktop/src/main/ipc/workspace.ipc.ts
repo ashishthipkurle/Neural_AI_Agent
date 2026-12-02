@@ -59,6 +59,112 @@ let currentSandboxRoots: string[] = []
 let currentAgentBoundRoot: string | null = null
 let currentGitRoot: string | null = null
 let activeTerminalCwds: string[] = []
+const activeWorkspaceWatchers = new Map<string, fs.FSWatcher>()
+let watcherEmitTimer: ReturnType<typeof setTimeout> | null = null
+let lastWatchedFilename: string | null = null
+
+export function shouldIgnoreWatchFilename(filename: string | Buffer | null | undefined): boolean {
+    if (!filename) return false
+    const norm = String(filename).replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!norm) return false
+    const parts = norm.split('/')
+    if (parts[0] === '.git' || parts[0] === '.dart_tool' || parts[0] === '__pycache__') {
+        return true
+    }
+    // Let top-level `node_modules` creation/removal through while suppressing deep package churn
+    const nmIdx = parts.indexOf('node_modules')
+    if (nmIdx !== -1 && nmIdx < parts.length - 1) {
+        return true
+    }
+    if (norm.endsWith('.tmp') || norm.endsWith('~')) {
+        return true
+    }
+    return false
+}
+
+export function closeWorkspaceWatchers(): void {
+    if (watcherEmitTimer) {
+        clearTimeout(watcherEmitTimer)
+        watcherEmitTimer = null
+    }
+    for (const watcher of activeWorkspaceWatchers.values()) {
+        try {
+            watcher.close()
+        } catch {
+            // ignore close errors
+        }
+    }
+    activeWorkspaceWatchers.clear()
+    lastWatchedFilename = null
+}
+
+function scheduleWorkspaceChangedBroadcast(filename?: string | null): void {
+    if (filename) lastWatchedFilename = filename
+    if (watcherEmitTimer) return
+    watcherEmitTimer = setTimeout(() => {
+        watcherEmitTimer = null
+        const changedFile = lastWatchedFilename
+        lastWatchedFilename = null
+        try {
+            const windows = typeof BrowserWindow?.getAllWindows === 'function' ? BrowserWindow.getAllWindows() : []
+            for (const win of windows) {
+                if (!win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+                    win.webContents.send('workspace:filesChanged', {
+                        roots: [...currentSandboxRoots],
+                        filename: changedFile,
+                    })
+                }
+            }
+        } catch {
+            // ignore broadcast errors when no windows exist
+        }
+    }, 220)
+    if (typeof (watcherEmitTimer as any)?.unref === 'function') {
+        ;(watcherEmitTimer as any).unref()
+    }
+}
+
+function syncWorkspaceWatchers(roots: string[]): void {
+    const desired = new Set(roots)
+    for (const [watchedRoot, watcher] of Array.from(activeWorkspaceWatchers.entries())) {
+        if (!desired.has(watchedRoot)) {
+            try {
+                watcher.close()
+            } catch {
+                // ignore
+            }
+            activeWorkspaceWatchers.delete(watchedRoot)
+        }
+    }
+    for (const root of desired) {
+        if (activeWorkspaceWatchers.has(root)) continue
+        try {
+            if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) continue
+            const onWatchEvent = (_eventType: string, filename: string | Buffer | null) => {
+                if (shouldIgnoreWatchFilename(filename)) return
+                scheduleWorkspaceChangedBroadcast(filename ? String(filename) : null)
+            }
+            let watcher: fs.FSWatcher
+            try {
+                watcher = fs.watch(root, { recursive: true, persistent: false }, onWatchEvent)
+            } catch {
+                watcher = fs.watch(root, { persistent: false }, onWatchEvent)
+            }
+            watcher.on('error', () => {
+                try {
+                    watcher.close()
+                } catch {}
+                activeWorkspaceWatchers.delete(root)
+            })
+            if (typeof (watcher as any).unref === 'function') {
+                ;(watcher as any).unref()
+            }
+            activeWorkspaceWatchers.set(root, watcher)
+        } catch {
+            // ignore roots that cannot be watched
+        }
+    }
+}
 
 export function recordIpcError(channel: string, error: string | Error, workspaceId?: string): void {
     const errorMsg = typeof error === 'string' ? error : error?.message || String(error)
@@ -158,6 +264,14 @@ export function serializeCodeWorkspaceContent(roots: string[], workspaceFilePath
 }
 
 export function registerWorkspaceIpc(ipcMain: IpcMain): void {
+    try {
+        app?.once?.('will-quit', () => {
+            closeWorkspaceWatchers()
+        })
+    } catch {
+        // ignore outside Electron app lifecycle
+    }
+
     // Diagnostic state query
     ipcMain.handle('workspace:getDiagnostics', async (): Promise<WorkspaceDiagnosticState> => {
         return {
@@ -168,7 +282,7 @@ export function registerWorkspaceIpc(ipcMain: IpcMain): void {
                 fileCount: 0,
             },
             watcherStatus: {
-                active: false,
+                active: activeWorkspaceWatchers.size > 0,
                 watchedPath: currentActiveRoot
             },
             sandboxRoots: currentSandboxRoots,
@@ -235,6 +349,7 @@ export function registerWorkspaceIpc(ipcMain: IpcMain): void {
     // Notify workspace change from renderer (single or multi-root)
     ipcMain.handle('workspace:setActiveRoot', async (_, rootPath: string | string[] | null) => {
         setActiveWorkspaceDiagnostics(rootPath)
+        syncWorkspaceWatchers(currentSandboxRoots)
         return { success: true, workspaceId: currentWorkspaceId }
     })
 

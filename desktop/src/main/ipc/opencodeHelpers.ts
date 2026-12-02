@@ -113,6 +113,72 @@ export function mapOpencodeTodosToTasks(todos: unknown): ShilpiTaskStep[] {
     return mapped;
 }
 
+export interface Shilpi2TerminalTabMeta {
+    tab_name?: string;
+    create_new_tab?: boolean;
+}
+
+export function classifyTerminalTabForCommand(
+    command: string,
+    options?: {
+        explicitTabName?: string;
+        createNewTab?: boolean;
+        isConcurrent?: boolean;
+        concurrentIndex?: number;
+        executeInPty?: boolean;
+    }
+): Shilpi2TerminalTabMeta {
+    const cleanExplicit = String(options?.explicitTabName || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9._ -]/g, '')
+        .slice(0, 18);
+    if (cleanExplicit) {
+        return { tab_name: cleanExplicit, create_new_tab: true };
+    }
+
+    const cmd = String(command || '').trim();
+    const tabCommentMatch = cmd.match(/^#\s*tab:\s*([a-zA-Z0-9._-]{1,18})/i);
+    if (tabCommentMatch?.[1]) {
+        return { tab_name: tabCommentMatch[1], create_new_tab: true };
+    }
+
+    if (options?.executeInPty) {
+        return { tab_name: 'server', create_new_tab: true };
+    }
+
+    const low = cmd.toLowerCase();
+    const roleName = /\b(?:npm\s+(?:i|install|ci|update)|pnpm\s+(?:i|install|add)|yarn\s+(?:add|install)|pip\s+install)\b/.test(low)
+        ? 'setup'
+        : /\b(?:npm\s+(?:run\s+)?test|npx\s+(?:vitest|jest|playwright)|pytest|node\s+--test)\b/.test(low)
+          ? 'tests'
+          : /\b(?:npm\s+run\s+build|tsc\b|vite\s+build|cargo\s+build)\b/.test(low)
+            ? 'build'
+            : /\b(?:npm\s+(?:run\s+)?(?:dev|start)|nodemon|uvicorn|flask\s+run)\b/.test(low)
+              ? 'server'
+              : undefined;
+
+    if (options?.isConcurrent) {
+        const idx = options.concurrentIndex ?? 2;
+        return {
+            tab_name: roleName || (idx > 1 ? `agent-${idx}` : 'agent'),
+            create_new_tab: true,
+        };
+    }
+
+    if (options?.createNewTab) {
+        return {
+            ...(roleName ? { tab_name: roleName } : {}),
+            create_new_tab: true,
+        };
+    }
+
+    if (roleName && roleName !== 'build') {
+        return { tab_name: roleName, create_new_tab: true };
+    }
+
+    return {};
+}
+
 export interface Shilpi2TerminalEventPayload {
     command: string;
     cwd: string;
@@ -461,6 +527,7 @@ export function getTightTpmOpencodeOverrides(): {
                     'You are Shilpi 2 inside Sutra Code IDE with full bash/terminal and file tools. ' +
                     'Use provided complete file content directly instead of redundant read calls. ' +
                     'For multi-step tasks, call todowrite early with 2-5 short, concrete steps tailored specifically to the user request (not generic templates) and update each step in_progress -> completed as you work. ' +
+                    'When running multiple tasks (setup/install, tests, dev server), you may run parallel bash calls or prefix `# tab: name` to open separate terminal tabs cleanly. ' +
                     'When asked to run/start/execute code or a project: inspect first, run/verify via bash (if starting a server in bash, stop temporary test child before finishing), only edit files if a real error prevents running, and report actual output. ' +
                     'When fixing bugs, avoid unescaped backticks ` or ${...} inside nested JS template literal <script> blocks, verify cleanly, and concisely explain why it happened, how you fixed it, and verification checks.',
                 tools: allowedTools,

@@ -1009,6 +1009,7 @@ export interface ElectronAPI {
         }>
         deleteRemoteProfile?: (id: string) => Promise<{ ok: boolean }>
         onIpcLog?: (callback: (record: any) => void) => (() => void)
+        onFilesChanged?: (callback: (ev: { roots: string[]; filename?: string | null }) => void) => (() => void)
     }
     agent: {
         sendCommand: (text: string, context?: string) => Promise<void>
