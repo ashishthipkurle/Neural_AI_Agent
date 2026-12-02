@@ -18,6 +18,7 @@ import {
     FileDiff,
     Eye,
     Search,
+    Folder,
     FolderOpen,
     Terminal as TerminalIcon,
     ShieldCheck,
@@ -46,6 +47,7 @@ import {
     AgentEngineMode,
     AgentPlanningMode,
     ModelOption,
+    ModelFolderGroup,
     AVAILABLE_MODELS,
     TimelineEntry,
     PlanStep,
@@ -54,7 +56,10 @@ import {
     ImageAttachment,
     ContextFileAttachment,
     PendingCommandApproval,
-    filterChatSessions
+    filterChatSessions,
+    resolveModelProviderFolder,
+    groupModelsByProvider,
+    formatModelRowBracketSpecs
 } from './codeAgentTypes'
 import type { PatchEntry } from './editor-core/types'
 import { safeCopyToClipboard } from '../../lib/clipboard'
@@ -538,6 +543,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const [showEngineDropdown, setShowEngineDropdown] = useState(false)
     const [modelSearchQuery, setModelSearchQuery] = useState('')
     const [modelFilterTab, setModelFilterTab] = useState<'all' | 'cloud' | 'local'>('all')
+    const [expandedModelFolders, setExpandedModelFolders] = useState<Record<string, boolean>>({})
     const sessionDropdownRef = useRef<HTMLDivElement>(null)
     const contextMenuRef = useRef<HTMLDivElement>(null)
     const modelPickerRef = useRef<HTMLDivElement>(null)
@@ -781,13 +787,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const isBusy = status === 'planning' || status === 'coding'
 
     const formatModelMeta = (m: ModelOption) => {
+        const folder = resolveModelProviderFolder(m)
         if (m.id === 'auto') {
             return {
                 displayName: 'Auto',
                 bracketSpecs: 'Smart Route · Best Fit',
+                rowBracketSpecs: 'Smart Route · Best Fit',
                 isCloud: false,
                 isAuto: true,
                 specsList: ['Smart Route', 'Best Fit'] as string[],
+                folder,
             }
         }
         const isCloud = m.tag === 'cloud' || m.tag === 'cloud free'
@@ -829,9 +838,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             else if (/coder|code/i.test(rawId)) specsList.push('Code')
         }
 
+        const rowBracketSpecs = formatModelRowBracketSpecs({
+            param,
+            isCloud,
+            sizeGb: m.sizeGb,
+            rawId,
+            capacity: m.capacity,
+            hasCapabilityPills: Boolean(thinking || vision || tools || m.heavy),
+        })
+
         return {
             displayName: cleanName,
             bracketSpecs: specsList.join(' · '),
+            rowBracketSpecs,
             isCloud,
             isAuto: false,
             specsList,
@@ -839,6 +858,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             vision,
             tools,
             param,
+            folder,
         }
     }
 
@@ -2761,7 +2781,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 const q = modelSearchQuery.trim().toLowerCase()
                                 const matchesModelSearch = (m: ModelOption, meta: ReturnType<typeof formatModelMeta>) => {
                                     if (!q) return true
-                                    const hay = `${m.name} ${m.id} ${meta.displayName} ${meta.bracketSpecs} ${m.capacity || ''} ${meta.isCloud ? 'cloud' : 'local'}`.toLowerCase()
+                                    const hay = `${m.name} ${m.id} ${meta.displayName} ${meta.bracketSpecs} ${meta.folder.label} ${m.capacity || ''} ${meta.isCloud ? 'cloud' : 'local'}`.toLowerCase()
                                     return hay.includes(q)
                                 }
                                 const matchAuto =
@@ -2775,6 +2795,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                     modelFilterTab === 'cloud'
                                         ? []
                                         : localModels.filter((m) => matchesModelSearch(m, formatModelMeta(m)))
+                                const cloudFolders = groupModelsByProvider(filteredCloud)
+                                const localFolders = groupModelsByProvider(filteredLocal)
 
                                 const selectAndClosePicker = (modelId: string) => {
                                     onSelectModel(modelId)
@@ -2805,6 +2827,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         llamacpp_local: 'Local GGUF',
                                     }
                                     const providerShort =
+                                        (m.provider === 'ollama' ? (meta.isCloud ? 'Ollama Cloud' : 'Ollama') : undefined) ||
                                         (m.provider && providerLabels[m.provider]) ||
                                         (m.provider && m.provider.startsWith('custom_') && m.capacity) ||
                                         (meta.isCloud ? 'Cloud' : 'Offline PC')
@@ -2826,9 +2849,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                     <span className="text-[11.5px] font-semibold text-[var(--ink)] dark:text-white truncate shrink-0">
                                                         {meta.displayName}
                                                     </span>
-                                                    {meta.bracketSpecs && (
+                                                    {meta.rowBracketSpecs && (
                                                         <span className="text-[10px] font-mono text-[var(--ink-3)] dark:text-slate-400 truncate">
-                                                            ({meta.bracketSpecs})
+                                                            ({meta.rowBracketSpecs})
                                                         </span>
                                                     )}
                                                 </div>
@@ -2865,6 +2888,66 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                             </div>
                                             {isSelected && <Check size={13} className="text-[#5b46e8] shrink-0" />}
                                         </button>
+                                    )
+                                }
+
+                                const renderFolderGroup = (folder: ModelFolderGroup) => {
+                                    const hasSelectedInFolder = folder.models.some((m) => m.id === selectedModel)
+                                    const isExpanded =
+                                        q.length > 0
+                                            ? true
+                                            : Object.prototype.hasOwnProperty.call(expandedModelFolders, folder.key)
+                                            ? Boolean(expandedModelFolders[folder.key])
+                                            : hasSelectedInFolder || (!folder.isCloud && localFolders.length === 1 && folder.models.length <= 5)
+
+                                    return (
+                                        <div key={folder.key} className="flex flex-col gap-0.5">
+                                            <button
+                                                type="button"
+                                                onClick={() =>
+                                                    setExpandedModelFolders((prev) => ({
+                                                        ...prev,
+                                                        [folder.key]: !isExpanded,
+                                                    }))
+                                                }
+                                                className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-left transition-colors ${
+                                                    hasSelectedInFolder && !isExpanded
+                                                        ? 'bg-[#5b46e8]/[0.07] dark:bg-[#5b46e8]/15 hover:bg-[#5b46e8]/12'
+                                                        : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                                                }`}
+                                            >
+                                                {isExpanded ? (
+                                                    <ChevronDown size={11} className="text-[var(--ink-3)] shrink-0" />
+                                                ) : (
+                                                    <ChevronRight size={11} className="text-[var(--ink-3)] shrink-0" />
+                                                )}
+                                                {isExpanded ? (
+                                                    <FolderOpen
+                                                        size={12}
+                                                        className={folder.isCloud ? 'text-sky-500 shrink-0' : 'text-emerald-500 shrink-0'}
+                                                    />
+                                                ) : (
+                                                    <Folder
+                                                        size={12}
+                                                        className={folder.isCloud ? 'text-sky-500 shrink-0' : 'text-emerald-500 shrink-0'}
+                                                    />
+                                                )}
+                                                <span className="text-[11px] font-semibold text-[var(--ink)] dark:text-white truncate flex-1">
+                                                    {folder.label}
+                                                </span>
+                                                {hasSelectedInFolder && (
+                                                    <span className="w-1.5 h-1.5 rounded-full bg-[#5b46e8] shrink-0" title="Active model inside" />
+                                                )}
+                                                <span className="px-1.5 py-[1px] rounded-md bg-black/[0.05] dark:bg-white/[0.08] text-[9.5px] font-mono text-[var(--ink-3)] dark:text-slate-400 shrink-0">
+                                                    {folder.models.length}
+                                                </span>
+                                            </button>
+                                            {isExpanded && (
+                                                <div className="pl-2 ml-2 border-l border-black/[0.07] dark:border-white/[0.09] flex flex-col gap-0.5 mb-0.5">
+                                                    {folder.models.map(renderModelRow)}
+                                                </div>
+                                            )}
+                                        </div>
                                     )
                                 }
 
@@ -3002,27 +3085,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                         </button>
                                                     )}
 
-                                                    {filteredCloud.length > 0 && (
+                                                    {cloudFolders.length > 0 && (
                                                         <div className="mt-1 flex flex-col gap-0.5">
                                                             <div className="px-2.5 pt-1.5 pb-1 flex items-center gap-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400">
                                                                 <Cloud size={10} />
                                                                 <span>Cloud Models · Zero Local RAM ({filteredCloud.length})</span>
                                                             </div>
-                                                            {filteredCloud.map(renderModelRow)}
+                                                            {cloudFolders.map(renderFolderGroup)}
                                                         </div>
                                                     )}
 
-                                                    {filteredLocal.length > 0 && (
+                                                    {localFolders.length > 0 && (
                                                         <div className="mt-1 flex flex-col gap-0.5">
                                                             <div className="px-2.5 pt-1.5 pb-1 flex items-center gap-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
                                                                 <Cpu size={10} />
                                                                 <span>Local Models · On Your PC ({filteredLocal.length})</span>
                                                             </div>
-                                                            {filteredLocal.map(renderModelRow)}
+                                                            {localFolders.map(renderFolderGroup)}
                                                         </div>
                                                     )}
 
-                                                    {!matchAuto && filteredCloud.length === 0 && filteredLocal.length === 0 && (
+                                                    {!matchAuto && cloudFolders.length === 0 && localFolders.length === 0 && (
                                                         <div className="px-3 py-6 text-center text-[11px] text-[var(--ink-3)]">
                                                             No matching models
                                                         </div>

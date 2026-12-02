@@ -350,3 +350,157 @@ export function pickFallbackSuggestion(
           pool[0]
     return preferred?.id
 }
+
+export interface ModelFolderGroup {
+    key: string
+    label: string
+    isCloud: boolean
+    models: ModelOption[]
+}
+
+const PROVIDER_FOLDER_METADATA: Record<string, { canonical: string; label: string; order: number }> = {
+    gemini: { canonical: 'gemini', label: 'Gemini', order: 1 },
+    google: { canonical: 'gemini', label: 'Gemini', order: 1 },
+    openai: { canonical: 'openai', label: 'OpenAI', order: 2 },
+    anthropic: { canonical: 'anthropic', label: 'Anthropic', order: 3 },
+    ollama_cloud: { canonical: 'ollama_cloud', label: 'Ollama Cloud', order: 4 },
+    deepseek: { canonical: 'deepseek', label: 'DeepSeek', order: 5 },
+    groq: { canonical: 'groq', label: 'Groq', order: 6 },
+    openrouter: { canonical: 'openrouter', label: 'OpenRouter', order: 7 },
+    huggingface_api: { canonical: 'huggingface_api', label: 'Hugging Face', order: 8 },
+    ollama: { canonical: 'ollama', label: 'Ollama (Local)', order: 10 },
+    lm_studio: { canonical: 'lm_studio', label: 'LM Studio', order: 11 },
+    local_custom: { canonical: 'local_custom', label: 'Local Server', order: 12 },
+    huggingface_local: { canonical: 'huggingface_local', label: 'Hugging Face Local', order: 13 },
+    llamacpp_local: { canonical: 'llamacpp_local', label: 'Local GGUF', order: 14 },
+}
+
+/**
+ * Resolve which provider folder a model belongs to in the model picker dropdown
+ * (e.g., all Gemini/Google AI models into `Gemini`, Ollama cloud tags into `Ollama Cloud`).
+ */
+export function resolveModelProviderFolder(m: ModelOption): {
+    key: string
+    label: string
+    isCloud: boolean
+    order: number
+} {
+    const isCloud = m.tag === 'cloud' || m.tag === 'cloud free'
+    const rawProvider = (m.provider || '').trim().toLowerCase()
+    const lowId = (m.id || '').trim().toLowerCase()
+
+    if (rawProvider === 'ollama' || (!rawProvider && /(:cloud|-cloud)$/i.test(lowId))) {
+        if (isCloud || /(:cloud|-cloud)$/i.test(lowId)) {
+            const meta = PROVIDER_FOLDER_METADATA.ollama_cloud
+            return { key: `cloud:${meta.canonical}`, label: meta.label, isCloud: true, order: meta.order }
+        }
+        const meta = PROVIDER_FOLDER_METADATA.ollama
+        return { key: `local:${meta.canonical}`, label: meta.label, isCloud: false, order: meta.order }
+    }
+
+    if (rawProvider && PROVIDER_FOLDER_METADATA[rawProvider]) {
+        const meta = PROVIDER_FOLDER_METADATA[rawProvider]
+        const resolvedIsCloud = meta.canonical === 'gemini' ? true : isCloud
+        return {
+            key: `${resolvedIsCloud ? 'cloud' : 'local'}:${meta.canonical}`,
+            label: meta.label,
+            isCloud: resolvedIsCloud,
+            order: meta.order,
+        }
+    }
+
+    if (rawProvider.startsWith('custom_')) {
+        const cap = (m.capacity || '').trim()
+        const label =
+            cap && !/^(cloud|cloud api|local|local server|offline pc)$/i.test(cap)
+                ? cap
+                : rawProvider
+                      .replace(/^custom_/, '')
+                      .replace(/[_-]+/g, ' ')
+                      .replace(/\b\w/g, (c) => c.toUpperCase()) || 'Custom Provider'
+        return {
+            key: `${isCloud ? 'cloud' : 'local'}:${rawProvider}`,
+            label,
+            isCloud,
+            order: 50,
+        }
+    }
+
+    if (!rawProvider) {
+        if (/^(google\/|gemini[\/:-]|gemma-|nano-banana)/i.test(lowId)) {
+            const meta = PROVIDER_FOLDER_METADATA.gemini
+            return { key: `cloud:${meta.canonical}`, label: meta.label, isCloud: true, order: meta.order }
+        }
+        if (/^(openai\/|gpt-|o[134](?:-|$))/i.test(lowId)) {
+            const meta = PROVIDER_FOLDER_METADATA.openai
+            return { key: `cloud:${meta.canonical}`, label: meta.label, isCloud: true, order: meta.order }
+        }
+        if (/^(anthropic\/|claude-)/i.test(lowId)) {
+            const meta = PROVIDER_FOLDER_METADATA.anthropic
+            return { key: `cloud:${meta.canonical}`, label: meta.label, isCloud: true, order: meta.order }
+        }
+        if (/^deepseek\//i.test(lowId)) {
+            const meta = PROVIDER_FOLDER_METADATA.deepseek
+            return { key: `cloud:${meta.canonical}`, label: meta.label, isCloud: true, order: meta.order }
+        }
+        if (/^groq\//i.test(lowId)) {
+            const meta = PROVIDER_FOLDER_METADATA.groq
+            return { key: `cloud:${meta.canonical}`, label: meta.label, isCloud: true, order: meta.order }
+        }
+        if (/^(lm_studio|local_custom)[/:]/i.test(lowId)) {
+            const meta = PROVIDER_FOLDER_METADATA.local_custom
+            return { key: `local:${meta.canonical}`, label: meta.label, isCloud: false, order: meta.order }
+        }
+    }
+
+    return {
+        key: `${isCloud ? 'cloud' : 'local'}:${rawProvider || 'other'}`,
+        label: isCloud ? (rawProvider ? rawProvider.toUpperCase() : 'Other Cloud') : 'Local Models',
+        isCloud,
+        order: 99,
+    }
+}
+
+/**
+ * Group models into ordered provider folders (preserving model order within each folder).
+ */
+export function groupModelsByProvider(models: ModelOption[]): ModelFolderGroup[] {
+    const map = new Map<string, ModelFolderGroup & { order: number }>()
+    for (const m of models) {
+        const info = resolveModelProviderFolder(m)
+        let bucket = map.get(info.key)
+        if (!bucket) {
+            bucket = { key: info.key, label: info.label, isCloud: info.isCloud, order: info.order, models: [] }
+            map.set(info.key, bucket)
+        }
+        bucket.models.push(m)
+    }
+    return Array.from(map.values())
+        .sort((a, b) => (a.order !== b.order ? a.order - b.order : a.label.localeCompare(b.label)))
+        .map(({ key, label, isCloud, models: grouped }) => ({ key, label, isCloud, models: grouped }))
+}
+
+/**
+ * Format dropdown row subtitle specs without duplicating capability badges
+ * (`Thinking`, `Vision`, `Tools`, or `Low RAM`) that already appear as pills below the title.
+ */
+export function formatModelRowBracketSpecs(opts: {
+    param?: string
+    isCloud: boolean
+    sizeGb?: number | null
+    rawId: string
+    capacity?: string
+    hasCapabilityPills: boolean
+}): string {
+    const specs: string[] = []
+    if (opts.param) specs.push(opts.param)
+    if (!opts.isCloud && typeof opts.sizeGb === 'number' && opts.sizeGb > 0) {
+        specs.push(`${opts.sizeGb.toFixed(1)}GB`)
+    }
+    if (specs.length === 0 && !opts.hasCapabilityPills) {
+        const text = `${opts.rawId} ${opts.capacity || ''}`
+        if (/mini|1\.5b|compact|light/i.test(text)) specs.push('Fast')
+        else if (/coder|code/i.test(opts.rawId)) specs.push('Code')
+    }
+    return specs.join(' · ')
+}

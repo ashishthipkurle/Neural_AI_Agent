@@ -15,7 +15,13 @@ import {
     RemoteProfilesStore,
 } from '../src/main/services/remoteWorkspace';
 import { createDefaultUnifiedLlmSettings } from '../src/renderer/src/lib/llmSettings';
-import { pickFallbackSuggestion, type ModelOption } from '../src/renderer/src/components/CodeEditor/codeAgentTypes';
+import {
+    pickFallbackSuggestion,
+    resolveModelProviderFolder,
+    groupModelsByProvider,
+    formatModelRowBracketSpecs,
+    type ModelOption,
+} from '../src/renderer/src/components/CodeEditor/codeAgentTypes';
 
 const DESKTOP_DIR = path.resolve(process.cwd());
 const ROOT_DIR = path.resolve(DESKTOP_DIR, '..');
@@ -170,4 +176,74 @@ test('Gemini 3.8 starter defaults, deprecation upgrade suggestion, overload fall
         encoding: 'utf-8',
     });
     assert.ok(cliVerify.includes('Inventory verification OK'));
+});
+
+test('Model picker categorizes models into provider folders and omits duplicate upper capability tags', () => {
+    const sampleModels: ModelOption[] = [
+        { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', tag: 'cloud', provider: 'gemini', vision: true, tools: true, thinking: true },
+        { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro', tag: 'cloud', provider: 'google', vision: true, tools: true, thinking: true },
+        { id: 'gemma-4-26b-a4b-it', name: 'gemma-4-26b-a4b-it', tag: 'cloud', provider: 'gemini', params: '26B' },
+        { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro', tag: 'cloud', provider: 'openrouter', vision: true, tools: true },
+        { id: 'qwen3-coder:480b-cloud', name: 'Qwen 3 Coder', tag: 'cloud', provider: 'ollama', params: '480B', tools: true, thinking: true },
+        { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4', tag: 'cloud', provider: 'anthropic', vision: true, tools: true, thinking: true },
+        { id: 'gpt-4o', name: 'GPT-4o', tag: 'cloud', provider: 'openai', vision: true, tools: true },
+        { id: 'my-model', name: 'Custom Gateway Model', tag: 'cloud', provider: 'custom_corp', capacity: 'Corp Gateway' },
+        { id: 'deepseek-coder:6.7b', name: 'DeepSeek Coder', tag: 'local', provider: 'ollama', params: '7B', sizeGb: 3.56, heavy: true },
+    ];
+
+    assert.equal(resolveModelProviderFolder(sampleModels[0]).label, 'Gemini');
+    assert.equal(resolveModelProviderFolder(sampleModels[1]).label, 'Gemini');
+    assert.equal(resolveModelProviderFolder(sampleModels[3]).label, 'OpenRouter');
+    assert.equal(resolveModelProviderFolder(sampleModels[4]).label, 'Ollama Cloud');
+    assert.equal(resolveModelProviderFolder(sampleModels[8]).label, 'Ollama (Local)');
+
+    const cloudGroups = groupModelsByProvider(sampleModels.filter((m) => m.tag === 'cloud'));
+    assert.deepEqual(
+        cloudGroups.map((g) => g.label),
+        ['Gemini', 'OpenAI', 'Anthropic', 'Ollama Cloud', 'OpenRouter', 'Corp Gateway']
+    );
+    assert.equal(cloudGroups[0].models.length, 3);
+
+    const localGroups = groupModelsByProvider(sampleModels.filter((m) => m.tag === 'local'));
+    assert.deepEqual(
+        localGroups.map((g) => g.label),
+        ['Ollama (Local)']
+    );
+
+    // Dropdown row upper bracket specs must omit Thinking / Vision / Tools / Low RAM since badges render below
+    assert.equal(
+        formatModelRowBracketSpecs({
+            isCloud: true,
+            rawId: 'gemini-3.8-flash',
+            hasCapabilityPills: true,
+        }),
+        ''
+    );
+    assert.equal(
+        formatModelRowBracketSpecs({
+            param: '480B',
+            isCloud: true,
+            rawId: 'qwen3-coder:480b-cloud',
+            hasCapabilityPills: true,
+        }),
+        '480B'
+    );
+    assert.equal(
+        formatModelRowBracketSpecs({
+            param: '7B',
+            isCloud: false,
+            sizeGb: 3.56,
+            rawId: 'deepseek-coder:6.7b',
+            hasCapabilityPills: true,
+        }),
+        '7B · 3.6GB'
+    );
+
+    const agentPanelSrc = fs.readFileSync(
+        path.join(DESKTOP_DIR, 'src', 'renderer', 'src', 'components', 'CodeEditor', 'AgentPanel.tsx'),
+        'utf-8'
+    );
+    assert.ok(agentPanelSrc.includes('meta.rowBracketSpecs'));
+    assert.ok(agentPanelSrc.includes('cloudFolders.map(renderFolderGroup)'));
+    assert.ok(agentPanelSrc.includes('localFolders.map(renderFolderGroup)'));
 });
