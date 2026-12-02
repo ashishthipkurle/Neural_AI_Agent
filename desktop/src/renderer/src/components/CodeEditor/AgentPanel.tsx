@@ -1733,7 +1733,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         const ctxFiles = entry.attachedFiles || []
                         const isCopied = copiedMsgId === entry.id
                         return (
-                            <div key={entry.id} className="group flex flex-col items-end gap-1.5">
+                            <div key={entry.id} className="group flex flex-col items-end gap-1.5 shrink-0 min-w-0 max-w-full">
                                 {(imgs.length > 0 || ctxFiles.length > 0) && (
                                     <div className="max-w-[90%] flex flex-wrap justify-end gap-1.5">
                                         {imgs.map((img) => (
@@ -1907,7 +1907,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             })
 
                         return (
-                            <div key={entry.id} className="flex flex-col gap-2.5 animate-in fade-in duration-150">
+                            <div key={entry.id} className="flex flex-col gap-2.5 animate-in fade-in duration-150 shrink-0 min-w-0 max-w-full">
                                 {/* Stage 1: Clean "Working" / "Thinking" State before Tasks Card arrives */}
                                 {isEarlyPhase && entry.isWorking && (
                                     <div className="flex flex-col gap-1.5">
@@ -2066,7 +2066,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                     const thoughtOpen = !!expandedThoughts[entry.id]
                                                     const thoughtCopyId = `${entry.id}-thought`
                                                     return (
-                                                        <div className="rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.025] overflow-hidden my-0.5">
+                                                        <div className="rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.025] shrink-0 overflow-hidden my-0.5">
                                                             <div className="flex items-center justify-between gap-2 px-2 py-1">
                                                                 <button
                                                                     type="button"
@@ -2142,7 +2142,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
                                 {/* Sleek Per-Turn Changed Files Pill */}
                                 {fileChanges.length > 0 && (
-                                    <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.10] bg-black/[0.02] dark:bg-white/[0.03] overflow-hidden">
+                                    <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.10] bg-black/[0.02] dark:bg-white/[0.03] shrink-0 overflow-hidden">
                                         <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11.5px]">
                                             <button
                                                 type="button"
@@ -2273,7 +2273,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     // Legacy step line
                     if (entry.role === 'step') {
                         return (
-                            <div key={entry.id} className="flex items-start gap-2 text-[11px] text-[var(--ink-3)] dark:text-slate-400 pl-1">
+                            <div key={entry.id} className="flex items-start gap-2 text-[11px] text-[var(--ink-3)] dark:text-slate-400 pl-1 shrink-0 min-w-0 max-w-full">
                                 <div className="w-1 h-1 rounded-full bg-[var(--ink-3)] mt-1.5 shrink-0" />
                                 <span>{entry.content}</span>
                             </div>
@@ -2285,7 +2285,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         return (
                             <div
                                 key={entry.id}
-                                className="p-3 rounded-xl border border-black/[0.08] dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] flex flex-col gap-2"
+                                className="p-3 rounded-xl border border-black/[0.08] dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] flex flex-col gap-2 shrink-0 min-w-0 max-w-full"
                             >
                                 <div className="flex items-center justify-between text-xs font-semibold text-[var(--ink)] dark:text-white">
                                     <span>Implementation Plan</span>
@@ -2330,7 +2330,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         return (
                             <div
                                 key={entry.id}
-                                className="px-3 py-2 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.05] flex items-center justify-between text-[11.5px]"
+                                className="px-3 py-2 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.05] flex items-center justify-between text-[11.5px] shrink-0 min-w-0 max-w-full"
                             >
                                 <div className="flex items-center gap-1.5 text-[#0f9d74] dark:text-emerald-400 font-medium">
                                     <CheckCircle2 size={13} />
@@ -2353,7 +2353,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         return (
                             <div
                                 key={entry.id}
-                                className="p-3 rounded-xl border border-rose-500/25 bg-rose-500/[0.04] flex flex-col gap-2 min-w-0 max-w-full overflow-hidden"
+                                className="p-3 rounded-xl border border-rose-500/25 bg-rose-500/[0.04] flex flex-col gap-2 shrink-0 min-w-0 max-w-full overflow-hidden"
                             >
                                 <div className="flex items-start justify-between gap-2 text-rose-600 dark:text-rose-400 min-w-0">
                                     <div className="flex items-start gap-2 min-w-0 flex-1">
@@ -2460,7 +2460,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
                     // Minimalist Assistant Message (initial greeting or prose)
                     return (
-                        <div key={entry.id} className="text-[12.5px] leading-[1.6] text-[var(--ink-2)] dark:text-slate-300">
+                        <div key={entry.id} className="text-[12.5px] leading-[1.6] text-[var(--ink-2)] dark:text-slate-300 shrink-0 min-w-0 max-w-full">
                             <MarkdownContent
                                 content={entry.content || ''}
                                 onOpenFile={onOpenFile}
