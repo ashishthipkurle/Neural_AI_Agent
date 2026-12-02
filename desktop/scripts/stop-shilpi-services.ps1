@@ -30,7 +30,7 @@ $portPids = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
     Where-Object { $_.LocalPort -in $ports } |
     Select-Object -ExpandProperty OwningProcess -Unique
 
-$commandPattern = 'agent\.api_server|agent\.acp_server|electron-vite|neural-ai-agent|My AI Agent\\desktop'
+$commandPattern = 'agent\.api_server|agent\.acp_server|electron-vite|neural-ai-agent|My AI Agent\\desktop|opencode\.exe|opencode-ai'
 $procPids = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and ($_.CommandLine -match $commandPattern) } |
     Select-Object -ExpandProperty ProcessId

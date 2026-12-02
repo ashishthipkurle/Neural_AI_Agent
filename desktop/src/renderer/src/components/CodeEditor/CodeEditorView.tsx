@@ -43,7 +43,7 @@ import { registerMonacoThemes, convertVsCodeThemeToMonaco, sanitizeExtensionThem
 import type { ThemeMode } from '../../theme/tokens';
 import type { AgentStatus, AgentEngineMode, AgentPlanningMode, ProviderSettingsConfig, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
 import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS, forkChatSession, pickFallbackSuggestion } from './codeAgentTypes';
-import { applyTaskUpdateTransition } from './turnProgressHelpers';
+import { applyTaskUpdateTransition, isCasualChatPrompt } from './turnProgressHelpers';
 import { computeRunTokenUsage } from '../../lib/tokenCostTracker';
 import {
     WORKBENCH_PREFS_EVENT,
@@ -8080,6 +8080,11 @@ USER REQUEST: ${originalMessage}`,
                 .slice(0, 20)
                 .map((p) => `[${p.severity.toUpperCase()}] ${p.filePath}:${p.startLineNumber} - ${p.message}`)
                 .join('\n');
+            const isCasualPrompt =
+                isCasualChatPrompt(promptText) &&
+                mentionTokens.length === 0 &&
+                !(options?.contextFiles && options.contextFiles.length > 0) &&
+                !(options?.images && options.images.length > 0);
             const hasActiveProblem = Boolean(
                 effectiveActiveFile && problems.some((p) => isSamePath(p.filePath, effectiveActiveFile))
             );
@@ -8087,7 +8092,9 @@ USER REQUEST: ${originalMessage}`,
                 promptText
             );
             const autoDiagnostics =
-                formattedProblems && (hasActiveProblem || promptAsksAboutError) ? formattedProblems : '';
+                !isCasualPrompt && formattedProblems && (hasActiveProblem || promptAsksAboutError)
+                    ? formattedProblems
+                    : '';
 
             const activeOpenContent = scopedFiles.find((f) => isSamePath(f.path, effectiveActiveFile))?.content;
             const skillSlashCommands = (contextSkills || [])
@@ -8238,7 +8245,8 @@ USER REQUEST: ${originalMessage}`,
                         instruction: finalInstruction,
                         modelName: chosenModel,
                         provider: matchedChosenModel?.provider,
-                        diagnostics: autoDiagnostics || formattedProblems || undefined,
+                        diagnostics: isCasualPrompt ? undefined : autoDiagnostics || formattedProblems || undefined,
+                        casualChat: isCasualPrompt,
                         chatSessionId: activeSessionId || undefined,
                         freshSession: historyForApi.length === 0,
                         workspaceRoot: rootPath || null,

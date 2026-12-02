@@ -67,6 +67,7 @@ export interface OpencodeRunPayload {
     autoApproveCommands?: boolean
     autoFallback?: boolean
     diagnostics?: string
+    casualChat?: boolean
     chatSessionId?: string
     freshSession?: boolean
     provider?: string
@@ -1635,6 +1636,10 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             })()
 
             const isTightTpm = isTightTpmProvider(modelRef?.providerID)
+            const isCasualTurn =
+                Boolean(payload.casualChat) &&
+                !(payload.contextFiles && payload.contextFiles.length > 0) &&
+                !(payload.diagnostics && payload.diagnostics.trim())
             const maxFileChars = isTightTpm ? 4_500 : 12_000
             const maxHistItems = isTightTpm ? 2 : 6
             const maxHistChars = isTightTpm ? 320 : 800
@@ -1642,11 +1647,11 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             const instructionHasProblems = /\[Active Editor \/ LSP Problems\]/i.test(payload.instruction || '')
 
             const contextLines: string[] = []
-            if (payload.activeFile) {
+            if (payload.activeFile && !isCasualTurn) {
                 const activeDisplay = scratchDir ? payload.activeFile.replace(/^unsaved\//i, '') : payload.activeFile
                 contextLines.push(`Active file in editor: ${activeDisplay}`)
             }
-            if (payload.diagnostics && payload.diagnostics.trim() && !instructionHasProblems) {
+            if (!isCasualTurn && payload.diagnostics && payload.diagnostics.trim() && !instructionHasProblems) {
                 const compactDiag = compactDiagnosticsForPrompt(
                     payload.diagnostics,
                     isTightTpm ? 12 : 24,
@@ -1665,7 +1670,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     contextLines.push(`--- ${cf.path} ---\n${snippet}`)
                 }
             }
-            if (payload.openFiles && payload.openFiles.length > 0) {
+            if (!isCasualTurn && payload.openFiles && payload.openFiles.length > 0) {
                 const dirtyFiles = payload.openFiles.filter(
                     (f) => f.isDirty && !seenContextPaths.has(normalizeSlashes(f.path).toLowerCase())
                 )
@@ -1714,11 +1719,13 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 }
             }
 
-            const ctxBundle = getContextEngine().buildPromptContext(payload.workspaceRoot, payload.activeFile)
-            if (ctxBundle.promptBlock) {
-                const trimmedBlock = isTightTpm ? ctxBundle.promptBlock.slice(0, 600).trim() : ctxBundle.promptBlock
-                if (trimmedBlock) {
-                    contextLines.unshift(trimmedBlock)
+            if (!isCasualTurn) {
+                const ctxBundle = getContextEngine().buildPromptContext(payload.workspaceRoot, payload.activeFile)
+                if (ctxBundle.promptBlock) {
+                    const trimmedBlock = isTightTpm ? ctxBundle.promptBlock.slice(0, 600).trim() : ctxBundle.promptBlock
+                    if (trimmedBlock) {
+                        contextLines.unshift(trimmedBlock)
+                    }
                 }
             }
 

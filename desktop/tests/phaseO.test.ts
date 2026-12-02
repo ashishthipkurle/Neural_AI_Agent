@@ -424,4 +424,21 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
         assert.equal(overrides.agent.title.disable, true);
         assert.equal(overrides.agent.compaction.disable, true);
     });
+
+    unitTest('isCasualChatPrompt prevents LSP diagnostics from hijacking greetings into fix tasks', async () => {
+        const { buildShilpi2DefaultTasks } = await import('../src/main/ipc/opencodeHelpers');
+        const { isCasualChatPrompt } = await import('../src/renderer/src/components/CodeEditor/turnProgressHelpers');
+
+        assert.equal(isCasualChatPrompt('hii'), true);
+        assert.equal(isCasualChatPrompt('Hello!'), true);
+        assert.equal(isCasualChatPrompt('solve the error'), false);
+        assert.equal(isCasualChatPrompt('fix calculator.js'), false);
+
+        const greetingWithDiag = buildShilpi2DefaultTasks(
+            'hii\n\n[Active Editor / LSP Problems]\n[ERROR] calculator.js:24 - syntax error',
+            'calculator.js'
+        );
+        assert.equal(greetingWithDiag[0].title, 'Inspect calculator.js & workspace context');
+        assert.equal(greetingWithDiag[1].title, 'Implement changes in calculator.js');
+    });
 }

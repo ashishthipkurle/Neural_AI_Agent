@@ -98,3 +98,12 @@ export function deriveInitialPhaseLabel(turn: Pick<TimelineEntry, 'isWorking' | 
     }
     return turn.currentActivity || 'Working'
 }
+
+export function isCasualChatPrompt(instruction: string): boolean {
+    const rawUserPart = String(instruction || '').split(/\[Active Editor \/ LSP Problems\]/i)[0] || ''
+    const trimmed = rawUserPart.trim()
+    if (!trimmed) return false
+    return /^(?:hi+|hii+|hiii+|hey+|hello+|yo|sup|namaste|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you|ty|ok(?:ay)?|how\s+are\s+you|who\s+are\s+you|what\s+can\s+you\s+do|help)[!?. ,]*$/i.test(
+        trimmed
+    )
+}

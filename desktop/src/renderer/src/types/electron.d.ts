@@ -151,6 +151,7 @@ export interface OpencodeAPI {
         autoApproveCommands?: boolean
         autoFallback?: boolean
         diagnostics?: string
+        casualChat?: boolean
         chatSessionId?: string
         freshSession?: boolean
         provider?: string

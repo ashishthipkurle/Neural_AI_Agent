@@ -71,8 +71,9 @@ export function resolveShilpi2SessionKey(
 
 export function buildShilpi2DefaultTasks(instruction: string, activeFile?: string | null): ShilpiTaskStep[] {
     const targetName = activeFile ? activeFile.split(/[\\/]/).pop() || activeFile : 'workspace context';
-    const low = (instruction || '').toLowerCase();
-    const isFix = /\b(error|fix|bug|solve|debug|issue|broken|syntax|repair)\b/.test(low);
+    const rawUserPart = (instruction || '').split(/\[Active Editor \/ LSP Problems\]/i)[0] || '';
+    const low = rawUserPart.toLowerCase();
+    const isFix = /\b(error|fix|bug|solve|debug|issue|broken|syntax|lint|repair)\b/.test(low);
 
     return [
         {
