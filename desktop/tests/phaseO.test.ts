@@ -8,6 +8,13 @@ import { HooksManager } from '../src/main/hooks/HooksManager';
 import { McpManager } from '../src/main/protocols/McpManager';
 import { MigrationImporter } from '../src/main/services/MigrationImporter';
 import {
+    advanceShilpi2Tasks,
+    buildShilpi2DefaultTasks,
+    detectReasoningLoop,
+    isOpencodeCompactionText,
+    resolveShilpi2SessionKey,
+} from '../src/main/ipc/opencodeHelpers';
+import {
     createShellIntegrationTracker,
     extractPassivePromptCwd,
     getShellIntegrationSetupSnippet,
@@ -218,4 +225,37 @@ test('MigrationImporter discovers keybindings & extensions from VS Code and Anti
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
+});
+
+test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops, isolate sessions, and seed Shilpi tasks', () => {
+    assert.equal(
+        isOpencodeCompactionText(
+            'We need to produce a summary based on conversation. Conversation only says that previous request exceeded provider size limit due to large media attachments.'
+        ),
+        true
+    );
+    assert.equal(isOpencodeCompactionText('Fixed missing closing brace in calculator.js.'), false);
+
+    // Repeating monologue >=3 times triggers loop guard cleanly
+    const repeated = 'Checking why calculator.js syntax fails around line 24 in getHandler. '.repeat(4);
+    assert.equal(detectReasoningLoop(repeated, false).looped, true);
+    assert.equal(detectReasoningLoop('Inspecting calculator.js around line 7.', true).looped, false);
+
+    // Session keys isolate provider/model and chat session ID
+    const kGemini = resolveShilpi2SessionKey('D:\\Proj', { providerID: 'google', modelID: 'gemini-3.8-flash' }, 'c1');
+    const kGroq = resolveShilpi2SessionKey('D:\\Proj', { providerID: 'groq', modelID: 'openai/gpt-oss-120b' }, 'c1');
+    assert.notEqual(kGemini, kGroq);
+
+    // Seeded task steps progress identically to Shilpi UI
+    const initial = buildShilpi2DefaultTasks('solve the error', 'calculator.js');
+    assert.equal(initial.length, 3);
+    assert.match(initial[0].title, /calculator\.js/i);
+    assert.equal(initial[0].status, 'in_progress');
+
+    const editing = advanceShilpi2Tasks(initial, 'editing');
+    assert.equal(editing[0].status, 'completed');
+    assert.equal(editing[1].status, 'in_progress');
+
+    const done = advanceShilpi2Tasks(editing, 'completed');
+    assert.ok(done.every((s) => s.status === 'completed'));
 });

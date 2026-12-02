@@ -211,6 +211,24 @@ function createWindow(): void {
         return { action: 'deny' }
     })
 
+    // Provide right-click Copy / Paste / Select All context menu cleanly in chat & inputs
+    mainWindow.webContents.on('context-menu', (_event, params) => {
+        const template: Electron.MenuItemConstructorOptions[] = []
+        if (params.selectionText && params.selectionText.trim().length > 0) {
+            template.push({ label: 'Copy', role: 'copy' })
+        }
+        if (params.isEditable) {
+            template.push(
+                { label: 'Cut', role: 'cut', enabled: params.editFlags.canCut },
+                { label: 'Paste', role: 'paste', enabled: params.editFlags.canPaste },
+            )
+        }
+        template.push({ label: 'Select All', role: 'selectAll' })
+        if (template.length > 0) {
+            Menu.buildFromTemplate(template).popup({ window: mainWindow ?? undefined })
+        }
+    })
+
     // Basic env check for dev
     if (process.env['ELECTRON_RENDERER_URL']) {
         mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])

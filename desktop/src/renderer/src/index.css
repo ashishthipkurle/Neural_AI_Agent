@@ -521,3 +521,21 @@ html[data-high-contrast-focus="true"] *:focus-visible {
   outline: 2px solid #7c5cff !important;
   outline-offset: 2px !important;
 }
+
+/* Chat panel text selection & copy support */
+.shilpi-chat-selectable,
+.shilpi-chat-selectable p,
+.shilpi-chat-selectable span,
+.shilpi-chat-selectable pre,
+.shilpi-chat-selectable code,
+.shilpi-chat-selectable strong,
+.shilpi-chat-selectable div {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.shilpi-chat-selectable button,
+.shilpi-chat-selectable button * {
+  user-select: none;
+  -webkit-user-select: none;
+}

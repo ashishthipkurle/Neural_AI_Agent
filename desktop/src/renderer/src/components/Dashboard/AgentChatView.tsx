@@ -190,7 +190,7 @@ export default function AgentChatView({ agentKey, onClose }: AgentChatViewProps)
                 )}
 
                 {/* Messages */}
-                <div ref={listRef} className="flex-1 overflow-y-auto p-6 space-y-4">
+                <div ref={listRef} className="flex-1 overflow-y-auto p-6 space-y-4 shilpi-chat-selectable select-text">
                     {messages.length === 0 && (
                         <div className="flex flex-col items-center justify-center h-full text-center opacity-40">
                             <div className={`w-16 h-16 rounded-2xl ${config.bgColor}/10 flex items-center justify-center mb-4 border ${config.borderColor}`}>

@@ -1235,7 +1235,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     void handleComposerDrop(e)
                 }
             }}
-            className="w-full h-full bg-[#fafbfe] dark:bg-[#141320] flex flex-col justify-between shrink-0 select-none overflow-hidden"
+            className="w-full h-full bg-[#fafbfe] dark:bg-[#141320] flex flex-col justify-between shrink-0 overflow-hidden"
         >
             {/* 1. Minimalist Header */}
             <div className="h-11 px-3 border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-1.5 shrink-0">
@@ -1676,7 +1676,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </div>
 
             {/* 3. Minimalist Antigravity Conversation Timeline */}
-            <div className="flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-4 font-['Geist'] text-xs min-h-0">
+            <div className="flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-4 font-['Geist'] text-xs min-h-0 shilpi-chat-selectable select-text cursor-auto">
                 {timeline.map((entry, idx) => {
                     // User Prompt Bubble + Image/File attachments + Copy / Redo controls
                     if (entry.role === 'user') {
@@ -1852,11 +1852,41 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
                                         {processOpen && (tools.length > 0 || entry.thoughtText) && (
                                             <div className="pl-2.5 ml-1.5 border-l border-black/[0.08] dark:border-white/[0.10] flex flex-col gap-1 py-0.5">
-                                                {entry.thoughtText && (
-                                                    <div className="px-2 py-1 text-[11px] text-[var(--ink-3)] dark:text-slate-400 leading-relaxed whitespace-pre-wrap">
-                                                        {entry.thoughtText}
-                                                    </div>
-                                                )}
+                                                {entry.thoughtText && (() => {
+                                                    const thoughtOpen = !!expandedThoughts[entry.id]
+                                                    const thoughtCopyId = `${entry.id}-thought`
+                                                    return (
+                                                        <div className="rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.025] overflow-hidden my-0.5">
+                                                            <div className="flex items-center justify-between gap-2 px-2 py-1">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setExpandedThoughts((p) => ({ ...p, [entry.id]: !thoughtOpen }))}
+                                                                    className="flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] dark:hover:text-white transition-colors min-w-0"
+                                                                >
+                                                                    {thoughtOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                                                                    <span>Thinking trace</span>
+                                                                    <span className="text-[10px] font-mono text-[var(--ink-3)] opacity-75">
+                                                                        ({entry.thoughtText.length.toLocaleString()} chars)
+                                                                    </span>
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => copyUserMessage(entry.thoughtText || '', thoughtCopyId)}
+                                                                    className="px-1.5 py-0.5 rounded hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-[10px] text-[var(--ink-3)] hover:text-[var(--ink)] dark:hover:text-white flex items-center gap-1 shrink-0"
+                                                                    title="Copy thinking trace"
+                                                                >
+                                                                    {copiedMsgId === thoughtCopyId ? <Check size={10} className="text-emerald-500" /> : <Copy size={10} />}
+                                                                    <span>{copiedMsgId === thoughtCopyId ? 'Copied' : 'Copy'}</span>
+                                                                </button>
+                                                            </div>
+                                                            {thoughtOpen && (
+                                                                <div className="px-2.5 pb-2 pt-1 border-t border-black/[0.05] dark:border-white/[0.06] text-[11px] text-[var(--ink-3)] dark:text-slate-400 leading-relaxed whitespace-pre-wrap max-h-48 overflow-y-auto select-text">
+                                                                    {entry.thoughtText}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    )
+                                                })()}
                                                 {tools.map((tool) => {
                                                     const detailOpen = !!expandedToolIds[tool.id]
                                                     const clickableDetail = !!tool.detail
@@ -1942,15 +1972,41 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 )}
 
                                 {/* Borderless Clean Summary Prose */}
-                                {(entry.summary || entry.content) && (
-                                    <div className="pt-0.5">
-                                        <MarkdownContent
-                                            content={entry.summary || entry.content || ''}
-                                            onOpenFile={onOpenFile}
-                                            onApplyCodeBlock={onApplyCodeBlock}
-                                        />
-                                    </div>
-                                )}
+                                {(entry.summary || entry.content) && (() => {
+                                    const replyText = entry.summary || entry.content || ''
+                                    const replyCopyId = `${entry.id}-reply`
+                                    return (
+                                        <div className="group/reply pt-0.5 flex flex-col gap-1">
+                                            <MarkdownContent
+                                                content={replyText}
+                                                onOpenFile={onOpenFile}
+                                                onApplyCodeBlock={onApplyCodeBlock}
+                                            />
+                                            {!entry.isWorking && (
+                                                <div className="flex items-center justify-end">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => copyUserMessage(replyText, replyCopyId)}
+                                                        className="px-1.5 py-0.5 rounded-md text-[10.5px] text-[var(--ink-3)] dark:text-slate-400 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] hover:text-[var(--ink)] dark:hover:text-white flex items-center gap-1 transition-colors"
+                                                        title="Copy response"
+                                                    >
+                                                        {copiedMsgId === replyCopyId ? (
+                                                            <>
+                                                                <Check size={10} className="text-emerald-600 dark:text-emerald-400" />
+                                                                <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
+                                                            </>
+                                                        ) : (
+                                                            <>
+                                                                <Copy size={10} />
+                                                                <span>Copy</span>
+                                                            </>
+                                                        )}
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )
+                                })()}
 
                                 {/* Sleek Per-Turn Changed Files Pill */}
                                 {fileChanges.length > 0 && (
@@ -2167,13 +2223,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                 key={entry.id}
                                 className="p-3 rounded-xl border border-rose-500/25 bg-rose-500/[0.04] flex flex-col gap-2"
                             >
-                                <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
-                                    <AlertCircle size={14} className="shrink-0" />
-                                    <span className="font-semibold text-xs text-[var(--ink)] dark:text-white">
-                                        {is410 ? 'Model retired' : err.title || 'Unable to complete'}
-                                    </span>
+                                <div className="flex items-center justify-between gap-2 text-rose-600 dark:text-rose-400">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                        <AlertCircle size={14} className="shrink-0" />
+                                        <span className="font-semibold text-xs text-[var(--ink)] dark:text-white">
+                                            {is410 ? 'Model retired' : err.title || 'Unable to complete'}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => copyUserMessage(err.message || err.title, `${entry.id}-err`)}
+                                        className="px-1.5 py-0.5 rounded hover:bg-rose-500/10 text-[10.5px] text-[var(--ink-3)] hover:text-[var(--ink)] dark:hover:text-white flex items-center gap-1 shrink-0"
+                                        title="Copy error message"
+                                    >
+                                        {copiedMsgId === `${entry.id}-err` ? <Check size={10} className="text-emerald-500" /> : <Copy size={10} />}
+                                        <span>{copiedMsgId === `${entry.id}-err` ? 'Copied' : 'Copy'}</span>
+                                    </button>
                                 </div>
-                                <p className="text-xs text-[var(--ink-2)] dark:text-slate-300 leading-relaxed">
+                                <p className="text-xs text-[var(--ink-2)] dark:text-slate-300 leading-relaxed select-text">
                                     {is410
                                         ? `Selected model was retired. Suggested replacement: ${err.suggestedModel || 'phi3:mini'}.`
                                         : err.message}

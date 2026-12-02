@@ -150,6 +150,9 @@ export interface OpencodeAPI {
         askBeforeEditing?: boolean
         autoApproveCommands?: boolean
         autoFallback?: boolean
+        diagnostics?: string
+        chatSessionId?: string
+        freshSession?: boolean
         provider?: string
         apiKey?: string
         baseUrl?: string

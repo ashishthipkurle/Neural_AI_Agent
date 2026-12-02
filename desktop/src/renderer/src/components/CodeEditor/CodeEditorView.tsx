@@ -7778,11 +7778,22 @@ USER REQUEST: ${originalMessage}`,
                 setEditorStage(ev.phase === 'editing' ? 'generating_patch' : 'planning');
                 updateTurn((t) => ({ ...t, currentActivity: ev.text || ev.message || t.currentActivity }));
             } else if (ev.type === 'thought') {
-                const thoughtChunk = ev.text || ev.content || '';
-                if (!thoughtChunk) return;
+                const thoughtChunk = String(ev.text || ev.content || '');
+                if (
+                    !thoughtChunk ||
+                    /we need to produce a (?:new )?(?:combined )?summary based on conversation|previous request exceeded.*size limit due to large media|conversation only contains.*\[User\]:|prior summary:\s*objective:/i.test(
+                        thoughtChunk
+                    )
+                ) {
+                    return;
+                }
                 updateTurn((t) => ({
                     ...t,
-                    thoughtText: t.thoughtText ? `${t.thoughtText}\n${thoughtChunk}` : thoughtChunk,
+                    thoughtText: ev.appendRaw
+                        ? `${t.thoughtText || ''}${thoughtChunk}`
+                        : t.thoughtText
+                        ? `${t.thoughtText}\n${thoughtChunk}`
+                        : thoughtChunk,
                     thinkingMs: (t.thinkingMs || 0) + (ev.duration_ms || 0),
                 }));
             } else if (ev.type === 'task_update' && Array.isArray(ev.tasks)) {
@@ -8025,10 +8036,22 @@ USER REQUEST: ${originalMessage}`,
                 }
             }
 
-            const formattedProblems = problems
+            const orderedProblems = [
+                ...problems.filter((p) => effectiveActiveFile && isSamePath(p.filePath, effectiveActiveFile)),
+                ...problems.filter((p) => !effectiveActiveFile || !isSamePath(p.filePath, effectiveActiveFile)),
+            ];
+            const formattedProblems = orderedProblems
                 .slice(0, 40)
                 .map((p) => `[${p.severity.toUpperCase()}] ${p.filePath}:${p.startLineNumber} - ${p.message}`)
                 .join('\n');
+            const hasActiveProblem = Boolean(
+                effectiveActiveFile && problems.some((p) => isSamePath(p.filePath, effectiveActiveFile))
+            );
+            const promptAsksAboutError = /\b(error|errors|fix|bug|solve|debug|issue|broken|syntax|lint|fail|failing|problem|problems|warning|warnings)\b/i.test(
+                promptText
+            );
+            const autoDiagnostics =
+                formattedProblems && (hasActiveProblem || promptAsksAboutError) ? formattedProblems : '';
 
             const activeOpenContent = scopedFiles.find((f) => isSamePath(f.path, effectiveActiveFile))?.content;
             const skillSlashCommands = (contextSkills || [])
@@ -8053,7 +8076,11 @@ USER REQUEST: ${originalMessage}`,
                 slashCommands: [...getAllSlashCommands(loadSavedPrompts()), ...skillSlashCommands],
                 symbolDetailsByName,
             });
-            const baseResolvedInstruction = resolvedComposer.resolvedPrompt || promptText;
+            const resolvedWithDiag =
+                autoDiagnostics && !mentionTokens.some((t) => t.kind === 'problems')
+                    ? `${resolvedComposer.resolvedPrompt || promptText}\n\n[Active Editor / LSP Problems]\n${autoDiagnostics}`
+                    : resolvedComposer.resolvedPrompt || promptText;
+            const baseResolvedInstruction = resolvedWithDiag;
             const finalInstruction = isPlanRun
                 ? `[PLANNING MODE ACTIVE — READ & PLAN ONLY]\n` +
                   `Inspect relevant workspace files first, make ZERO edits to disk, and run NO mutating commands.\n` +
@@ -8168,11 +8195,16 @@ USER REQUEST: ${originalMessage}`,
                     }
                 });
                 let ocResult: { ok: boolean; aborted?: boolean; fallbackToClassic?: boolean; error?: string } | undefined;
+                const matchedChosenModel = discoveredModels.find((m) => m.id === chosenModel);
                 try {
                     ocResult = await ocBridge.run({
                         runId: ocRunId,
                         instruction: finalInstruction,
                         modelName: chosenModel,
+                        provider: matchedChosenModel?.provider,
+                        diagnostics: autoDiagnostics || formattedProblems || undefined,
+                        chatSessionId: activeSessionId || undefined,
+                        freshSession: historyForApi.length === 0,
                         workspaceRoot: rootPath || null,
                         activeFile: effectiveActiveFile || null,
                         openFiles: scopedFiles.map((f) => ({

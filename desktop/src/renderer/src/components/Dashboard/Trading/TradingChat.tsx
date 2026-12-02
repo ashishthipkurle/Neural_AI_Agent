@@ -111,7 +111,7 @@ export default function TradingChat({ apiBase = 'http://localhost:8000' }: Tradi
   const quickQueries = ['What’s the bias?', 'Risk mode?', 'Confidence?', 'Summary'];
 
   return (
-    <div className="flex-1 flex flex-col glass-surface border border-[rgba(22,21,40,0.08)] rounded-[18px] shadow-glass overflow-hidden select-none min-h-[360px]">
+    <div className="flex-1 flex flex-col glass-surface border border-[rgba(22,21,40,0.08)] rounded-[18px] shadow-glass overflow-hidden min-h-[360px]">
       {/* Header */}
       <div className="p-3 border-b border-[rgba(22,21,40,0.06)] flex items-center gap-2">
         <Sparkles size={14} className="text-[#0369a1]" />
@@ -124,7 +124,7 @@ export default function TradingChat({ apiBase = 'http://localhost:8000' }: Tradi
       <div
         ref={chatContainerRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto custom-scrollbar p-3 flex flex-col gap-2.5 max-h-[220px]"
+        className="flex-1 overflow-y-auto custom-scrollbar p-3 flex flex-col gap-2.5 max-h-[220px] shilpi-chat-selectable select-text"
       >
         <AnimatePresence>
           {messages.map((msg) => (

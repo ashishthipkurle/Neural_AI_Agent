@@ -12,6 +12,14 @@ import { computeUnifiedDiffAndStats } from '../utils/diffUtils'
 import { getContextEngine, getMcpManager } from './protocolsAndContext.ipc'
 import { getHooksManager } from './automationAndPlugins.ipc'
 import { getSecretVault, getSecurityManager } from '../security/securityRefs'
+import {
+    advanceShilpi2Tasks,
+    buildShilpi2DefaultTasks,
+    detectReasoningLoop,
+    isOpencodeCompactionText,
+    resolveShilpi2SessionKey,
+    type ShilpiTaskStep,
+} from './opencodeHelpers'
 
 export interface CustomOpencodeProvider {
     id: string
@@ -53,6 +61,9 @@ export interface OpencodeRunPayload {
     askBeforeEditing?: boolean
     autoApproveCommands?: boolean
     autoFallback?: boolean
+    diagnostics?: string
+    chatSessionId?: string
+    freshSession?: boolean
     provider?: string
     apiKey?: string
     baseUrl?: string
@@ -229,11 +240,27 @@ function normalizeGeminiBaseUrlForAiSdk(rawUrl?: string): string | undefined {
 function buildActiveCloudModelsMap(
     modelIds: Array<string | undefined>
 ): NonNullable<NonNullable<Config['provider']>[string]['models']> {
-    const out: Record<string, { name: string; status: 'active'; tool_call: boolean }> = {}
+    const out: Record<
+        string,
+        {
+            name: string
+            status: 'active'
+            tool_call: boolean
+            reasoning?: boolean
+            limit: { context: number; output: number }
+        }
+    > = {}
     for (const rawId of modelIds) {
         const id = (rawId || '').trim()
         if (!id || out[id]) continue
-        out[id] = { name: id, status: 'active', tool_call: true }
+        const isReasoning = /(r1|reasoner|o1|o3|o4|qwq|gpt-oss|thinking|sonnet-4|opus-4|gemini-2\.5|gemini-3)/i.test(id)
+        out[id] = {
+            name: id,
+            status: 'active',
+            tool_call: true,
+            ...(isReasoning ? { reasoning: true } : {}),
+            limit: { context: 131_072, output: 16_384 },
+        }
     }
     return out
 }
@@ -488,14 +515,19 @@ function resolveModelRef(
         return { providerID: 'google', modelID: raw.slice('google/'.length) }
     }
 
-    const prefixMatch = raw.match(/^(anthropic|openai|deepseek|groq)[/:](.+)$/i)
-    if (prefixMatch) {
-        return { providerID: prefixMatch[1].toLowerCase(), modelID: prefixMatch[2] }
+    const explicitPrefixMatch = raw.match(/^(anthropic|openai|deepseek|groq):(.+)$/i)
+    if (explicitPrefixMatch) {
+        return { providerID: explicitPrefixMatch[1].toLowerCase(), modelID: explicitPrefixMatch[2] }
     }
 
     if (overrideProvider && overrideProvider !== 'auto') {
         const prov = overrideProvider.toLowerCase() === 'gemini' ? 'google' : overrideProvider.toLowerCase()
         return { providerID: prov, modelID: raw }
+    }
+
+    const slashPrefixMatch = raw.match(/^(anthropic|openai|deepseek|groq)\/(.+)$/i)
+    if (slashPrefixMatch) {
+        return { providerID: slashPrefixMatch[1].toLowerCase(), modelID: slashPrefixMatch[2] }
     }
 
     if (raw.startsWith('claude-')) return { providerID: 'anthropic', modelID: raw }
@@ -638,6 +670,9 @@ function buildOpencodeConfig(
             options: { apiKey: settings.groqKey.trim() },
             models: buildActiveCloudModelsMap([
                 'llama-3.3-70b-versatile',
+                'openai/gpt-oss-120b',
+                'openai/gpt-oss-20b',
+                'qwen/qwen3-32b',
                 'qwen-qwq-32b',
                 ...(modelsByProvider.groq || []),
                 reqIdFor('groq'),
@@ -682,6 +717,10 @@ function buildOpencodeConfig(
     const config: Config = {
         provider,
         mcp: Object.keys(mcpConfig).length > 0 ? mcpConfig : undefined,
+        compaction: {
+            auto: false,
+            prune: false,
+        },
         permission: {
             read: 'allow',
             glob: 'allow',
@@ -1013,9 +1052,19 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             )
         }
         if (currentSettings.groqKey.trim()) {
-            models.push(
-                { id: 'groq/llama-3.3-70b-versatile', name: 'Llama 3.3 70B (Groq)', tag: 'cloud', provider: 'groq' },
+            const { modelsByProvider } = readAgentLlmProviderMetadata()
+            const groqIds = Array.from(
+                new Set([
+                    'llama-3.3-70b-versatile',
+                    'openai/gpt-oss-120b',
+                    'openai/gpt-oss-20b',
+                    'qwen/qwen3-32b',
+                    ...(modelsByProvider.groq || []),
+                ])
             )
+            for (const gid of groqIds) {
+                models.push({ id: `groq/${gid}`, name: `${gid} (Groq)`, tag: 'cloud', provider: 'groq' })
+            }
         }
         if (currentSettings.huggingfaceKey?.trim()) {
             for (const id of parseCustomModelList(currentSettings.huggingfaceModels || '')) {
@@ -1136,13 +1185,18 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             }
         }
 
+        const wsKey = workspaceRoot || `scratch:${runId}`
+        const sessionKey = resolveShilpi2SessionKey(wsKey, modelRef, payload.chatSessionId)
+        let loopAbortReason: string | null = null
         try {
             emitEvent({ runId, type: 'status', phase: 'initializing', text: 'Starting Shilpi 2 engine...' })
             const { client: makeClient } = await ensureOpencodeServer(extraOllama, payload.workspaceRoot, modelRef)
             const client = makeClient(directory)
 
-            const wsKey = workspaceRoot || `scratch:${runId}`
-            let sessionID = sessionByWorkspace.get(wsKey)
+            if (payload.freshSession || !payload.history || payload.history.length === 0) {
+                sessionByWorkspace.delete(sessionKey)
+            }
+            let sessionID = sessionByWorkspace.get(sessionKey)
             if (!sessionID) {
                 const created = await client.session.create({
                     directory,
@@ -1152,17 +1206,23 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 if (!sessionID) {
                     throw new Error('Shilpi 2 failed to initialize a coding session.')
                 }
-                sessionByWorkspace.set(wsKey, sessionID)
+                sessionByWorkspace.set(sessionKey, sessionID)
             }
             runState.sessionID = sessionID
 
             const reasoningLengthByPart = new Map<string, number>()
             const toolStateByCallId = new Map<string, string>()
             const messageRoleById = new Map<string, string>()
+            const compactionMessageIds = new Set<string>()
             const textPartsById = new Map<string, { messageID: string; text: string }>()
             const touchedFiles = new Set<string>()
             let assistantMessageID: string | undefined
             let sessionErrorMessage: string | null = null
+            let accumulatedReasoning = ''
+            let hasProducedActionOrText = false
+            let modelControlsTodos = false
+            let defaultTasks: ShilpiTaskStep[] = buildShilpi2DefaultTasks(payload.instruction, payload.activeFile)
+            emitEvent({ runId, type: 'task_update', tasks: defaultTasks })
 
             const sub = await client.event.subscribe({ directory }, { signal: runState.abortController.signal })
             let sseActive = true
@@ -1301,6 +1361,21 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 await client.permission.reply({ requestID, directory, reply: 'once' }).catch(() => undefined)
             }
 
+            const handleReasoningDelta = (delta: string) => {
+                if (!delta) return
+                accumulatedReasoning += delta
+                const loopCheck = detectReasoningLoop(accumulatedReasoning, hasProducedActionOrText)
+                if (loopCheck.looped) {
+                    loopAbortReason = loopCheck.reason || 'Stopped repetitive Shilpi 2 reasoning loop.'
+                    sseActive = false
+                    sessionByWorkspace.delete(sessionKey)
+                    void client.session.abort({ sessionID: sessionID!, directory }).catch(() => undefined)
+                    runState.abortController.abort()
+                    return
+                }
+                emitEvent({ runId, type: 'thought', text: delta, appendRaw: true })
+            }
+
             const eventConsumer = (async () => {
                 try {
                     for await (const ev of sub.stream) {
@@ -1308,10 +1383,20 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                         const evSession = (ev as any)?.properties?.sessionID || (ev as any)?.properties?.part?.sessionID
                         if (evSession && evSession !== sessionID) continue
 
+                        if (ev.type === 'session.compacted' || String(ev.type || '').includes('compaction')) {
+                            sessionByWorkspace.delete(sessionKey)
+                            continue
+                        }
+
                         if (ev.type === 'message.updated') {
                             const info: any = ev.properties?.info
                             if (info?.id && info?.role) {
                                 messageRoleById.set(info.id, info.role)
+                                if (info.summary === true || info.agent === 'compaction' || info.mode === 'compaction') {
+                                    compactionMessageIds.add(info.id)
+                                    sessionByWorkspace.delete(sessionKey)
+                                    continue
+                                }
                                 if (info.role === 'user') {
                                     for (const [pid, pval] of textPartsById.entries()) {
                                         if (pval.messageID === info.id) textPartsById.delete(pid)
@@ -1329,15 +1414,22 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                             }
                         } else if (ev.type === 'message.part.delta') {
                             const props = ev.properties
+                            if (compactionMessageIds.has(props.messageID)) continue
                             const msgRole = messageRoleById.get(props.messageID)
                             if (msgRole === 'user') continue
                             if (props.field === 'reasoning' && props.delta) {
                                 const prev = reasoningLengthByPart.get(props.partID) || 0
                                 reasoningLengthByPart.set(props.partID, prev + props.delta.length)
-                                emitEvent({ runId, type: 'thought', text: props.delta })
+                                handleReasoningDelta(props.delta)
                             }
                         } else if (ev.type === 'message.part.updated') {
                             const part: Part = ev.properties.part
+                            if (part.type === 'compaction') {
+                                compactionMessageIds.add(part.messageID)
+                                sessionByWorkspace.delete(sessionKey)
+                                continue
+                            }
+                            if (compactionMessageIds.has(part.messageID)) continue
                             const msgRole = messageRoleById.get(part.messageID)
                             if (msgRole === 'user') continue
 
@@ -1346,18 +1438,30 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                 const fullText = part.text || ''
                                 const seen = reasoningLengthByPart.get(part.id) || 0
                                 if (fullText.length > seen) {
-                                    emitEvent({ runId, type: 'thought', text: fullText.slice(seen) })
+                                    const delta = fullText.slice(seen)
                                     reasoningLengthByPart.set(part.id, fullText.length)
+                                    handleReasoningDelta(delta)
                                 }
                             } else if (part.type === 'text') {
                                 if (msgRole !== 'assistant') continue
                                 assistantMessageID = part.messageID
                                 if (part.text) {
+                                    if (isOpencodeCompactionText(part.text)) {
+                                        compactionMessageIds.add(part.messageID)
+                                        sessionByWorkspace.delete(sessionKey)
+                                        loopAbortReason = 'Stopped internal compaction summary response.'
+                                        sseActive = false
+                                        void client.session.abort({ sessionID: sessionID!, directory }).catch(() => undefined)
+                                        runState.abortController.abort()
+                                        continue
+                                    }
+                                    hasProducedActionOrText = true
                                     textPartsById.set(part.id, { messageID: part.messageID, text: part.text })
-                                    emitEvent({ runId, type: 'status', phase: 'editing', text: 'Shilpi 2 generating response...' })
+                                    emitEvent({ runId, type: 'status', phase: 'editing', text: 'Shilpi 2 writing response...' })
                                 }
                             } else if (part.type === 'tool') {
                                 assistantMessageID = part.messageID
+                                hasProducedActionOrText = true
                                 const callId = part.callID
                                 const status = part.state.status
                                 const prevStatus = toolStateByCallId.get(callId)
@@ -1371,11 +1475,28 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                 if (status !== prevStatus) {
                                     toolStateByCallId.set(callId, status)
                                     if (status === 'pending' || status === 'running') {
-                                        if (['edit', 'write', 'apply_patch', 'multiedit', 'patch'].includes(lowerTool) && candPath) {
+                                        const isEditTool = ['edit', 'write', 'apply_patch', 'multiedit', 'patch'].includes(lowerTool)
+                                        const isVerifyTool = ['bash', 'shell', 'exec', 'terminal'].includes(lowerTool)
+                                        if (isEditTool && candPath) {
                                             const abs = path.isAbsolute(candPath) ? candPath : path.resolve(directory, candPath)
                                             snapshotFileIfMissing(preTurnSnapshots, abs)
                                             touchedFiles.add(path.resolve(abs))
                                         }
+                                        if (!modelControlsTodos) {
+                                            if (isEditTool) {
+                                                defaultTasks = advanceShilpi2Tasks(defaultTasks, 'editing')
+                                                emitEvent({ runId, type: 'task_update', tasks: defaultTasks })
+                                            } else if (isVerifyTool) {
+                                                defaultTasks = advanceShilpi2Tasks(defaultTasks, 'verifying')
+                                                emitEvent({ runId, type: 'task_update', tasks: defaultTasks })
+                                            }
+                                        }
+                                        emitEvent({
+                                            runId,
+                                            type: 'status',
+                                            phase: isEditTool ? 'editing' : 'reading',
+                                            text: `Shilpi 2: ${formatToolLabel(part.tool, input)}...`,
+                                        })
                                         emitEvent({
                                             runId,
                                             type: 'tool_start',
@@ -1385,6 +1506,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             target: candPath,
                                         })
                                         if (lowerTool === 'todowrite' && Array.isArray(input?.todos)) {
+                                            modelControlsTodos = true
                                             emitEvent({
                                                 runId,
                                                 type: 'task_update',
@@ -1476,6 +1598,9 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 const activeDisplay = scratchDir ? payload.activeFile.replace(/^unsaved\//i, '') : payload.activeFile
                 contextLines.push(`Active file in editor: ${activeDisplay}`)
             }
+            if (payload.diagnostics && payload.diagnostics.trim()) {
+                contextLines.push(`Active editor / LSP Problems:\n${payload.diagnostics.trim()}`)
+            }
             if (payload.contextFiles && payload.contextFiles.length > 0) {
                 contextLines.push('Referenced context files:')
                 for (const cf of payload.contextFiles) {
@@ -1489,6 +1614,22 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     for (const df of dirtyFiles) {
                         const targetPath = scratchDir ? df.path.replace(/^unsaved\//i, '') : df.path
                         contextLines.push(`--- ${targetPath} ---\n${df.content}`)
+                    }
+                }
+                if (payload.activeFile) {
+                    const activeOpen = payload.openFiles.find(
+                        (f) => f.path.toLowerCase() === payload.activeFile!.toLowerCase()
+                    )
+                    const alreadyAttached =
+                        activeOpen?.isDirty ||
+                        (payload.contextFiles || []).some(
+                            (cf) => cf.path.toLowerCase() === payload.activeFile!.toLowerCase()
+                        )
+                    if (activeOpen && !alreadyAttached && activeOpen.content) {
+                        const targetPath = scratchDir ? activeOpen.path.replace(/^unsaved\//i, '') : activeOpen.path
+                        contextLines.push(
+                            `Current contents of active file (${targetPath}):\n${activeOpen.content.slice(0, 12_000)}`
+                        )
                     }
                 }
             }
@@ -1577,14 +1718,15 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             const infoErrorObj: any = (promptRes.data?.info as any)?.error
             const promptErrObj: any = promptRes.error
             const resolvedError =
+                loopAbortReason ||
                 sessionErrorMessage ||
                 (promptErrObj ? (promptErrObj?.data?.message || promptErrObj?.message || promptErrObj?.name || 'Shilpi 2 prompt failed') : null) ||
                 (infoErrorObj ? (infoErrorObj?.data?.message || infoErrorObj?.message || infoErrorObj?.name || 'Shilpi 2 model call failed') : null)
 
             if (resolvedError) {
+                sessionByWorkspace.delete(sessionKey)
                 let errStr = String(resolvedError)
                 if (/unexpected server error|session.*not found|messagedecodeerror|unknown.?error/i.test(errStr)) {
-                    sessionByWorkspace.delete(wsKey)
                     if (!sessionErrorMessage && recentServerLogs.length > 0) {
                         const errLines = recentServerLogs.filter((l) => /ERROR|error=|failed|ModelNotFound/i.test(l)).slice(-3)
                         if (errLines.length > 0) {
@@ -1594,10 +1736,14 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 }
                 const shouldFallback = Boolean(
                     payload.autoFallback &&
-                    /does not support tools|tool.*not support|more system memory|insufficient memory|unexpected server error|unknown.?error|server error|model not found|provider.*error|not found|404|connect|refused|econn|enotfound|etimedout/i.test(errStr)
+                    (Boolean(loopAbortReason) ||
+                        /does not support tools|tool.*not support|more system memory|insufficient memory|unexpected server error|unknown.?error|server error|model not found|provider.*error|not found|404|connect|refused|econn|enotfound|etimedout/i.test(errStr))
                 )
                 if (shouldFallback) {
                     return { ok: false, fallbackToClassic: true, error: errStr }
+                }
+                if (!modelControlsTodos) {
+                    emitEvent({ runId, type: 'task_update', tasks: advanceShilpi2Tasks(defaultTasks, 'failed') })
                 }
                 emitEvent({
                     runId,
@@ -1699,7 +1845,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             const returnedParts = promptRes.data?.parts || []
             const finalTextChunks: string[] = []
             for (const p of returnedParts) {
-                if (p.type === 'text' && p.text) {
+                if (p.type === 'text' && p.text && !isOpencodeCompactionText(p.text)) {
                     finalTextChunks.push(p.text)
                 }
             }
@@ -1707,6 +1853,10 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 finalTextChunks.join('\n').trim() ||
                 Array.from(textPartsById.values()).map((v) => v.text).join('\n').trim() ||
                 (changedFileRecords.length > 0 ? 'Completed changes.' : 'Done.')
+
+            if (!modelControlsTodos) {
+                defaultTasks = advanceShilpi2Tasks(defaultTasks, 'completed')
+            }
 
             void getHooksManager().runEvent({
                 event: 'OnStop',
@@ -1720,6 +1870,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 runId,
                 type: 'final',
                 summary: responseText,
+                ...(!modelControlsTodos ? { tasks: defaultTasks } : {}),
                 files_changed: changedFileRecords,
                 total_added: changedFileRecords.reduce((a, b) => a + b.added, 0),
                 total_removed: changedFileRecords.reduce((a, b) => a + b.removed, 0),
@@ -1731,11 +1882,15 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
 
             return { ok: true }
         } catch (err: any) {
-            if (runState.cancelled) {
+            sessionByWorkspace.delete(sessionKey)
+            if (runState.cancelled && !loopAbortReason) {
                 emitEvent({ runId, type: 'aborted', text: 'Stopped by user.' })
                 return { ok: false, aborted: true }
             }
-            const message = err?.message || String(err)
+            const message = loopAbortReason || err?.message || String(err)
+            if (loopAbortReason && payload.autoFallback) {
+                return { ok: false, fallbackToClassic: true, error: message }
+            }
             void getHooksManager().runEvent({
                 event: 'OnError',
                 tool: 'opencode_run',
