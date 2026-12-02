@@ -68,6 +68,14 @@
     "build": {
         "appId": "com.neural-ai-agent.app",
         "productName": "Neural AI Agent",
+        "protocols": [
+            {
+                "name": "Shilpi URI",
+                "schemes": [
+                    "shilpi"
+                ]
+            }
+        ],
         "win": {
             "target": [
                 "nsis"

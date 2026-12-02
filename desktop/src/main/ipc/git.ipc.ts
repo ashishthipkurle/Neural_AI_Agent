@@ -199,6 +199,38 @@ export function parseGitStatus(output: string): Omit<GitStatusResult, 'isRepo'> 
     }
 }
 
+/** Pure helper: convert SSH or HTTPS git remote URL into a web PR/compare URL. */
+export function buildPullRequestCompareUrl(
+    remoteUrl: string,
+    branch: string,
+    baseBranch = 'main'
+): string | null {
+    const raw = (remoteUrl || '').trim().replace(/\.git$/i, '')
+    if (!raw || !branch) return null
+
+    let webBase: string | null = null
+    const scpMatch = raw.match(/^git@([^:]+):(.+)$/i)
+    if (scpMatch) {
+        webBase = `https://${scpMatch[1]}/${scpMatch[2]}`
+    } else if (/^ssh:\/\/git@([^/]+)\/(.+)$/i.test(raw)) {
+        const m = raw.match(/^ssh:\/\/git@([^/]+)\/(.+)$/i)!
+        webBase = `https://${m[1]}/${m[2]}`
+    } else if (/^https?:\/\//i.test(raw)) {
+        webBase = raw.replace(/^(https?:\/\/)[^@]+@/i, '$1')
+    }
+    if (!webBase) return null
+
+    const encBase = encodeURIComponent(baseBranch || 'main')
+    const encHead = encodeURIComponent(branch)
+    if (/gitlab/i.test(webBase)) {
+        return `${webBase}/-/merge_requests/new?merge_request%5Bsource_branch%5D=${encHead}&merge_request%5Btarget_branch%5D=${encBase}`
+    }
+    if (/bitbucket/i.test(webBase)) {
+        return `${webBase}/pull-requests/new?source=${encHead}&dest=${encBase}`
+    }
+    return `${webBase}/compare/${encBase}...${encHead}?expand=1`
+}
+
 /**
  * Execute git command with argument array safely
  */
@@ -719,6 +751,104 @@ export function registerGitHandlers(ipcMain: IpcMain): void {
             return {
                 success: rmRes.exitCode === 0,
                 error: rmRes.exitCode === 0 ? undefined : rmRes.stderr || rmRes.stdout,
+            }
+        }
+    )
+
+    // Create Pull Request from branch / worktree via gh CLI or fallback compare URL
+    ipcMain.handle(
+        'git:createPullRequest',
+        async (
+            _,
+            params: {
+                rootPath: string
+                worktreePath?: string
+                branch: string
+                baseBranch?: string
+                title?: string
+                body?: string
+                pushBranch?: boolean
+            }
+        ) => {
+            const { rootPath, worktreePath, branch, title, body, pushBranch = true } = params || {}
+            if (!rootPath || !branch) {
+                return { success: false, error: 'rootPath and branch are required' }
+            }
+            const repoDir = worktreePath && fs.existsSync(worktreePath) ? worktreePath : rootPath
+
+            if (worktreePath && fs.existsSync(worktreePath)) {
+                const st = await runGit(worktreePath, ['status', '--porcelain'])
+                if (st.stdout.trim()) {
+                    await runGit(worktreePath, ['add', '-A'])
+                    await runGit(worktreePath, [
+                        'commit',
+                        '-m',
+                        title || `Shilpi worktree changes (${branch})`,
+                    ])
+                }
+            }
+
+            let baseBranch = (params.baseBranch || '').trim()
+            if (!baseBranch) {
+                const headRef = await runGit(rootPath, ['rev-parse', '--abbrev-ref', 'HEAD'])
+                baseBranch = headRef.exitCode === 0 && headRef.stdout.trim() && headRef.stdout.trim() !== branch
+                    ? headRef.stdout.trim()
+                    : 'main'
+            }
+
+            const remoteRes = await runGit(rootPath, ['remote', 'get-url', 'origin'])
+            const remoteUrl = remoteRes.exitCode === 0 ? remoteRes.stdout.trim() : ''
+
+            if (pushBranch && remoteUrl) {
+                await runGit(repoDir, ['push', '-u', 'origin', branch])
+            }
+
+            const ghResult = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+                execFile(
+                    'gh',
+                    [
+                        'pr',
+                        'create',
+                        '--title',
+                        title || `Shilpi: ${branch}`,
+                        '--body',
+                        body || `Automated changes from Shilpi parallel agent on branch \`${branch}\`.`,
+                        '--base',
+                        baseBranch,
+                        '--head',
+                        branch,
+                    ],
+                    { cwd: rootPath, windowsHide: true, timeout: 15000 },
+                    (err, stdout, stderr) => {
+                        const code = err ? (typeof (err as any).code === 'number' ? (err as any).code : 1) : 0
+                        resolve({ exitCode: code, stdout: stdout || '', stderr: stderr || '' })
+                    }
+                )
+            })
+
+            if (ghResult.exitCode === 0) {
+                const urlMatch = ghResult.stdout.match(/https?:\/\/\S+/)
+                return {
+                    success: true,
+                    method: 'gh_cli',
+                    url: urlMatch ? urlMatch[0] : ghResult.stdout.trim(),
+                    message: 'Pull request created via GitHub CLI.',
+                }
+            }
+
+            const compareUrl = buildPullRequestCompareUrl(remoteUrl, branch, baseBranch)
+            if (compareUrl) {
+                return {
+                    success: true,
+                    method: 'compare_url',
+                    url: compareUrl,
+                    message: `Compare PR link ready for ${branch} -> ${baseBranch}.`,
+                }
+            }
+
+            return {
+                success: false,
+                error: ghResult.stderr.trim() || 'No git origin remote configured to open a pull request.',
             }
         }
     )

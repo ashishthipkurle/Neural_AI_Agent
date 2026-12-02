@@ -116,6 +116,15 @@ const gitAPI = {
         ipcRenderer.invoke('git:worktreeMerge', params),
     worktreeRemove: (params: { rootPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }) =>
         ipcRenderer.invoke('git:worktreeRemove', params),
+    createPullRequest: (params: {
+        rootPath: string
+        worktreePath?: string
+        branch: string
+        baseBranch?: string
+        title?: string
+        body?: string
+        pushBranch?: boolean
+    }) => ipcRenderer.invoke('git:createPullRequest', params),
 }
 
 // Agent API
@@ -199,7 +208,21 @@ const systemAPI = {
     openApp: (appName: string): Promise<{ approved: boolean }> =>
         ipcRenderer.invoke('system:openApp', appName),
     openUrl: (url: string): Promise<void> =>
-        ipcRenderer.invoke('system:openUrl', url)
+        ipcRenderer.invoke('system:openUrl', url),
+    notify: (params: { title?: string; body?: string; focusOnClick?: boolean }): Promise<{ shown: boolean }> =>
+        ipcRenderer.invoke('system:notify', params),
+    getPerfMetrics: () => ipcRenderer.invoke('system:getPerfMetrics'),
+    getUpdateStatus: () => ipcRenderer.invoke('system:getUpdateStatus'),
+    setUpdateChannel: (channel: 'stable' | 'beta' | 'nightly') =>
+        ipcRenderer.invoke('system:setUpdateChannel', channel),
+    checkForUpdates: (params?: { feedUrl?: string; entries?: any[] }) =>
+        ipcRenderer.invoke('system:checkForUpdates', params),
+    consumePendingDeepLink: () => ipcRenderer.invoke('system:consumePendingDeepLink'),
+    onDeepLink: (cb: (action: any) => void): (() => void) => {
+        const handler = (_: any, action: any) => cb(action)
+        ipcRenderer.on('system:deepLink', handler)
+        return () => ipcRenderer.removeListener('system:deepLink', handler)
+    },
 }
 
 // OpenCode Dual-Engine Coding Agent API

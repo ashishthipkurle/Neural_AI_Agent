@@ -180,6 +180,13 @@ export interface TimelineEntry {
     filesChanged?: string[]
     planArtifactId?: string
     artifactIds?: string[]
+    tokenUsage?: {
+        inputTokens: number
+        outputTokens: number
+        totalTokens: number
+        estimatedCostUsd: number
+        estimated: boolean
+    }
 }
 
 export interface PendingCommandApproval {

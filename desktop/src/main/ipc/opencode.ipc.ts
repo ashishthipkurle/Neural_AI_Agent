@@ -1715,6 +1715,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 sessionId: sessionID || runId,
             })
 
+            const msgInfo: any = promptRes.data?.info || {}
             emitEvent({
                 runId,
                 type: 'final',
@@ -1724,6 +1725,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 total_removed: changedFileRecords.reduce((a, b) => a + b.removed, 0),
                 model_used: modelRef ? `shilpi2:${modelRef.providerID}/${modelRef.modelID}` : 'shilpi2:auto',
                 ask_before_editing: Boolean(payload.askBeforeEditing),
+                usage: msgInfo.tokens && typeof msgInfo.tokens === 'object' ? msgInfo.tokens : undefined,
+                cost: typeof msgInfo.cost === 'number' ? msgInfo.cost : undefined,
             })
 
             return { ok: true }

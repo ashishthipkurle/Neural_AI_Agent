@@ -1,8 +1,33 @@
-import { IpcMain, dialog, shell, BrowserWindow } from 'electron'
+import { IpcMain, dialog, shell, BrowserWindow, Notification, app } from 'electron'
 import { exec } from 'child_process'
 import { promisify } from 'util'
+import {
+    AutoUpdateManager,
+    evaluatePerfBudget,
+    type DeepLinkAction,
+    type UpdateChannel,
+    type UpdateManifestEntry,
+} from '../services/deepLinkAndUpdates'
 
 const execAsync = promisify(exec)
+const MODULE_START_MS = Date.now()
+let updateManagerSingleton: AutoUpdateManager | null = null
+
+function getUpdateManager(): AutoUpdateManager {
+    if (!updateManagerSingleton) {
+        let ver = '1.0.0'
+        try {
+            ver = app.getVersion() || '1.0.0'
+        } catch {}
+        updateManagerSingleton = new AutoUpdateManager(undefined, ver)
+    }
+    return updateManagerSingleton
+}
+
+export interface SystemHandlerOptions {
+    getStartupMs?: () => number
+    consumeDeepLink?: () => DeepLinkAction | null
+}
 
 const BLOCKED_PATTERNS = [
     /rm\s+-rf\s+[\/\\]/i,
@@ -14,7 +39,11 @@ function isBlocked(command: string): boolean {
     return BLOCKED_PATTERNS.some(pattern => pattern.test(command))
 }
 
-export function registerSystemHandlers(ipcMain: IpcMain, mainWindow: BrowserWindow | null): void {
+export function registerSystemHandlers(
+    ipcMain: IpcMain,
+    mainWindow: BrowserWindow | null,
+    options?: SystemHandlerOptions
+): void {
     ipcMain.removeHandler('system:runCommand')
     ipcMain.handle('system:runCommand', async (_, command: string) => {
         if (!command || typeof command !== 'string') {
@@ -115,5 +144,68 @@ export function registerSystemHandlers(ipcMain: IpcMain, mainWindow: BrowserWind
             isMaximized: !!win?.isMaximized(),
             isFullScreen: !!win?.isFullScreen()
         }
+    })
+
+    // Phase N: OS Desktop Notifications, Deep Links, Performance Budget & Staged Auto-Updates
+    ipcMain.removeHandler('system:notify')
+    ipcMain.handle(
+        'system:notify',
+        (_, params: { title?: string; body?: string; focusOnClick?: boolean }) => {
+            const title = String(params?.title || 'Shilpi IDE').slice(0, 120)
+            const body = String(params?.body || '').slice(0, 320)
+            try {
+                if (Notification.isSupported()) {
+                    const n = new Notification({ title, body, silent: false })
+                    if (params?.focusOnClick !== false) {
+                        n.on('click', () => {
+                            if (mainWindow && !mainWindow.isDestroyed()) {
+                                if (mainWindow.isMinimized()) mainWindow.restore()
+                                mainWindow.show()
+                                mainWindow.focus()
+                            }
+                        })
+                    }
+                    n.show()
+                    return { shown: true }
+                }
+            } catch {
+                // ignore headless notification errors
+            }
+            return { shown: false }
+        }
+    )
+
+    ipcMain.removeHandler('system:getPerfMetrics')
+    ipcMain.handle('system:getPerfMetrics', () => {
+        const startupMs = options?.getStartupMs
+            ? options.getStartupMs()
+            : Math.max(1, Date.now() - MODULE_START_MS)
+        return evaluatePerfBudget({ startupMs })
+    })
+
+    ipcMain.removeHandler('system:getUpdateStatus')
+    ipcMain.handle('system:getUpdateStatus', () => {
+        return getUpdateManager().getStatus()
+    })
+
+    ipcMain.removeHandler('system:setUpdateChannel')
+    ipcMain.handle('system:setUpdateChannel', (_, channel: UpdateChannel) => {
+        if (channel !== 'stable' && channel !== 'beta' && channel !== 'nightly') {
+            return { ok: false, channel: getUpdateManager().getStatus().channel }
+        }
+        return getUpdateManager().setChannel(channel)
+    })
+
+    ipcMain.removeHandler('system:checkForUpdates')
+    ipcMain.handle(
+        'system:checkForUpdates',
+        async (_, params?: { feedUrl?: string; entries?: UpdateManifestEntry[] }) => {
+            return getUpdateManager().checkForUpdates(params)
+        }
+    )
+
+    ipcMain.removeHandler('system:consumePendingDeepLink')
+    ipcMain.handle('system:consumePendingDeepLink', () => {
+        return options?.consumeDeepLink ? options.consumeDeepLink() : null
     })
 }

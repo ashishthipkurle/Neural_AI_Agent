@@ -9,6 +9,8 @@ import {
     RefreshCw,
     Sparkles,
     Terminal,
+    Activity,
+    Download,
 } from 'lucide-react';
 import type {
     MigrationScope,
@@ -53,6 +55,22 @@ export const MigrateTab: React.FC<MigrateTabProps> = ({ workspaceRoot, inputCls,
     const [scopeOverride, setScopeOverride] = useState<'auto' | MigrationScope>('auto');
     const [lastApply, setLastApply] = useState<MigrationApplyResult | null>(null);
     const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+    const [updateStatus, setUpdateStatus] = useState<{
+        currentVersion: string;
+        channel: 'stable' | 'beta' | 'nightly';
+        rolloutBucket: number;
+        lastCheck: any;
+    } | null>(null);
+    const [checkingUpdate, setCheckingUpdate] = useState(false);
+    const [perfMetrics, setPerfMetrics] = useState<{
+        startupMs: number;
+        startupBudgetMs: number;
+        startupWithinBudget: boolean;
+        rssMb: number;
+        heapUsedMb: number;
+        memoryBudgetMb: number;
+        memoryWithinBudget: boolean;
+    } | null>(null);
 
     const flash = (ok: boolean, text: string) => {
         setNotice({ ok, text });
@@ -77,9 +95,25 @@ export const MigrateTab: React.FC<MigrateTabProps> = ({ workspaceRoot, inputCls,
         }
     }, [workspaceRoot]);
 
+    const loadSystemDiagnostics = useCallback(async () => {
+        const sysApi = (window.electronAPI || window.api)?.system;
+        if (!sysApi) return;
+        try {
+            const [upd, perf] = await Promise.all([
+                sysApi.getUpdateStatus ? sysApi.getUpdateStatus() : Promise.resolve(null),
+                sysApi.getPerfMetrics ? sysApi.getPerfMetrics() : Promise.resolve(null),
+            ]);
+            if (upd) setUpdateStatus(upd);
+            if (perf) setPerfMetrics(perf);
+        } catch {
+            // non-fatal diagnostics error
+        }
+    }, []);
+
     useEffect(() => {
         void runScan();
-    }, [runScan]);
+        void loadSystemDiagnostics();
+    }, [runScan, loadSystemDiagnostics]);
 
     const filteredItems = useMemo(() => {
         const all = scanResult?.items || [];
@@ -329,6 +363,109 @@ export const MigrateTab: React.FC<MigrateTabProps> = ({ workspaceRoot, inputCls,
                             </div>
                         </div>
                     ))}
+                </div>
+            </div>
+
+            {/* Auto-Update Channel, Rollout & Runtime Perf Budget */}
+            <div className="rounded-xl border border-[rgba(22,21,40,0.08)] dark:border-[rgba(255,255,255,0.08)] bg-[#f7f7fc] dark:bg-[#1e1d30] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 font-semibold text-[13px]">
+                        <Activity size={14} className="text-[#7c5cff]" />
+                        <span>Updates (Staged Rollout), URI Protocol &amp; Perf Budget</span>
+                    </div>
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white dark:bg-[#151422] border border-[rgba(22,21,40,0.08)] dark:border-white/10">
+                        shilpi://open | shilpi://agent
+                    </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                    <div className="rounded-lg bg-white dark:bg-[#151422] border border-[rgba(22,21,40,0.08)] dark:border-white/10 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold">Release Channel</span>
+                            <span className="font-mono text-[10px] text-[#6d6b80]">
+                                v{updateStatus?.currentVersion || '1.0.0'} · bucket #{updateStatus?.rolloutBucket ?? 0}
+                            </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                            {(['stable', 'beta', 'nightly'] as const).map((ch) => (
+                                <button
+                                    key={ch}
+                                    type="button"
+                                    onClick={async () => {
+                                        const sysApi = (window.electronAPI || window.api)?.system;
+                                        if (!sysApi?.setUpdateChannel) return;
+                                        await sysApi.setUpdateChannel(ch);
+                                        await loadSystemDiagnostics();
+                                    }}
+                                    className={`px-2 py-1 rounded-md border text-[10.5px] font-mono capitalize ${
+                                        (updateStatus?.channel || 'stable') === ch
+                                            ? 'border-[#7c5cff] bg-[#7c5cff]/10 text-[#5838d6] dark:text-[#a78bfa] font-semibold'
+                                            : 'border-[rgba(22,21,40,0.1)] dark:border-white/10 text-[#6d6b80]'
+                                    }`}
+                                >
+                                    {ch}
+                                </button>
+                            ))}
+                            <button
+                                type="button"
+                                disabled={checkingUpdate}
+                                onClick={async () => {
+                                    const sysApi = (window.electronAPI || window.api)?.system;
+                                    if (!sysApi?.checkForUpdates) return;
+                                    setCheckingUpdate(true);
+                                    try {
+                                        await sysApi.checkForUpdates();
+                                        await loadSystemDiagnostics();
+                                    } finally {
+                                        setCheckingUpdate(false);
+                                    }
+                                }}
+                                className="ml-auto px-2.5 py-1 rounded-md bg-[#5838d6] hover:bg-[#492bb8] text-white text-[10.5px] font-medium flex items-center gap-1 disabled:opacity-50"
+                            >
+                                <Download size={10} />
+                                <span>{checkingUpdate ? 'Checking...' : 'Check'}</span>
+                            </button>
+                        </div>
+                        {updateStatus?.lastCheck && (
+                            <div className="text-[10px] font-mono text-[#6d6b80] dark:text-[#9a97b0]">
+                                {updateStatus.lastCheck.updateAvailable
+                                    ? `Update v${updateStatus.lastCheck.latestVersion} ready (${updateStatus.lastCheck.rolloutPercent}% rollout)`
+                                    : `Up to date on ${updateStatus.channel} (${updateStatus.lastCheck.feedSource})`}
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="rounded-lg bg-white dark:bg-[#151422] border border-[rgba(22,21,40,0.08)] dark:border-white/10 p-3 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold">Startup &amp; Memory Budget</span>
+                            <button
+                                type="button"
+                                onClick={() => void loadSystemDiagnostics()}
+                                className="text-[10px] text-[#5838d6] dark:text-[#a78bfa] hover:underline flex items-center gap-1"
+                            >
+                                <RefreshCw size={10} />
+                                <span>Sample</span>
+                            </button>
+                        </div>
+                        {perfMetrics ? (
+                            <div className="space-y-1 font-mono text-[10.5px]">
+                                <div className="flex justify-between">
+                                    <span className="text-[#6d6b80]">Main Startup:</span>
+                                    <span className={perfMetrics.startupWithinBudget ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'}>
+                                        {perfMetrics.startupMs}ms / {perfMetrics.startupBudgetMs}ms
+                                    </span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span className="text-[#6d6b80]">Main Process RSS:</span>
+                                    <span className={perfMetrics.memoryWithinBudget ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'}>
+                                        {perfMetrics.rssMb}MB / {perfMetrics.memoryBudgetMb}MB (heap {perfMetrics.heapUsedMb}MB)
+                                    </span>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="text-[10.5px] text-[#6d6b80]">Perf telemetry available in Electron runtime.</div>
+                        )}
+                    </div>
                 </div>
             </div>
         </div>

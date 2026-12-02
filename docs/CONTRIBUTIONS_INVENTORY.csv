@@ -1,0 +1,14 @@
+source,kind,id,label,detail,source_file
+shilpi.builtin,debuggers,node,Node.js Inspector DAP,"javascript,typescript",desktop/src/main/dap/DapManager.ts
+shilpi.builtin,debuggers,python,Python debugpy DAP,python,desktop/src/main/dap/DapManager.ts
+shilpi.builtin,themes,NEURAL_DARK_MONACO_THEME,NEURAL DARK,base:vs-dark,desktop/src/renderer/src/theme/monacoThemes.ts
+shilpi.builtin,themes,NEURAL_LIGHT_MONACO_THEME,NEURAL LIGHT,base:vs,desktop/src/renderer/src/theme/monacoThemes.ts
+shilpi.shilpi-acp,commands,shilpiAcp.ask,Ask Agent,Shilpi,extensions/vscode-shilpi-acp/package.json
+shilpi.shilpi-acp,commands,shilpiAcp.explainSelection,Explain Selection,Shilpi,extensions/vscode-shilpi-acp/package.json
+shilpi.shilpi-acp,commands,shilpiAcp.fixSelection,Fix Selection,Shilpi,extensions/vscode-shilpi-acp/package.json
+shilpi.shilpi-acp,commands,shilpiAcp.resetSession,Reset ACP Session,Shilpi,extensions/vscode-shilpi-acp/package.json
+shilpi.shilpi-acp,configuration,shilpiAcp.agentRepoRoot,string,Optional PYTHONPATH / directory containing the Shilpi agent package.,extensions/vscode-shilpi-acp/package.json
+shilpi.shilpi-acp,configuration,shilpiAcp.args,array,CLI arguments passed to the ACP server command.,extensions/vscode-shilpi-acp/package.json
+shilpi.shilpi-acp,configuration,shilpiAcp.command,string,Executable used to start the Shilpi ACP server.,extensions/vscode-shilpi-acp/package.json
+shilpi.shilpi-acp,menus,editor/context:shilpiAcp.explainSelection,shilpiAcp.explainSelection,editorHasSelection,extensions/vscode-shilpi-acp/package.json
+shilpi.shilpi-acp,menus,editor/context:shilpiAcp.fixSelection,shilpiAcp.fixSelection,editorHasSelection,extensions/vscode-shilpi-acp/package.json

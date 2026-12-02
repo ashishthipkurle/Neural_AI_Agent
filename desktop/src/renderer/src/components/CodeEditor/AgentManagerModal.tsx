@@ -14,11 +14,15 @@ import {
     XCircle,
     Loader2,
     GitMerge,
+    GitPullRequest,
+    ExternalLink,
+    Coins,
     Plus,
     FolderOpen,
 } from 'lucide-react';
 import type { AgentEngineMode, FileChangeRecord, ModelOption, PendingCommandApproval } from './codeAgentTypes';
 import type { AcpAgentEntry } from '../../types/electron';
+import { formatCostUsd, formatTokenCount } from '../../lib/tokenCostTracker';
 
 export interface ManagedAgentRun {
     id: string;
@@ -35,6 +39,11 @@ export interface ManagedAgentRun {
     currentStep: string;
     summary?: string;
     toolsCount: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    estimatedCostUsd?: number;
+    usageEstimated?: boolean;
     filesTouched: FileChangeRecord[];
     pendingApproval?: PendingCommandApproval | null;
     startedAt: number;
@@ -60,6 +69,7 @@ interface AgentManagerModalProps {
     onStopRun: (runId: string) => void;
     onApprovePermission: (runId: string, approvalId: string, decision: 'allow' | 'always' | 'reject') => Promise<void>;
     onMergeWorktree: (run: ManagedAgentRun) => Promise<{ ok: boolean; error?: string }>;
+    onCreatePullRequest?: (run: ManagedAgentRun) => Promise<{ ok: boolean; url?: string; message?: string; error?: string }>;
     onDiscardWorktree: (run: ManagedAgentRun) => Promise<void>;
     onOpenFolder?: (folderPath: string) => void;
     onInspectWorktreeDiff: (run: ManagedAgentRun) => Promise<string>;
@@ -77,6 +87,7 @@ export const AgentManagerModal: React.FC<AgentManagerModalProps> = ({
     onStopRun,
     onApprovePermission,
     onMergeWorktree,
+    onCreatePullRequest,
     onDiscardWorktree,
     onOpenFolder,
     onInspectWorktreeDiff,
@@ -87,10 +98,13 @@ export const AgentManagerModal: React.FC<AgentManagerModalProps> = ({
     const [selectedEngine, setSelectedEngine] = useState<AgentEngineMode>('classic');
     const [selectedModel, setSelectedModel] = useState('auto');
     const [spawning, setSpawning] = useState(false);
-    const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+    const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string; url?: string } | null>(null);
     const [diffByRunId, setDiffByRunId] = useState<Record<string, string>>({});
 
     if (!open) return null;
+
+    const totalManagerTokens = runs.reduce((acc, r) => acc + (r.totalTokens || 0), 0);
+    const totalManagerCostUsd = runs.reduce((acc, r) => acc + (r.estimatedCostUsd || 0), 0);
 
     const handleSpawn = async () => {
         if (!taskInput.trim()) return;
@@ -140,13 +154,23 @@ export const AgentManagerModal: React.FC<AgentManagerModalProps> = ({
                                 </p>
                             </div>
                         </div>
-                        <button
-                            type="button"
-                            onClick={onClose}
-                            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#6d6b80] hover:text-[#16151f] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5"
-                        >
-                            <X size={16} />
-                        </button>
+                        <div className="flex items-center gap-2">
+                            {runs.length > 0 && (
+                                <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.06] text-[10.5px] font-mono text-[#6d6b80] dark:text-[#9a97b0]">
+                                    <Coins size={11} className="text-[#5838d6] dark:text-[#a78bfa]" />
+                                    <span>{formatTokenCount(totalManagerTokens)}</span>
+                                    <span>·</span>
+                                    <span>{formatCostUsd(totalManagerCostUsd)}</span>
+                                </span>
+                            )}
+                            <button
+                                type="button"
+                                onClick={onClose}
+                                className="w-8 h-8 rounded-lg flex items-center justify-center text-[#6d6b80] hover:text-[#16151f] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
                     </div>
 
                     {/* Spawn Bar */}
@@ -229,13 +253,23 @@ export const AgentManagerModal: React.FC<AgentManagerModalProps> = ({
 
                         {actionMsg && (
                             <div
-                                className={`text-[11px] px-2.5 py-1.5 rounded-lg ${
+                                className={`text-[11px] px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 ${
                                     actionMsg.ok
                                         ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                                         : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
                                 }`}
                             >
-                                {actionMsg.text}
+                                <span className="truncate">{actionMsg.text}</span>
+                                {actionMsg.url && (
+                                    <button
+                                        type="button"
+                                        onClick={() => void (window.electronAPI || window.api)?.system?.openUrl?.(actionMsg.url!)}
+                                        className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-medium flex items-center gap-1 shrink-0"
+                                    >
+                                        <ExternalLink size={10} />
+                                        <span>Open PR</span>
+                                    </button>
+                                )}
                             </div>
                         )}
                     </div>
@@ -280,6 +314,14 @@ export const AgentManagerModal: React.FC<AgentManagerModalProps> = ({
                                                         </span>
                                                     )}
                                                     <span className="text-[10px] font-mono text-[#6d6b80]">{elapsedSec}s</span>
+                                                    {typeof run.totalTokens === 'number' && run.totalTokens > 0 && (
+                                                        <span
+                                                            className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-[#6d6b80] dark:text-[#9a97b0]"
+                                                            title={`In: ${run.inputTokens || 0} / Out: ${run.outputTokens || 0}${run.usageEstimated ? ' (estimated)' : ''}`}
+                                                        >
+                                                            {run.usageEstimated ? '~' : ''}{formatTokenCount(run.totalTokens)} · {formatCostUsd(run.estimatedCostUsd || 0)}
+                                                        </span>
+                                                    )}
                                                 </div>
 
                                                 <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">
@@ -346,6 +388,25 @@ export const AgentManagerModal: React.FC<AgentManagerModalProps> = ({
                                                             <GitMerge size={11} />
                                                             <span>Accept &amp; Merge</span>
                                                         </button>
+                                                        {onCreatePullRequest && run.worktreeBranch && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={async () => {
+                                                                    const res = await onCreatePullRequest(run);
+                                                                    setActionMsg({
+                                                                        ok: res.ok,
+                                                                        url: res.url,
+                                                                        text: res.ok
+                                                                            ? res.message || `PR ready for ${run.worktreeBranch}`
+                                                                            : res.error || 'PR creation failed',
+                                                                    });
+                                                                }}
+                                                                className="px-2.5 py-1 rounded-lg border border-[#7c5cff]/35 text-[#5838d6] dark:text-[#a78bfa] hover:bg-[#7c5cff]/10 text-[11px] font-medium flex items-center gap-1"
+                                                            >
+                                                                <GitPullRequest size={11} />
+                                                                <span>Create PR</span>
+                                                            </button>
+                                                        )}
                                                         <button
                                                             type="button"
                                                             onClick={() => void onDiscardWorktree(run)}

@@ -43,6 +43,7 @@ import { registerMonacoThemes, convertVsCodeThemeToMonaco, sanitizeExtensionThem
 import type { ThemeMode } from '../../theme/tokens';
 import type { AgentStatus, AgentEngineMode, AgentPlanningMode, ProviderSettingsConfig, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
 import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS, forkChatSession, pickFallbackSuggestion } from './codeAgentTypes';
+import { computeRunTokenUsage } from '../../lib/tokenCostTracker';
 import { NotebookEditor } from './NotebookEditor';
 import { api } from '../../lib/api';
 import {
@@ -7100,6 +7101,10 @@ USER REQUEST: ${originalMessage}`,
                         text: `Agent "${newRun.title}" needs permission for: ${ev.command || 'command'}`,
                         needsApproval: true,
                     });
+                    void (window.electronAPI || window.api)?.system?.notify?.({
+                        title: 'Shilpi Approval Needed',
+                        body: `${newRun.title}: ${ev.command || 'command permission required'}`,
+                    });
                 } else if (ev.type === 'file_change' && ev.file) {
                     const f = ev.file;
                     const fc: FileChangeRecord = {
@@ -7120,12 +7125,24 @@ USER REQUEST: ${originalMessage}`,
                         return { ...r, filesTouched: [...rest, fc] };
                     });
                 } else if (ev.type === 'final') {
+                    const workerUsage = computeRunTokenUsage({
+                        modelId: String(ev.model_used || params.model || 'auto'),
+                        promptText: params.instruction,
+                        outputText: String(ev.summary || ''),
+                        rawUsage: ev.usage,
+                        explicitCostUsd: typeof ev.cost === 'number' ? ev.cost : undefined,
+                    });
                     notifyWorkerDone({ ok: true, summary: ev.summary || 'Completed.' });
                     updateManagedAgent(subId, (r) => ({
                         ...r,
                         status: 'completed',
                         currentStep: 'Completed',
                         summary: ev.summary || r.summary || 'Completed.',
+                        inputTokens: workerUsage.inputTokens,
+                        outputTokens: workerUsage.outputTokens,
+                        totalTokens: workerUsage.totalTokens,
+                        estimatedCostUsd: workerUsage.estimatedCostUsd,
+                        usageEstimated: workerUsage.estimated,
                         pendingApproval: null,
                         endedAt: Date.now(),
                     }));
@@ -7133,6 +7150,12 @@ USER REQUEST: ${originalMessage}`,
                         runId: subId,
                         text: `Parallel agent "${newRun.title}" finished.`,
                     });
+                    if (typeof document !== 'undefined' && !document.hasFocus()) {
+                        void (window.electronAPI || window.api)?.system?.notify?.({
+                            title: 'Shilpi Agent Finished',
+                            body: `"${newRun.title}" completed.`,
+                        });
+                    }
                 } else if (ev.type === 'aborted') {
                     notifyWorkerDone({ ok: false, aborted: true });
                     updateManagedAgent(subId, (r) => ({
@@ -7809,6 +7832,13 @@ USER REQUEST: ${originalMessage}`,
                     recordTurnSnapshot(fc);
                     applyFileChangeToEditor(fc);
                 });
+                const finalTokenUsage = computeRunTokenUsage({
+                    modelId: String(ev.model_used || chosenModel || 'auto'),
+                    promptText,
+                    outputText: String(ev.summary || ''),
+                    rawUsage: ev.usage,
+                    explicitCostUsd: typeof ev.cost === 'number' ? ev.cost : undefined,
+                });
                 updateTurn((t) => ({
                     ...t,
                     isWorking: false,
@@ -7822,7 +7852,14 @@ USER REQUEST: ${originalMessage}`,
                     thinkingMs: ev.duration_ms ?? t.thinkingMs,
                     thoughtText: ev.thought_text || t.thoughtText,
                     modelUsed: ev.model_used || t.modelUsed,
+                    tokenUsage: finalTokenUsage,
                 }));
+                if (typeof document !== 'undefined' && !document.hasFocus()) {
+                    void (window.electronAPI || window.api)?.system?.notify?.({
+                        title: 'Shilpi Completed Task',
+                        body: String(ev.summary || 'Coding turn finished.').slice(0, 140),
+                    });
+                }
                 if (activeRunIdRef.current === runId) setEditorStage('idle');
                 const effFiles = finalFiles.length > 0 ? finalFiles : Array.from(streamedFilesMap.values());
                 const effTasks = Array.isArray(ev.tasks) && ev.tasks.length > 0 ? ev.tasks : streamedTasks;
@@ -10605,6 +10642,26 @@ USER REQUEST: ${originalMessage}`,
                         branch: run.worktreeBranch,
                     });
                     return { ok: Boolean(res?.success), error: res?.error };
+                }}
+                onCreatePullRequest={async (run) => {
+                    const gitApi = window.electronAPI?.git || api?.git;
+                    if (!rootPath || !run.worktreeBranch || !gitApi?.createPullRequest) {
+                        return { ok: false, error: 'Git remote/branch unavailable for PR creation.' };
+                    }
+                    const res = await gitApi.createPullRequest({
+                        rootPath,
+                        worktreePath: run.worktreePath,
+                        branch: run.worktreeBranch,
+                        baseBranch: run.baseBranch,
+                        title: `Shilpi: ${run.title}`,
+                        body: run.summary || run.instruction,
+                    });
+                    return {
+                        ok: Boolean(res?.success),
+                        url: res?.url,
+                        message: res?.message,
+                        error: res?.error,
+                    };
                 }}
                 onDiscardWorktree={async (run) => {
                     const gitApi = window.electronAPI?.git || api?.git;

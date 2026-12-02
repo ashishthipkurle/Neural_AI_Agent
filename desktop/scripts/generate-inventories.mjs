@@ -318,7 +318,146 @@ export function extractUiInventory(rootDir = DEFAULT_ROOT) {
     return { markdown: lines.join('\n'), totalFiles: files.length, groupCount: sortedGroups.length };
 }
 
-export function buildParityMarkdown({ ipcRows, settingRows, commandRows, uiSummary, rootDir = DEFAULT_ROOT }) {
+export function extractContributionsInventory(rootDir = DEFAULT_ROOT) {
+    const rows = [];
+    const seen = new Set();
+    const pushContrib = (row) => {
+        const key = `${row.source}:${row.kind}:${row.id}`;
+        if (!row.id || seen.has(key)) return;
+        seen.add(key);
+        rows.push(row);
+    };
+
+    // 1. Parse package.json `contributes` from every extension directory under extensions/
+    const extRoot = path.join(rootDir, 'extensions');
+    if (fs.existsSync(extRoot)) {
+        for (const entry of fs.readdirSync(extRoot, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            const pkgPath = path.join(extRoot, entry.name, 'package.json');
+            if (!fs.existsSync(pkgPath)) continue;
+            const relFile = path.relative(rootDir, pkgPath).replace(/\\/g, '/');
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+            const contributes = pkg?.contributes || {};
+            const sourceId = pkg.publisher ? `${pkg.publisher}.${pkg.name}` : entry.name;
+
+            for (const kind of ['commands', 'languages', 'grammars', 'themes', 'iconThemes', 'snippets', 'debuggers', 'walkthroughs']) {
+                const list = contributes[kind];
+                if (!Array.isArray(list)) continue;
+                for (const item of list) {
+                    const id = item.command || item.id || item.scopeName || item.type || item.label || item.path || '';
+                    const label = item.title || item.label || item.name || item.language || String(id);
+                    pushContrib({
+                        source: sourceId,
+                        kind,
+                        id: String(id),
+                        label: String(label),
+                        detail: item.category || item.uiTheme || item.path || '',
+                        source_file: relFile,
+                    });
+                }
+            }
+
+            if (contributes.views && typeof contributes.views === 'object') {
+                for (const [containerId, viewList] of Object.entries(contributes.views)) {
+                    for (const v of Array.isArray(viewList) ? viewList : []) {
+                        pushContrib({
+                            source: sourceId,
+                            kind: 'views',
+                            id: String(v.id || v.name || containerId),
+                            label: String(v.name || v.id || ''),
+                            detail: containerId,
+                            source_file: relFile,
+                        });
+                    }
+                }
+            }
+
+            if (contributes.menus && typeof contributes.menus === 'object') {
+                for (const [menuId, entries] of Object.entries(contributes.menus)) {
+                    for (const m of Array.isArray(entries) ? entries : []) {
+                        pushContrib({
+                            source: sourceId,
+                            kind: 'menus',
+                            id: `${menuId}:${m.command || ''}`,
+                            label: String(m.command || ''),
+                            detail: String(m.when || ''),
+                            source_file: relFile,
+                        });
+                    }
+                }
+            }
+
+            const cfgProps = contributes.configuration?.properties;
+            if (cfgProps && typeof cfgProps === 'object') {
+                for (const [propKey, propMeta] of Object.entries(cfgProps)) {
+                    pushContrib({
+                        source: sourceId,
+                        kind: 'configuration',
+                        id: propKey,
+                        label: String(propMeta?.type || 'string'),
+                        detail: String(propMeta?.description || ''),
+                        source_file: relFile,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Built-in Monaco Themes & Language Completions
+    const themesPath = path.join(rootDir, 'desktop', 'src', 'renderer', 'src', 'theme', 'monacoThemes.ts');
+    if (fs.existsSync(themesPath)) {
+        const themeText = fs.readFileSync(themesPath, 'utf8');
+        const re = /export const ([A-Z0-9_]+_MONACO_THEME)\b[\s\S]{0,120}?base:\s*'([^']+)'/g;
+        let tm;
+        while ((tm = re.exec(themeText)) !== null) {
+            pushContrib({
+                source: 'shilpi.builtin',
+                kind: 'themes',
+                id: tm[1],
+                label: tm[1].replace(/_MONACO_THEME$/, '').replace(/_/g, ' '),
+                detail: `base:${tm[2]}`,
+                source_file: 'desktop/src/renderer/src/theme/monacoThemes.ts',
+            });
+        }
+    }
+
+    const langPath = path.join(rootDir, 'desktop', 'src', 'renderer', 'src', 'components', 'CodeEditor', 'registerLanguageCompletions.ts');
+    if (fs.existsSync(langPath)) {
+        const langText = fs.readFileSync(langPath, 'utf8');
+        const re = /registerCompletionItemProvider\(\s*'([^']+)'/g;
+        let lm;
+        while ((lm = re.exec(langText)) !== null) {
+            pushContrib({
+                source: 'shilpi.builtin',
+                kind: 'languages',
+                id: lm[1],
+                label: lm[1],
+                detail: 'monaco-completion-provider',
+                source_file: 'desktop/src/renderer/src/components/CodeEditor/registerLanguageCompletions.ts',
+            });
+        }
+    }
+
+    // 3. Built-in DAP Debuggers
+    for (const dbg of [
+        { id: 'node', label: 'Node.js Inspector DAP', detail: 'javascript,typescript' },
+        { id: 'python', label: 'Python debugpy DAP', detail: 'python' },
+    ]) {
+        pushContrib({
+            source: 'shilpi.builtin',
+            kind: 'debuggers',
+            id: dbg.id,
+            label: dbg.label,
+            detail: dbg.detail,
+            source_file: 'desktop/src/main/dap/DapManager.ts',
+        });
+    }
+
+    rows.sort((a, b) => a.source.localeCompare(b.source) || a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
+    return rows;
+}
+
+export function buildParityMarkdown({ ipcRows, settingRows, commandRows, contributionRows = [], uiSummary, rootDir = DEFAULT_ROOT }) {
     const testDir = path.join(rootDir, 'desktop', 'tests');
     const testFiles = fs.existsSync(testDir)
         ? fs.readdirSync(testDir).filter((f) => /^phase[A-Z]\.test\.ts$/i.test(f)).sort()
@@ -348,7 +487,7 @@ export function buildParityMarkdown({ ipcRows, settingRows, commandRows, uiSumma
         ['18', 'Enterprise Governance (Managed Policy, SSO, Audit Export, Retention)', 'Complete', '`SecurityManager.ts`, `security.ipc.ts`, `SecurityTab.tsx`', '`phaseK.test.ts`'],
         ['19', 'Dedicated Settings UI & Config Importer', 'Complete', '`UnifiedSettingsModal.tsx`, `MigrationImporter.ts`, `MigrateTab.tsx`', '`phaseI.test.ts`'],
         ['20', 'Cross-Platform Packaging, Launchers & CI Matrix', 'Complete', '`.github/workflows/ci-release.yml`, `launch-electron.mjs`, `force-restart.bat`, `start-all.bat`', '`phaseJ.test.ts`, `phaseK.test.ts`'],
-        ['21', 'Automated Inventories, E2E Budget & Maintenance Rebase Routine', 'Complete', '`generate-inventories.mjs`, `scripts/rebase-upstream.sh`, `run-all-tests.mjs`, `phaseK.test.ts`, `phaseL.test.ts`', '`phaseK.test.ts`, `phaseL.test.ts`'],
+        ['21', 'Automated Inventories, E2E Budget & Maintenance Rebase Routine', 'Complete', '`generate-inventories.mjs`, `scripts/rebase-upstream.sh`, `run-all-tests.mjs`, `deepLinkAndUpdates.ts`, `tokenCostTracker.ts`, `phaseK.test.ts`, `phaseL.test.ts`, `phaseN.test.ts`', '`phaseK.test.ts`, `phaseL.test.ts`, `phaseN.test.ts`'],
     ];
 
     const lines = [
@@ -363,6 +502,7 @@ export function buildParityMarkdown({ ipcRows, settingRows, commandRows, uiSumma
         `| IPC Channels | [IPC_INVENTORY.csv](IPC_INVENTORY.csv) | ${ipcRows.length} | ${exposedCount} exposed via \`preload/index.ts\` |`,
         `| Settings Keys | [SETTINGS_INVENTORY.csv](SETTINGS_INVENTORY.csv) | ${settingRows.length} | Security, Enterprise SSO, Retention, UI tabs, LLM roles, Editor & ACP settings |`,
         `| Commands & Actions | [COMMANDS_INVENTORY.csv](COMMANDS_INVENTORY.csv) | ${commandRows.length} | Command Palette, Monaco context actions, \`/slash\` commands, VS Code ACP extension, CLI |`,
+        `| Extension Contributions | [CONTRIBUTIONS_INVENTORY.csv](CONTRIBUTIONS_INVENTORY.csv) | ${contributionRows.length} | Languages, themes, debuggers, menus, commands & config from extensions/built-ins |`,
         `| UI Modules | [UI_INVENTORY.md](UI_INVENTORY.md) | ${uiSummary.totalFiles} | Spanning ${uiSummary.groupCount} UI surface groups |`,
         `| Verification Suites | \`desktop/tests/phase*.test.ts\` | ${testFiles.length} | ${testFiles.map((f) => `\`${f}\``).join(', ')} |`,
         '',
@@ -395,13 +535,22 @@ export function generateAllInventories(rootDir = DEFAULT_ROOT, { verify = false 
     const ipcRows = extractIpcInventory(rootDir);
     const settingRows = extractSettingsInventory(rootDir);
     const commandRows = extractCommandsInventory(rootDir);
+    const contributionRows = extractContributionsInventory(rootDir);
     const uiSummary = extractUiInventory(rootDir);
-    const parityMd = buildParityMarkdown({ ipcRows, settingRows, commandRows, uiSummary, rootDir });
+    const parityMd = buildParityMarkdown({
+        ipcRows,
+        settingRows,
+        commandRows,
+        contributionRows,
+        uiSummary,
+        rootDir,
+    });
 
     const outputs = new Map([
         [path.join(docsDir, 'IPC_INVENTORY.csv'), toCsv(['channel', 'kind', 'source_file', 'line', 'preload_exposed'], ipcRows)],
         [path.join(docsDir, 'SETTINGS_INVENTORY.csv'), toCsv(['key', 'type', 'scope', 'owner', 'source_file'], settingRows)],
         [path.join(docsDir, 'COMMANDS_INVENTORY.csv'), toCsv(['id', 'title', 'category', 'shortcut', 'source', 'source_file'], commandRows)],
+        [path.join(docsDir, 'CONTRIBUTIONS_INVENTORY.csv'), toCsv(['source', 'kind', 'id', 'label', 'detail', 'source_file'], contributionRows)],
         [path.join(docsDir, 'UI_INVENTORY.md'), uiSummary.markdown],
         [path.join(docsDir, 'PARITY.md'), parityMd],
     ]);
@@ -427,6 +576,7 @@ export function generateAllInventories(rootDir = DEFAULT_ROOT, { verify = false 
             ipc: ipcRows.length,
             settings: settingRows.length,
             commands: commandRows.length,
+            contributions: contributionRows.length,
             uiFiles: uiSummary.totalFiles,
         },
     };

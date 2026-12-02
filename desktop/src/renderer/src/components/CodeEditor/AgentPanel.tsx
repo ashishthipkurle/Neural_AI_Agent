@@ -63,6 +63,7 @@ import {
 } from './codeAgentTypes'
 import type { PatchEntry } from './editor-core/types'
 import { safeCopyToClipboard } from '../../lib/clipboard'
+import { formatCostUsd, formatTokenCount } from '../../lib/tokenCostTracker'
 import {
     getActiveHtml5DragItem,
     setActiveHtml5DragItem,
@@ -2063,6 +2064,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         </div>
                                     )
                                 })()}
+
+                                {entry.tokenUsage && entry.tokenUsage.totalTokens > 0 && !entry.isWorking && (
+                                    <div
+                                        className="text-[10px] font-mono text-[var(--ink-3)] dark:text-slate-500 pt-0.5 flex items-center gap-1.5"
+                                        title={`Input: ${entry.tokenUsage.inputTokens} tok · Output: ${entry.tokenUsage.outputTokens} tok${entry.tokenUsage.estimated ? ' (estimated)' : ''}`}
+                                    >
+                                        <span>
+                                            {entry.tokenUsage.estimated ? '~' : ''}
+                                            {formatTokenCount(entry.tokenUsage.totalTokens)}
+                                        </span>
+                                        <span>·</span>
+                                        <span>{formatCostUsd(entry.tokenUsage.estimatedCostUsd)}</span>
+                                    </div>
+                                )}
                             </div>
                         )
                     }

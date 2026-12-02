@@ -31,7 +31,9 @@ import { registerBrowserHandlers, stopBrowserServices } from './ipc/browser.ipc'
 import { registerAutomationAndPluginHandlers, stopAutomationServices } from './ipc/automationAndPlugins.ipc'
 import { registerRemoteHandlers, stopRemoteServices } from './ipc/remote.ipc'
 import { registerMigrationHandlers } from './ipc/migration.ipc'
+import { parseShilpiDeepLink, type DeepLinkAction } from './services/deepLinkAndUpdates'
 
+const PROCESS_START_MS = Date.now()
 console.log('DEBUG: Main process starting...')
 
 // Prevent webview ERR_ABORTED from crashing the entire app
@@ -58,6 +60,8 @@ let overlayWindow: BrowserWindow | null = null
 let overlayHideTimer: NodeJS.Timeout | null = null
 let overlayKeepTopTimer: NodeJS.Timeout | null = null
 let wsReconnectTimer: NodeJS.Timeout | null = null
+let windowReadyMs = 0
+let pendingDeepLink: DeepLinkAction | null = null
 let isQuitting = false
 let multitaskOverlayActive = false
 let overlayInteractiveHover = false
@@ -166,7 +170,10 @@ function createWindow(): void {
         }
     })
 
-    mainWindow.on('ready-to-show', () => {
+    mainWindow.once('ready-to-show', () => {
+        if (!windowReadyMs) {
+            windowReadyMs = Math.max(1, Date.now() - PROCESS_START_MS)
+        }
         mainWindow?.show()
     })
 
@@ -274,6 +281,38 @@ function createMenuTemplate(): Electron.MenuItemConstructorOptions[] {
 }
 
 let isInitialized = false
+
+function handleDeepLinkUrl(rawUrl: string): void {
+    const parsed = parseShilpiDeepLink(rawUrl)
+    if (!parsed.valid) return
+    pendingDeepLink = parsed
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore()
+        mainWindow.show()
+        mainWindow.focus()
+        mainWindow.webContents.send('system:deepLink', parsed)
+    }
+}
+
+try {
+    if (process.defaultApp && process.argv.length >= 2) {
+        app.setAsDefaultProtocolClient('shilpi', process.execPath, [process.argv[1]])
+    } else {
+        app.setAsDefaultProtocolClient('shilpi')
+    }
+} catch {
+    // non-fatal protocol registration failure in restricted environments
+}
+
+const initialDeepLinkArg = process.argv.find((a) => typeof a === 'string' && a.toLowerCase().startsWith('shilpi://'))
+if (initialDeepLinkArg) {
+    pendingDeepLink = parseShilpiDeepLink(initialDeepLinkArg)
+}
+
+app.on('open-url', (event, url) => {
+    event.preventDefault()
+    handleDeepLinkUrl(url)
+})
 
 app.whenReady().then(() => {
     if (isInitialized) return
@@ -415,7 +454,14 @@ app.whenReady().then(() => {
     registerGitHandlers(ipcMain)
     registerTasksHandlers(ipcMain)
     registerAgentHandlers(ipcMain, mainWindow)
-    registerSystemHandlers(ipcMain, mainWindow)
+    registerSystemHandlers(ipcMain, mainWindow, {
+        getStartupMs: () => windowReadyMs || Math.max(1, Date.now() - PROCESS_START_MS),
+        consumeDeepLink: () => {
+            const current = pendingDeepLink
+            pendingDeepLink = null
+            return current
+        },
+    })
     registerExtensionsHandlers(ipcMain)
     registerWorkspaceIpc(ipcMain)
     registerLspHandlers(ipcMain, mainWindow)

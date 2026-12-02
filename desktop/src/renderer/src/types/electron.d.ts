@@ -902,6 +902,15 @@ export interface ElectronAPI {
         worktreeDiff?: (params: { rootPath: string; worktreePath: string; branch?: string; baseBranch?: string }) => Promise<{ diff: string; statusLines?: string[] }>
         worktreeMerge?: (params: { rootPath: string; worktreePath?: string; branch: string; commitMessage?: string }) => Promise<{ success: boolean; stdout?: string; error?: string }>
         worktreeRemove?: (params: { rootPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }) => Promise<{ success: boolean; error?: string }>
+        createPullRequest?: (params: {
+            rootPath: string
+            worktreePath?: string
+            branch: string
+            baseBranch?: string
+            title?: string
+            body?: string
+            pushBranch?: boolean
+        }) => Promise<{ success: boolean; method?: string; url?: string; message?: string; error?: string }>
     }
     tasks?: {
         detect: (rootPath: string) => Promise<DetectedTask[]>
@@ -1001,6 +1010,29 @@ export interface ElectronAPI {
         runCommand: (cmd: string) => Promise<{ approved: boolean, output?: string, error?: string }>
         openApp: (appName: string) => Promise<{ approved: boolean }>
         openUrl: (url: string) => Promise<void>
+        notify?: (params: { title?: string; body?: string; focusOnClick?: boolean }) => Promise<{ shown: boolean }>
+        getPerfMetrics?: () => Promise<{
+            processUptimeMs: number
+            startupMs: number
+            startupBudgetMs: number
+            startupWithinBudget: boolean
+            rssMb: number
+            heapUsedMb: number
+            heapTotalMb: number
+            memoryBudgetMb: number
+            memoryWithinBudget: boolean
+            recordedAt: number
+        }>
+        getUpdateStatus?: () => Promise<{
+            currentVersion: string
+            channel: 'stable' | 'beta' | 'nightly'
+            rolloutBucket: number
+            lastCheck: any
+        }>
+        setUpdateChannel?: (channel: 'stable' | 'beta' | 'nightly') => Promise<{ ok: boolean; channel: string }>
+        checkForUpdates?: (params?: { feedUrl?: string; entries?: any[] }) => Promise<any>
+        consumePendingDeepLink?: () => Promise<any>
+        onDeepLink?: (cb: (action: any) => void) => () => void
     }
     menu: {
         onNewFile: (cb: () => void) => void

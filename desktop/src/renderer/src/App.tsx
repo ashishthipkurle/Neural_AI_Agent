@@ -194,6 +194,7 @@ export default function App() {
   // Feature overlays
   const [showDashboard, setShowDashboard] = useState(false);
   const [showGlobalSettings, setShowGlobalSettings] = useState(false);
+  const [globalSettingsTab, setGlobalSettingsTab] = useState<string>("routing");
   const [codeEditorProjectPath, setCodeEditorProjectPath] = useState<string | null>(null);
 
   useEffect(() => {
@@ -373,6 +374,29 @@ export default function App() {
       delete (window as any).__closeAllPanels;
     };
   }, [handleSelectAgent]);
+
+  // Handle shilpi:// URL deep links (shilpi://open?path=..., shilpi://agent?prompt=..., shilpi://settings?tab=...)
+  useEffect(() => {
+    const sysApi = (window.electronAPI || window.api)?.system;
+    const applyDeepLink = (action: any) => {
+      if (!action || !action.valid) return;
+      if (action.action === "open" && action.path) {
+        setCodeEditorProjectPath(String(action.path));
+        handleSelectAgent("coding");
+      } else if (action.action === "settings") {
+        setGlobalSettingsTab(String(action.tab || "routing"));
+        setShowGlobalSettings(true);
+      } else if (action.action === "agent" && action.prompt) {
+        handleSelectAgent("general");
+        sendMessage(String(action.prompt));
+      }
+    };
+    void sysApi?.consumePendingDeepLink?.().then(applyDeepLink).catch(() => undefined);
+    const unsub = sysApi?.onDeepLink?.(applyDeepLink);
+    return () => {
+      unsub?.();
+    };
+  }, [handleSelectAgent, sendMessage]);
 
   // Feature selection handler
   const handleSelectFeature = (id: FeatureId) => {
@@ -685,8 +709,11 @@ export default function App() {
       />
       <UnifiedSettingsModal
         open={showGlobalSettings}
-        onClose={() => setShowGlobalSettings(false)}
-        initialTab="routing"
+        onClose={() => {
+          setShowGlobalSettings(false);
+          setGlobalSettingsTab("routing");
+        }}
+        initialTab={globalSettingsTab as any}
       />
     </div>
   );
