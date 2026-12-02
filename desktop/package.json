@@ -16,6 +16,7 @@
         "cli": "node ../cli/shilpi.mjs",
         "test": "node scripts/run-all-tests.mjs",
         "test:live": "node scripts/run-all-tests.mjs --live",
+        "test:ui": "node scripts/run-ui-smoke.mjs",
         "inventories": "node scripts/generate-inventories.mjs",
         "inventories:verify": "node scripts/generate-inventories.mjs --verify",
         "dist": "npm run build && electron-builder",
