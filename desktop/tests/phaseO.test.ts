@@ -739,4 +739,54 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
         assert.ok(carryover.includes('TS2304'));
         assert.ok(carryover.length <= 900);
     });
+
+    unitTest('workspaceTreeHelpers merges pending nested files, resolves deepest root, and halts turn steps', async () => {
+        const {
+            buildVirtualFileTree,
+            haltTurnProgress,
+            mergePendingFilesIntoTree,
+            resolveRootForFile,
+        } = await import('../src/renderer/src/components/CodeEditor/workspaceTreeHelpers');
+
+        const best = resolveRootForFile(
+            'D:\\Work\\Mono\\packages\\app\\index.ts',
+            ['D:\\Work\\Mono', 'D:\\Work\\Mono\\packages\\app'],
+            'D:\\Work\\Mono'
+        );
+        assert.equal(best, 'D:\\Work\\Mono\\packages\\app');
+
+        const baseTree = [{ name: 'README.md', path: 'D:\\Proj\\README.md', type: 'file' as const }];
+        const merged = mergePendingFilesIntoTree(
+            baseTree,
+            ['D:\\Proj\\src\\Employee.ts'],
+            'D:\\Proj'
+        );
+        const srcFolder = merged.find((n) => n.name === 'src' && n.type === 'folder');
+        assert.ok(srcFolder && srcFolder.expanded);
+        assert.ok(srcFolder.children?.some((c) => c.name === 'Employee.ts'));
+
+        const vtree = buildVirtualFileTree([{ name: 'a.ts', path: 'unsaved/src/a.ts' }]);
+        assert.equal(vtree[0]?.name, 'src');
+        assert.equal(vtree[0]?.children?.[0]?.name, 'a.ts');
+
+        const halted = haltTurnProgress(
+            {
+                id: 't1',
+                role: 'turn',
+                timestamp: Date.now(),
+                startedAt: Date.now() - 50,
+                isWorking: true,
+                steps: [
+                    { id: 's1', title: 'Read', status: 'completed' },
+                    { id: 's2', title: 'Edit', status: 'in_progress' },
+                ],
+                tools: [{ id: 'tl1', tool: 'bash', label: 'Run', target: 'npm test', status: 'running' }],
+            },
+            { outcome: 'failed' }
+        );
+        assert.equal(halted.isWorking, false);
+        assert.equal(halted.workPhase, 'error');
+        assert.equal(halted.steps?.[1]?.status, 'failed');
+        assert.equal(halted.tools?.[0]?.status, 'error');
+    });
 }

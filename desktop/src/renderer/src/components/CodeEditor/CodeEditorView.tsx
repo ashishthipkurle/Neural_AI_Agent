@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Check, FolderOpen, ChevronRight, ChevronDown, FileText, Folder, Send, Sparkles, Code2, Wand2, Plus, FilePlus, Save, Copy, Scissors, Clipboard, RotateCcw, RotateCw, Eye, EyeOff, Terminal, Settings, GitBranch, Play, Square, Pause, ArrowDown, ArrowUp, CornerDownRight } from 'lucide-react';
 import Editor, { DiffEditor } from '@monaco-editor/react';
@@ -24,19 +24,13 @@ import { SearchSidebar } from './SearchSidebar';
 import { SourceControlSidebar } from './SourceControlSidebar';
 import { DebugSidebar } from './DebugSidebar';
 import { TestingSidebar } from './TestingSidebar';
-import { GitGraphTab } from './GitGraphTab';
-import { SettingsModal } from './SettingsModal';
 import type { SettingsTabId } from '../Settings/UnifiedSettingsModal';
 import { QuickOpenModal, QuickFileItem, PaletteCommand } from './QuickOpenModal';
 import { UnsavedChangesModal } from './UnsavedChangesModal';
 import { LanguageSelectorModal } from './LanguageSelectorModal';
-import { TaskRunnerModal } from './TaskRunnerModal';
-import { WorkspaceDiagnosticsModal } from './WorkspaceDiagnosticsModal';
 import type { ProblemItem, OutputLogItem, DebugConsoleEntry } from './TerminalPanel';
 import type { DetectedTask, DebugLaunchConfig, DebugStackFrame, DiscoveredTestSuite, DiscoveredTestCase, TestRunResult, AcpAgentEntry, ContextSkillItem, ArtifactRecord, BrowserStateSnapshot } from '../../types/electron';
-import { ArtifactViewerModal } from './ArtifactViewerModal';
-import { AgentManagerModal, type ManagedAgentRun } from './AgentManagerModal';
-import { BrowserPane } from './BrowserPane';
+import type { ManagedAgentRun } from './AgentManagerModal';
 import { extractPlanBlock, buildApprovedPlanPrompt } from './artifactHelpers';
 import { openTab, closeTab, closeOtherTabs, closeTabsToRight, reorderTabs, markTabModified } from './tabManager';
 import { registerMonacoThemes, convertVsCodeThemeToMonaco, sanitizeExtensionThemeId } from '../../theme/monacoThemes';
@@ -57,7 +51,6 @@ import {
     switchActiveProfile,
     type ProfilesStoreState,
 } from '../../lib/workbenchPrefs';
-import { NotebookEditor } from './NotebookEditor';
 import { api } from '../../lib/api';
 import {
     LLM_SETTINGS_UPDATED_EVENT,
@@ -78,267 +71,34 @@ import { registerLspBridge, lspDidOpen, lspDidChange, lspDidClose } from './lang
 import { InlineEditWidget, type InlineEditStatus } from './InlineEditWidget';
 import { resolveComposerPrompt, getAllSlashCommands, loadSavedPrompts, parseMentionTokens } from './mentionSlashTypes';
 import type { Checkpoint } from './CheckpointUI';
+import {
+    isSamePath,
+    isFileInProject,
+    resolveRootForFile,
+    haltTurnProgress,
+    buildVirtualFileTree,
+    mergePendingFilesIntoTree,
+    updateNodeChildrenHelper,
+    markNodeErrorHelper,
+    type FileNode,
+} from './workspaceTreeHelpers';
 
 import './obsidian-pro.css';
 
-function isSamePath(a?: string | null, b?: string | null): boolean {
-    if (!a || !b) return a === b;
-    if (a === b) return true;
-    return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
-}
-
-function isFileInProject(
-    filePath?: string | null,
-    projectPath?: string | string[] | null,
-    extraRoots?: string[]
-): boolean {
-    if (!filePath) return false;
-    // Scratch tabs or untitled tabs created in memory
-    if (filePath.startsWith('untitled') || filePath.startsWith('scratch:') || filePath.startsWith('unsaved/')) return true;
-    const roots = [
-        ...(Array.isArray(projectPath) ? projectPath : (projectPath ? [projectPath] : [])),
-        ...(extraRoots || []),
-    ].filter((r): r is string => Boolean(r && r.trim()));
-
-    if (roots.length === 0) {
-        // In a scratch workspace, in-memory files and relative paths belong here, but absolute disk files from foreign projects don't
-        const norm = filePath.replace(/\\/g, '/');
-        if (/^[a-zA-Z]:\//.test(norm) || norm.startsWith('/')) {
-            return false;
-        }
-        return true;
-    }
-
-    const rawTarget = filePath.startsWith('diff://')
-        ? filePath.slice('diff://'.length).split('?')[0]
-        : filePath;
-    const normFile = rawTarget.replace(/\\/g, '/').toLowerCase();
-
-    // Must be inside at least one workspace root folder
-    return roots.some((rp) => {
-        const normProj = rp.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
-        return normFile === normProj || normFile.startsWith(normProj + '/');
-    });
-}
-
-function resolveRootForFile(
-    filePath?: string | null,
-    roots?: string[],
-    fallbackRoot?: string | null
-): string | null {
-    const validRoots = (roots || []).filter((r): r is string => Boolean(r && r.trim()));
-    if (filePath) {
-        const normFile = filePath.replace(/\\/g, '/').toLowerCase();
-        // Prefer the longest (deepest) matching workspace root for nested multi-root setups
-        let bestRoot: string | null = null;
-        let bestLen = -1;
-        for (const r of validRoots) {
-            const normR = r.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
-            if ((normFile === normR || normFile.startsWith(normR + '/')) && normR.length > bestLen) {
-                bestRoot = r;
-                bestLen = normR.length;
-            }
-        }
-        if (bestRoot) return bestRoot;
-    }
-    return fallbackRoot || validRoots[0] || null;
-}
-
-function haltTurnProgress(
-    turn: TimelineEntry,
-    opts?: { outcome?: 'failed' | 'stopped'; summary?: string }
-): TimelineEntry {
-    const outcome = opts?.outcome || 'failed';
-    const now = Date.now();
-    const steps = turn.steps || [];
-    const alreadyFailed = steps.some((st) => st.status === 'failed');
-    let markedStep = false;
-    let nextSteps = steps.map((st) => {
-        if (st.status === 'in_progress') {
-            markedStep = true;
-            return { ...st, status: outcome === 'failed' ? ('failed' as const) : ('pending' as const) };
-        }
-        return st;
-    });
-    if (outcome === 'failed' && !markedStep && !alreadyFailed && nextSteps.some((st) => st.status === 'pending')) {
-        let applied = false;
-        nextSteps = nextSteps.map((st) => {
-            if (!applied && st.status === 'pending') {
-                applied = true;
-                return { ...st, status: 'failed' as const };
-            }
-            return st;
-        });
-    }
-    const nextTools = (turn.tools || []).map((tl) =>
-        tl.status === 'running'
-            ? {
-                  ...tl,
-                  status: 'error' as const,
-                  durationMs: tl.startedAt ? Math.max(1, now - tl.startedAt) : tl.durationMs,
-              }
-            : tl
-    );
-    return {
-        ...turn,
-        isWorking: false,
-        workPhase: outcome === 'failed' ? 'error' : 'done',
-        currentActivity: undefined,
-        steps: nextSteps,
-        tools: nextTools,
-        thinkingMs:
-            typeof turn.thinkingMs === 'number'
-                ? turn.thinkingMs
-                : turn.startedAt
-                ? Math.max(1, now - turn.startedAt)
-                : 1,
-        ...(opts?.summary !== undefined ? { summary: opts.summary } : {}),
-    };
-}
-
-interface FileNode {
-    name: string;
-    path: string;
-    type: 'file' | 'folder';
-    children?: FileNode[];
-    expanded?: boolean;
-    handle?: FileSystemHandle;
-    isWorkspaceRoot?: boolean;
-    isIgnored?: boolean;
-    isHidden?: boolean;
-    isLoaded?: boolean;
-    error?: string;
-}
-
-function buildVirtualFileTree(files: Array<{ name: string; path: string }>): FileNode[] {
-    let tree: FileNode[] = [];
-    const insert = (nodes: FileNode[], segs: string[], fullPath: string, prefix: string): FileNode[] => {
-        if (segs.length === 0) return nodes;
-        const [cur, ...rest] = segs;
-        const curPath = prefix ? `${prefix}/${cur}` : cur;
-        if (rest.length === 0) {
-            if (nodes.some(n => isSamePath(n.path, fullPath))) return nodes;
-            return [...nodes, { name: cur, path: fullPath, type: 'file' }];
-        }
-        const existing = nodes.find(n => n.type === 'folder' && n.name.toLowerCase() === cur.toLowerCase());
-        if (existing) {
-            return nodes.map(n =>
-                n === existing ? { ...n, children: insert(n.children || [], rest, fullPath, curPath), expanded: true } : n
-            );
-        }
-        return [
-            ...nodes,
-            { name: cur, path: curPath, type: 'folder', expanded: true, isLoaded: true, children: insert([], rest, fullPath, curPath) },
-        ];
-    };
-    const sortTree = (nodes: FileNode[]): FileNode[] =>
-        [...nodes]
-            .sort((a, b) => (a.type !== b.type ? (a.type === 'folder' ? -1 : 1) : a.name.localeCompare(b.name)))
-            .map(n => (n.children ? { ...n, children: sortTree(n.children) } : n));
-    for (const f of files) {
-        const norm = (f.path || '').replace(/\\/g, '/');
-        const hasUnsaved = norm.startsWith('unsaved/');
-        const stripped = hasUnsaved ? norm.slice('unsaved/'.length) : norm;
-        const segs = stripped.split('/').filter(Boolean);
-        if (segs.length === 0) continue;
-        tree = insert(tree, segs, f.path, hasUnsaved ? 'unsaved' : '');
-    }
-    return sortTree(tree);
-}
-
-function mergePendingFilesIntoTree(
-    baseNodes: FileNode[],
-    extraPaths: string[],
-    projectRoot?: string | string[] | null
-): FileNode[] {
-    const roots = (Array.isArray(projectRoot) ? projectRoot : (projectRoot ? [projectRoot] : []))
-        .filter((r): r is string => Boolean(r && r.trim()));
-    if (roots.length === 0 || extraPaths.length === 0) return baseNodes;
-
-    const sortLevel = (nodes: FileNode[]): FileNode[] =>
-        [...nodes].sort((a, b) => {
-            if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
-            return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-        });
-
-    let mutated = false;
-    const insertSegs = (nodes: FileNode[], segs: string[], parentPath: string, sep: string): FileNode[] => {
-        if (segs.length === 0) return nodes;
-        const [cur, ...rest] = segs;
-        const curPath = `${parentPath}${sep}${cur}`;
-        if (rest.length === 0) {
-            if (nodes.some((n) => isSamePath(n.path, curPath) || (n.type === 'file' && n.name.toLowerCase() === cur.toLowerCase()))) {
-                return nodes;
-            }
-            mutated = true;
-            return sortLevel([...nodes, { name: cur, path: curPath, type: 'file' }]);
-        }
-        const existingIdx = nodes.findIndex((n) => n.type === 'folder' && n.name.toLowerCase() === cur.toLowerCase());
-        if (existingIdx >= 0) {
-            const existing = nodes[existingIdx];
-            const nextChildren = insertSegs(existing.children || [], rest, existing.path || curPath, sep);
-            if (nextChildren === (existing.children || []) && existing.expanded) {
-                return nodes;
-            }
-            if (nextChildren !== (existing.children || [])) {
-                mutated = true;
-            }
-            return nodes.map((n, i) =>
-                i === existingIdx ? { ...n, expanded: true, children: nextChildren } : n
-            );
-        }
-        mutated = true;
-        const folderNode: FileNode = {
-            name: cur,
-            path: curPath,
-            type: 'folder',
-            expanded: true,
-            isLoaded: true,
-            children: insertSegs([], rest, curPath, sep),
-        };
-        return sortLevel([...nodes, folderNode]);
-    };
-
-    const isMultiRootTree = roots.length > 1 || baseNodes.some((n) => n.isWorkspaceRoot);
-    let result = baseNodes;
-    for (const raw of extraPaths) {
-        if (!raw || raw.startsWith('diff://') || raw.startsWith('untitled') || raw.startsWith('scratch:') || raw.startsWith('unsaved/')) {
-            continue;
-        }
-        const slash = raw.replace(/\\/g, '/');
-        let matchedRoot: string | null = null;
-        let rel = '';
-        for (const candidateRoot of roots) {
-            const normCand = candidateRoot.replace(/[\\/]+$/, '');
-            const normCandSlash = normCand.replace(/\\/g, '/').toLowerCase();
-            if (slash.toLowerCase().startsWith(normCandSlash + '/')) {
-                matchedRoot = normCand;
-                rel = slash.slice(normCandSlash.length + 1);
-                break;
-            }
-        }
-        if (!matchedRoot && !/^[a-zA-Z]:\//.test(slash) && !slash.startsWith('/')) {
-            matchedRoot = roots[0].replace(/[\\/]+$/, '');
-            rel = slash;
-        }
-        if (!matchedRoot) continue;
-        const segs = rel.split('/').filter(Boolean);
-        if (segs.length === 0) continue;
-        const sep = matchedRoot.includes('\\') || /^[a-zA-Z]:/.test(matchedRoot) ? '\\' : '/';
-        if (!isMultiRootTree) {
-            result = insertSegs(result, segs, matchedRoot, sep);
-        } else {
-            result = result.map((rootNode) => {
-                if (!rootNode.isWorkspaceRoot || !isSamePath(rootNode.path, matchedRoot)) return rootNode;
-                const nextChildren = insertSegs(rootNode.children || [], segs, matchedRoot!, sep);
-                return nextChildren === (rootNode.children || [])
-                    ? rootNode
-                    : { ...rootNode, expanded: true, children: nextChildren };
-            });
-        }
-    }
-    return mutated ? result : baseNodes;
-}
+const GitGraphTab = React.lazy(() => import('./GitGraphTab').then((m) => ({ default: m.GitGraphTab })));
+const SettingsModal = React.lazy(() => import('./SettingsModal').then((m) => ({ default: m.SettingsModal })));
+const TaskRunnerModal = React.lazy(() => import('./TaskRunnerModal').then((m) => ({ default: m.TaskRunnerModal })));
+const WorkspaceDiagnosticsModal = React.lazy(() =>
+    import('./WorkspaceDiagnosticsModal').then((m) => ({ default: m.WorkspaceDiagnosticsModal }))
+);
+const ArtifactViewerModal = React.lazy(() =>
+    import('./ArtifactViewerModal').then((m) => ({ default: m.ArtifactViewerModal }))
+);
+const AgentManagerModal = React.lazy(() =>
+    import('./AgentManagerModal').then((m) => ({ default: m.AgentManagerModal }))
+);
+const BrowserPane = React.lazy(() => import('./BrowserPane').then((m) => ({ default: m.BrowserPane })));
+const NotebookEditor = React.lazy(() => import('./NotebookEditor').then((m) => ({ default: m.NotebookEditor })));
 
 interface OpenFile {
     path: string;
@@ -3700,30 +3460,6 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             console.warn('Failed to restore tabs:', e);
         }
     };
-
-    function updateNodeChildrenHelper(nodes: FileNode[], targetPath: string, newChildren: FileNode[]): FileNode[] {
-        return nodes.map(node => {
-            if (isSamePath(node.path, targetPath)) {
-                return { ...node, children: newChildren, expanded: true, isLoaded: true, error: undefined };
-            }
-            if (node.children && node.children.length > 0) {
-                return { ...node, children: updateNodeChildrenHelper(node.children, targetPath, newChildren) };
-            }
-            return node;
-        });
-    }
-
-    function markNodeErrorHelper(nodes: FileNode[], targetPath: string, errorMsg: string): FileNode[] {
-        return nodes.map(node => {
-            if (isSamePath(node.path, targetPath)) {
-                return { ...node, error: errorMsg, isLoaded: true, children: [] };
-            }
-            if (node.children && node.children.length > 0) {
-                return { ...node, children: markNodeErrorHelper(node.children, targetPath, errorMsg) };
-            }
-            return node;
-        });
-    }
 
     const handleLoadDirectory = async (dirPath: string) => {
         if (!window.electronAPI?.fs) return;
@@ -9893,14 +9629,16 @@ USER REQUEST: ${originalMessage}`,
                                         </button>
                                     </div>
                                 ) : showGitGraph ? (
-                                    <GitGraphTab
-                                        rootPath={rootPath}
-                                        onOpenFile={(filePath) => {
-                                            setShowGitGraph(false);
-                                            handleOpenSearchMatch(filePath, 1);
-                                        }}
-                                        onClose={() => setShowGitGraph(false)}
-                                    />
+                                    <Suspense fallback={null}>
+                                        <GitGraphTab
+                                            rootPath={rootPath}
+                                            onOpenFile={(filePath) => {
+                                                setShowGitGraph(false);
+                                                handleOpenSearchMatch(filePath, 1);
+                                            }}
+                                            onClose={() => setShowGitGraph(false)}
+                                        />
+                                    </Suspense>
                                 ) : openFiles.find(f => f.path === effectiveActiveFile)?.isDiff ? (
                                     <DiffEditor
                                         height="100%"
@@ -10078,23 +9816,25 @@ USER REQUEST: ${originalMessage}`,
                                         {effectiveActiveFile?.toLowerCase().endsWith('.ipynb') && (
                                             !notebookRawModeFiles[effectiveActiveFile] ? (
                                                 <div className="absolute inset-0 z-20">
-                                                    <NotebookEditor
-                                                        filePath={effectiveActiveFile}
-                                                        content={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
-                                                        onChangeContent={(nextContent) => handleEditorChange(nextContent)}
-                                                        onSwitchToRawJson={() =>
-                                                            setNotebookRawModeFiles((prev) => ({
-                                                                ...prev,
-                                                                [effectiveActiveFile]: true,
-                                                            }))
-                                                        }
-                                                        onRunCellInTerminal={async (code) => {
-                                                            const runFn = (window.electronAPI || window.api)?.tasks?.runNotebookCell;
-                                                            if (!runFn) return 'Notebook cell runner unavailable';
-                                                            const res = await runFn({ code, cwd: rootPath });
-                                                            return res.output;
-                                                        }}
-                                                    />
+                                                    <Suspense fallback={null}>
+                                                        <NotebookEditor
+                                                            filePath={effectiveActiveFile}
+                                                            content={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
+                                                            onChangeContent={(nextContent) => handleEditorChange(nextContent)}
+                                                            onSwitchToRawJson={() =>
+                                                                setNotebookRawModeFiles((prev) => ({
+                                                                    ...prev,
+                                                                    [effectiveActiveFile]: true,
+                                                                }))
+                                                            }
+                                                            onRunCellInTerminal={async (code) => {
+                                                                const runFn = (window.electronAPI || window.api)?.tasks?.runNotebookCell;
+                                                                if (!runFn) return 'Notebook cell runner unavailable';
+                                                                const res = await runFn({ code, cwd: rootPath });
+                                                                return res.output;
+                                                            }}
+                                                        />
+                                                    </Suspense>
                                                 </div>
                                             ) : (
                                                 <button
@@ -10410,21 +10150,23 @@ USER REQUEST: ${originalMessage}`,
                 {/* Phase F: Embedded Chromium Browser Subagent Split Pane */}
                 {browserState.isOpen && (
                     <div className="w-[460px] max-w-[44vw] h-full shrink-0 flex relative">
-                        <BrowserPane
-                            state={browserState}
-                            sessionId={activeSessionId || 'default'}
-                            workspaceRoot={rootPath}
-                            onClose={() => {
-                                const bApi = (window.electronAPI || window.api)?.browser;
-                                void bApi?.setOpen?.(false);
-                            }}
-                            onOpenArtifact={(artId) => {
-                                setActiveArtifactId(artId);
-                                setShowArtifactViewer(true);
-                                void refreshArtifacts();
-                            }}
-                            onOpenSecuritySettings={() => openSettingsTab('security')}
-                        />
+                        <Suspense fallback={null}>
+                            <BrowserPane
+                                state={browserState}
+                                sessionId={activeSessionId || 'default'}
+                                workspaceRoot={rootPath}
+                                onClose={() => {
+                                    const bApi = (window.electronAPI || window.api)?.browser;
+                                    void bApi?.setOpen?.(false);
+                                }}
+                                onOpenArtifact={(artId) => {
+                                    setActiveArtifactId(artId);
+                                    setShowArtifactViewer(true);
+                                    void refreshArtifacts();
+                                }}
+                                onOpenSecuritySettings={() => openSettingsTab('security')}
+                            />
+                        </Suspense>
                     </div>
                 )}
 
@@ -10657,195 +10399,203 @@ USER REQUEST: ${originalMessage}`,
             />
 
             {/* Phase D: Persistent Artifact & Review Viewer */}
-            <ArtifactViewerModal
-                open={showArtifactViewer}
-                onClose={() => setShowArtifactViewer(false)}
-                darkMode={themeMode === 'dark'}
-                artifacts={artifacts}
-                activeArtifactId={activeArtifactId}
-                activeSessionId={activeSessionId}
-                onSelectArtifact={(id) => setActiveArtifactId(id)}
-                onAddComment={async ({ artifactId, targetLabel, filePath, lineStart, quote, text }) => {
-                    const artApi = (window.electronAPI || window.api)?.artifacts;
-                    if (!artApi?.addComment) return;
-                    await artApi.addComment({
-                        artifactId,
-                        workspaceRoot: rootPath || null,
-                        targetLabel,
-                        filePath,
-                        lineStart,
-                        quote,
-                        text,
-                        author: 'user',
-                    });
-                    await refreshArtifacts();
-                }}
-                onResolveComment={async (artifactId, commentId, status) => {
-                    const artApi = (window.electronAPI || window.api)?.artifacts;
-                    if (!artApi?.resolveComment) return;
-                    await artApi.resolveComment({
-                        artifactId,
-                        commentId,
-                        status,
-                        workspaceRoot: rootPath || null,
-                    });
-                    await refreshArtifacts();
-                }}
-                onDeleteComment={async (artifactId, commentId) => {
-                    const artApi = (window.electronAPI || window.api)?.artifacts;
-                    if (!artApi?.deleteComment) return;
-                    await artApi.deleteComment({
-                        artifactId,
-                        commentId,
-                        workspaceRoot: rootPath || null,
-                    });
-                    await refreshArtifacts();
-                }}
-                onDeleteArtifact={async (artifactId) => {
-                    const artApi = (window.electronAPI || window.api)?.artifacts;
-                    if (!artApi?.delete) return;
-                    await artApi.delete({ id: artifactId, workspaceRoot: rootPath || null });
-                    if (activeArtifactId === artifactId) setActiveArtifactId(null);
-                    await refreshArtifacts();
-                }}
-                onSendFeedback={async (artifact, formattedFeedback) => {
-                    const artApi = (window.electronAPI || window.api)?.artifacts;
-                    if (artApi?.resolveAllOpenComments) {
-                        await artApi.resolveAllOpenComments({
-                            artifactId: artifact.id,
-                            workspaceRoot: rootPath || null,
-                        });
-                    }
-                    if (artifact.kind === 'plan' && artApi?.setStatus) {
-                        await artApi.setStatus({
-                            id: artifact.id,
-                            status: 'changes_requested',
-                            workspaceRoot: rootPath || null,
-                        });
-                    }
-                    setShowArtifactViewer(false);
-                    await refreshArtifacts();
-                    await handleExecuteAgentPrompt(formattedFeedback, {
-                        bypassPlanGate: artifact.kind !== 'plan',
-                    });
-                }}
-                onApprovePlanArtifact={async (artifact) => {
-                    const artApi = (window.electronAPI || window.api)?.artifacts;
-                    const execPrompt = buildApprovedPlanPrompt(
-                        String(artifact.metadata?.originalPrompt || ''),
-                        artifact
-                    );
-                    if (artApi?.setStatus) {
-                        await artApi.setStatus({
-                            id: artifact.id,
-                            status: 'approved',
-                            workspaceRoot: rootPath || null,
-                        });
-                    }
-                    if (artApi?.resolveAllOpenComments) {
-                        await artApi.resolveAllOpenComments({
-                            artifactId: artifact.id,
-                            workspaceRoot: rootPath || null,
-                        });
-                    }
-                    setShowArtifactViewer(false);
-                    await refreshArtifacts();
-                    await handleExecuteAgentPrompt(execPrompt, { bypassPlanGate: true });
-                }}
-            />
+            {showArtifactViewer && (
+                <Suspense fallback={null}>
+                    <ArtifactViewerModal
+                        open={showArtifactViewer}
+                        onClose={() => setShowArtifactViewer(false)}
+                        darkMode={themeMode === 'dark'}
+                        artifacts={artifacts}
+                        activeArtifactId={activeArtifactId}
+                        activeSessionId={activeSessionId}
+                        onSelectArtifact={(id) => setActiveArtifactId(id)}
+                        onAddComment={async ({ artifactId, targetLabel, filePath, lineStart, quote, text }) => {
+                            const artApi = (window.electronAPI || window.api)?.artifacts;
+                            if (!artApi?.addComment) return;
+                            await artApi.addComment({
+                                artifactId,
+                                workspaceRoot: rootPath || null,
+                                targetLabel,
+                                filePath,
+                                lineStart,
+                                quote,
+                                text,
+                                author: 'user',
+                            });
+                            await refreshArtifacts();
+                        }}
+                        onResolveComment={async (artifactId, commentId, status) => {
+                            const artApi = (window.electronAPI || window.api)?.artifacts;
+                            if (!artApi?.resolveComment) return;
+                            await artApi.resolveComment({
+                                artifactId,
+                                commentId,
+                                status,
+                                workspaceRoot: rootPath || null,
+                            });
+                            await refreshArtifacts();
+                        }}
+                        onDeleteComment={async (artifactId, commentId) => {
+                            const artApi = (window.electronAPI || window.api)?.artifacts;
+                            if (!artApi?.deleteComment) return;
+                            await artApi.deleteComment({
+                                artifactId,
+                                commentId,
+                                workspaceRoot: rootPath || null,
+                            });
+                            await refreshArtifacts();
+                        }}
+                        onDeleteArtifact={async (artifactId) => {
+                            const artApi = (window.electronAPI || window.api)?.artifacts;
+                            if (!artApi?.delete) return;
+                            await artApi.delete({ id: artifactId, workspaceRoot: rootPath || null });
+                            if (activeArtifactId === artifactId) setActiveArtifactId(null);
+                            await refreshArtifacts();
+                        }}
+                        onSendFeedback={async (artifact, formattedFeedback) => {
+                            const artApi = (window.electronAPI || window.api)?.artifacts;
+                            if (artApi?.resolveAllOpenComments) {
+                                await artApi.resolveAllOpenComments({
+                                    artifactId: artifact.id,
+                                    workspaceRoot: rootPath || null,
+                                });
+                            }
+                            if (artifact.kind === 'plan' && artApi?.setStatus) {
+                                await artApi.setStatus({
+                                    id: artifact.id,
+                                    status: 'changes_requested',
+                                    workspaceRoot: rootPath || null,
+                                });
+                            }
+                            setShowArtifactViewer(false);
+                            await refreshArtifacts();
+                            await handleExecuteAgentPrompt(formattedFeedback, {
+                                bypassPlanGate: artifact.kind !== 'plan',
+                            });
+                        }}
+                        onApprovePlanArtifact={async (artifact) => {
+                            const artApi = (window.electronAPI || window.api)?.artifacts;
+                            const execPrompt = buildApprovedPlanPrompt(
+                                String(artifact.metadata?.originalPrompt || ''),
+                                artifact
+                            );
+                            if (artApi?.setStatus) {
+                                await artApi.setStatus({
+                                    id: artifact.id,
+                                    status: 'approved',
+                                    workspaceRoot: rootPath || null,
+                                });
+                            }
+                            if (artApi?.resolveAllOpenComments) {
+                                await artApi.resolveAllOpenComments({
+                                    artifactId: artifact.id,
+                                    workspaceRoot: rootPath || null,
+                                });
+                            }
+                            setShowArtifactViewer(false);
+                            await refreshArtifacts();
+                            await handleExecuteAgentPrompt(execPrompt, { bypassPlanGate: true });
+                        }}
+                    />
+                </Suspense>
+            )}
 
             {/* Phase E: Multi-Agent Manager & Parallel Git Worktrees */}
-            <AgentManagerModal
-                open={showAgentManager}
-                onClose={() => setShowAgentManager(false)}
-                darkMode={themeMode === 'dark'}
-                runs={managedAgents}
-                workspaceRoot={rootPath}
-                availableModels={discoveredModels}
-                acpAgents={acpAgents}
-                onSpawnSubagent={handleSpawnParallelSubagent}
-                onStopRun={(runId) => {
-                    workerCancelMapRef.current.get(runId)?.();
-                    updateManagedAgent(runId, (r) => ({ ...r, status: 'stopped', currentStep: 'Stopped by user.', endedAt: Date.now() }));
-                }}
-                onApprovePermission={async (runId, approvalId, decision) => {
-                    const runObj = managedAgents.find((r) => r.id === runId);
-                    updateManagedAgent(runId, (r) => ({ ...r, status: 'running', pendingApproval: null }));
-                    if (runObj?.engine === 'opencode') {
-                        const mapped = decision === 'always' ? 'auto_approve' : decision === 'allow' ? 'approved' : 'denied';
-                        await (window.electronAPI?.opencode || window.api?.opencode)?.permissionDecision?.(approvalId, mapped);
-                    } else if (runObj?.engine.startsWith('acp:')) {
-                        const mapped = decision === 'always' ? 'auto_approve' : decision === 'allow' ? 'approved' : 'denied';
-                        await (window.electronAPI?.acp || window.api?.acp)?.permissionDecision?.({ approvalId, decision: mapped });
-                    } else {
-                        await fetch('http://localhost:8000/api/coding/command-decision', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ approval_id: approvalId, decision }),
-                        });
-                    }
-                    setManagerBanner(null);
-                }}
-                onInspectWorktreeDiff={async (run) => {
-                    const gitApi = window.electronAPI?.git || api?.git;
-                    if (!rootPath || !run.worktreePath || !gitApi?.worktreeDiff) return '';
-                    const res = await gitApi.worktreeDiff({
-                        rootPath,
-                        worktreePath: run.worktreePath,
-                        branch: run.worktreeBranch,
-                        baseBranch: run.baseBranch,
-                    });
-                    return res?.diff || '';
-                }}
-                onMergeWorktree={async (run) => {
-                    const gitApi = window.electronAPI?.git || api?.git;
-                    if (!rootPath || !run.worktreeBranch || !gitApi?.worktreeMerge) {
-                        return { ok: false, error: 'Missing branch metadata' };
-                    }
-                    const res = await gitApi.worktreeMerge({
-                        rootPath,
-                        worktreePath: run.worktreePath,
-                        branch: run.worktreeBranch,
-                    });
-                    return { ok: Boolean(res?.success), error: res?.error };
-                }}
-                onCreatePullRequest={async (run) => {
-                    const gitApi = window.electronAPI?.git || api?.git;
-                    if (!rootPath || !run.worktreeBranch || !gitApi?.createPullRequest) {
-                        return { ok: false, error: 'Git remote/branch unavailable for PR creation.' };
-                    }
-                    const res = await gitApi.createPullRequest({
-                        rootPath,
-                        worktreePath: run.worktreePath,
-                        branch: run.worktreeBranch,
-                        baseBranch: run.baseBranch,
-                        title: `Shilpi: ${run.title}`,
-                        body: run.summary || run.instruction,
-                    });
-                    return {
-                        ok: Boolean(res?.success),
-                        url: res?.url,
-                        message: res?.message,
-                        error: res?.error,
-                    };
-                }}
-                onDiscardWorktree={async (run) => {
-                    const gitApi = window.electronAPI?.git || api?.git;
-                    if (rootPath && run.worktreePath && gitApi?.worktreeRemove) {
-                        await gitApi.worktreeRemove({
-                            rootPath,
-                            worktreePath: run.worktreePath,
-                            branch: run.worktreeBranch,
-                            deleteBranch: true,
-                        });
-                    }
-                    setManagedAgents((prev) => prev.filter((r) => r.id !== run.id));
-                }}
-                onOpenFolder={(folderPath) => {
-                    void handleOpenOrCreateProject(folderPath);
-                    setShowAgentManager(false);
-                }}
-            />
+            {showAgentManager && (
+                <Suspense fallback={null}>
+                    <AgentManagerModal
+                        open={showAgentManager}
+                        onClose={() => setShowAgentManager(false)}
+                        darkMode={themeMode === 'dark'}
+                        runs={managedAgents}
+                        workspaceRoot={rootPath}
+                        availableModels={discoveredModels}
+                        acpAgents={acpAgents}
+                        onSpawnSubagent={handleSpawnParallelSubagent}
+                        onStopRun={(runId) => {
+                            workerCancelMapRef.current.get(runId)?.();
+                            updateManagedAgent(runId, (r) => ({ ...r, status: 'stopped', currentStep: 'Stopped by user.', endedAt: Date.now() }));
+                        }}
+                        onApprovePermission={async (runId, approvalId, decision) => {
+                            const runObj = managedAgents.find((r) => r.id === runId);
+                            updateManagedAgent(runId, (r) => ({ ...r, status: 'running', pendingApproval: null }));
+                            if (runObj?.engine === 'opencode') {
+                                const mapped = decision === 'always' ? 'auto_approve' : decision === 'allow' ? 'approved' : 'denied';
+                                await (window.electronAPI?.opencode || window.api?.opencode)?.permissionDecision?.(approvalId, mapped);
+                            } else if (runObj?.engine.startsWith('acp:')) {
+                                const mapped = decision === 'always' ? 'auto_approve' : decision === 'allow' ? 'approved' : 'denied';
+                                await (window.electronAPI?.acp || window.api?.acp)?.permissionDecision?.({ approvalId, decision: mapped });
+                            } else {
+                                await fetch('http://localhost:8000/api/coding/command-decision', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ approval_id: approvalId, decision }),
+                                });
+                            }
+                            setManagerBanner(null);
+                        }}
+                        onInspectWorktreeDiff={async (run) => {
+                            const gitApi = window.electronAPI?.git || api?.git;
+                            if (!rootPath || !run.worktreePath || !gitApi?.worktreeDiff) return '';
+                            const res = await gitApi.worktreeDiff({
+                                rootPath,
+                                worktreePath: run.worktreePath,
+                                branch: run.worktreeBranch,
+                                baseBranch: run.baseBranch,
+                            });
+                            return res?.diff || '';
+                        }}
+                        onMergeWorktree={async (run) => {
+                            const gitApi = window.electronAPI?.git || api?.git;
+                            if (!rootPath || !run.worktreeBranch || !gitApi?.worktreeMerge) {
+                                return { ok: false, error: 'Missing branch metadata' };
+                            }
+                            const res = await gitApi.worktreeMerge({
+                                rootPath,
+                                worktreePath: run.worktreePath,
+                                branch: run.worktreeBranch,
+                            });
+                            return { ok: Boolean(res?.success), error: res?.error };
+                        }}
+                        onCreatePullRequest={async (run) => {
+                            const gitApi = window.electronAPI?.git || api?.git;
+                            if (!rootPath || !run.worktreeBranch || !gitApi?.createPullRequest) {
+                                return { ok: false, error: 'Git remote/branch unavailable for PR creation.' };
+                            }
+                            const res = await gitApi.createPullRequest({
+                                rootPath,
+                                worktreePath: run.worktreePath,
+                                branch: run.worktreeBranch,
+                                baseBranch: run.baseBranch,
+                                title: `Shilpi: ${run.title}`,
+                                body: run.summary || run.instruction,
+                            });
+                            return {
+                                ok: Boolean(res?.success),
+                                url: res?.url,
+                                message: res?.message,
+                                error: res?.error,
+                            };
+                        }}
+                        onDiscardWorktree={async (run) => {
+                            const gitApi = window.electronAPI?.git || api?.git;
+                            if (rootPath && run.worktreePath && gitApi?.worktreeRemove) {
+                                await gitApi.worktreeRemove({
+                                    rootPath,
+                                    worktreePath: run.worktreePath,
+                                    branch: run.worktreeBranch,
+                                    deleteBranch: true,
+                                });
+                            }
+                            setManagedAgents((prev) => prev.filter((r) => r.id !== run.id));
+                        }}
+                        onOpenFolder={(folderPath) => {
+                            void handleOpenOrCreateProject(folderPath);
+                            setShowAgentManager(false);
+                        }}
+                    />
+                </Suspense>
+            )}
 
             {/* Phase E: Non-intrusive Subagent Approval/Completion Toast */}
             {managerBanner && !showAgentManager && (
@@ -10900,29 +10650,33 @@ USER REQUEST: ${originalMessage}`,
             )}
 
             {/* Settings Modal */}
-            <SettingsModal
-                open={showSettingsModal}
-                onClose={() => setShowSettingsModal(false)}
-                initialTab={settingsInitialTab}
-                workspaceRoot={rootPath}
-                themeMode={themeMode}
-                onSelectTheme={setThemeMode}
-                fontSize={fontSize}
-                onChangeFontSize={setFontSize}
-                tabSize={tabSize}
-                onChangeTabSize={setTabSize}
-                minimap={minimap}
-                onToggleMinimap={() => setMinimap(!minimap)}
-                askBeforeEditing={askBeforeEditing}
-                onToggleAskBeforeEditing={() => setAskBeforeEditing(!askBeforeEditing)}
-                agentEngine={agentEngine}
-                onChangeAgentEngine={setAgentEngine}
-                providerSettings={providerSettings}
-                onChangeProviderSettings={setProviderSettings}
-                onProtocolsOrContextChanged={() => {
-                    void refreshContextAndProtocols();
-                }}
-            />
+            {showSettingsModal && (
+                <Suspense fallback={null}>
+                    <SettingsModal
+                        open={showSettingsModal}
+                        onClose={() => setShowSettingsModal(false)}
+                        initialTab={settingsInitialTab}
+                        workspaceRoot={rootPath}
+                        themeMode={themeMode}
+                        onSelectTheme={setThemeMode}
+                        fontSize={fontSize}
+                        onChangeFontSize={setFontSize}
+                        tabSize={tabSize}
+                        onChangeTabSize={setTabSize}
+                        minimap={minimap}
+                        onToggleMinimap={() => setMinimap(!minimap)}
+                        askBeforeEditing={askBeforeEditing}
+                        onToggleAskBeforeEditing={() => setAskBeforeEditing(!askBeforeEditing)}
+                        agentEngine={agentEngine}
+                        onChangeAgentEngine={setAgentEngine}
+                        providerSettings={providerSettings}
+                        onChangeProviderSettings={setProviderSettings}
+                        onProtocolsOrContextChanged={() => {
+                            void refreshContextAndProtocols();
+                        }}
+                    />
+                </Suspense>
+            )}
 
             {/* Quick Open & Command Palette Modal */}
             <QuickOpenModal
@@ -11029,19 +10783,27 @@ USER REQUEST: ${originalMessage}`,
             ) : null)}
 
             {/* Task Runner Modal */}
-            <TaskRunnerModal
-                open={showTaskRunnerModal}
-                tasks={detectedTasks}
-                onClose={() => setShowTaskRunnerModal(false)}
-                onRunTask={handleRunTask}
-            />
+            {showTaskRunnerModal && (
+                <Suspense fallback={null}>
+                    <TaskRunnerModal
+                        open={showTaskRunnerModal}
+                        tasks={detectedTasks}
+                        onClose={() => setShowTaskRunnerModal(false)}
+                        onRunTask={handleRunTask}
+                    />
+                </Suspense>
+            )}
 
             {/* Developer Workspace Diagnostics Modal (Step 0) */}
-            <WorkspaceDiagnosticsModal
-                open={showDiagnosticsModal}
-                onClose={() => setShowDiagnosticsModal(false)}
-                currentRoot={rootPath}
-            />
+            {showDiagnosticsModal && (
+                <Suspense fallback={null}>
+                    <WorkspaceDiagnosticsModal
+                        open={showDiagnosticsModal}
+                        onClose={() => setShowDiagnosticsModal(false)}
+                        currentRoot={rootPath}
+                    />
+                </Suspense>
+            )}
 
             {/* New Project Modal */}
             <NewProjectModal

@@ -2,9 +2,9 @@
 
 Auto-generated from `desktop/src/renderer/src/components/`. Do not hand-edit.
 
-Total UI component/module files: **142** across **7** surface groups.
+Total UI component/module files: **143** across **7** surface groups.
 
-## CodeEditor (52)
+## CodeEditor (53)
 
 - `CodeEditor/ActivityRail.tsx`
 - `CodeEditor/AgentManagerModal.tsx`
@@ -58,6 +58,7 @@ Total UI component/module files: **142** across **7** surface groups.
 - `CodeEditor/terminalShellIntegration.ts`
 - `CodeEditor/turnProgressHelpers.ts`
 - `CodeEditor/workspaceDrag.ts`
+- `CodeEditor/workspaceTreeHelpers.ts`
 
 ## ContentCreator (18)
 

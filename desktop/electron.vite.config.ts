@@ -26,6 +26,54 @@ export default defineConfig({
                 '@': resolve('src/renderer/src')
             }
         },
+        build: {
+            chunkSizeWarningLimit: 3500,
+            rollupOptions: {
+                output: {
+                    manualChunks(id) {
+                        const norm = id.replace(/\\/g, '/')
+                        if (!norm.includes('/node_modules/')) return undefined
+                        if (norm.includes('/monaco-editor/') || norm.includes('/@monaco-editor/')) {
+                            return 'vendor-monaco'
+                        }
+                        if (norm.includes('/three/')) {
+                            return 'vendor-three'
+                        }
+                        if (norm.includes('/xterm/') || norm.includes('/xterm-addon-')) {
+                            return 'vendor-xterm'
+                        }
+                        if (
+                            norm.includes('/react-markdown/') ||
+                            norm.includes('/remark-') ||
+                            norm.includes('/rehype-') ||
+                            norm.includes('/unified/') ||
+                            norm.includes('/mdast-') ||
+                            norm.includes('/micromark')
+                        ) {
+                            return 'vendor-markdown'
+                        }
+                        if (
+                            norm.includes('/lucide-react/') ||
+                            norm.includes('/framer-motion/') ||
+                            norm.includes('/lightweight-charts/') ||
+                            norm.includes('/@radix-ui/')
+                        ) {
+                            return 'vendor-ui'
+                        }
+                        if (
+                            norm.includes('/react/') ||
+                            norm.includes('/react-dom/') ||
+                            norm.includes('/react-router-dom/') ||
+                            norm.includes('/scheduler/') ||
+                            norm.includes('/zustand/')
+                        ) {
+                            return 'vendor-react'
+                        }
+                        return undefined
+                    }
+                }
+            }
+        },
         plugins: [react()]
     }
 })

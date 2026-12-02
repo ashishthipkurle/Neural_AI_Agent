@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, Suspense } from "react";
 import TopBar from "./components/TopBar";
 import Sidebar from "./components/Sidebar";
 import AIGlobe from "./components/AIGlobe";
@@ -7,22 +7,24 @@ import SuggestionChips from "./components/SuggestionChips";
 import ReplyCard from "./components/ReplyCard";
 import Composer from "./components/Composer";
 
-// Existing Overlays & Views
+// Existing Overlays & Views (Heavy workbench views code-split on demand)
 import EdgeLights from "./components/EdgeLights";
-import CodeEditorView from "./components/CodeEditor/CodeEditorView";
-import Dashboard from "./components/Dashboard/Dashboard";
-import TradingTerminal from "./components/Dashboard/TradingTerminal";
-import CyberSecurityView from "./components/Dashboard/CyberSecurityView";
-import WorkflowBuilderView from "./components/Dashboard/WorkflowBuilderView";
-import ComputerControlView from "./components/Dashboard/ComputerControlView";
-import ContentCreatorView from "./components/Dashboard/ContentCreatorView";
+const CodeEditorView = React.lazy(() => import("./components/CodeEditor/CodeEditorView"));
+const Dashboard = React.lazy(() => import("./components/Dashboard/Dashboard"));
+const TradingTerminal = React.lazy(() => import("./components/Dashboard/TradingTerminal"));
+const CyberSecurityView = React.lazy(() => import("./components/Dashboard/CyberSecurityView"));
+const WorkflowBuilderView = React.lazy(() => import("./components/Dashboard/WorkflowBuilderView"));
+const ComputerControlView = React.lazy(() => import("./components/Dashboard/ComputerControlView"));
+const ContentCreatorView = React.lazy(() => import("./components/Dashboard/ContentCreatorView"));
 
 // Hooks
 import { useSystemStats } from "./hooks/useSystemStats";
 import { useAudioLevels } from "./hooks/useAudioLevels";
 import { useAIState } from "./hooks/useAIState";
 import DebugOverlay from "./components/DebugOverlay";
-import { UnifiedSettingsModal } from "./components/Settings/UnifiedSettingsModal";
+const UnifiedSettingsModal = React.lazy(() =>
+  import("./components/Settings/UnifiedSettingsModal").then((m) => ({ default: m.UnifiedSettingsModal }))
+);
 import { fetchUnifiedLlmSettings, syncProviderSettingsToFrontend } from "./lib/llmSettings";
 import { safeSet, safeGet } from "./lib/safeStorage";
 
@@ -643,78 +645,84 @@ export default function App() {
       />
 
       {/* Specialized Agent Views (Kept mounted once opened so running tasks & streams persist across switches) */}
-      {mountedAgents.has("coding") && (
-        <div className={activeAgent === "coding" ? "" : "hidden"} aria-hidden={activeAgent !== "coding"}>
-          <CodeEditorView
-            onClose={handleCloseToGeneral}
-            initialProjectPath={codeEditorProjectPath}
+      <Suspense fallback={null}>
+        {mountedAgents.has("coding") && (
+          <div className={activeAgent === "coding" ? "" : "hidden"} aria-hidden={activeAgent !== "coding"}>
+            <CodeEditorView
+              onClose={handleCloseToGeneral}
+              initialProjectPath={codeEditorProjectPath}
+              isSidebarCollapsed={isSidebarCollapsed}
+              isActive={activeAgent === "coding"}
+            />
+          </div>
+        )}
+        {mountedAgents.has("trading") && (
+          <div className={activeAgent === "trading" ? "" : "hidden"} aria-hidden={activeAgent !== "trading"}>
+            <TradingTerminal
+              onClose={() => handleSelectAgent("general")}
+              isSidebarCollapsed={isSidebarCollapsed}
+              isActive={activeAgent === "trading"}
+            />
+          </div>
+        )}
+        {mountedAgents.has("hacking") && (
+          <div className={activeAgent === "hacking" ? "" : "hidden"} aria-hidden={activeAgent !== "hacking"}>
+            <CyberSecurityView
+              onClose={() => handleSelectAgent("general")}
+              isSidebarCollapsed={isSidebarCollapsed}
+              isActive={activeAgent === "hacking"}
+            />
+          </div>
+        )}
+        {mountedAgents.has("computer_control") && (
+          <div className={activeAgent === "computer_control" ? "" : "hidden"} aria-hidden={activeAgent !== "computer_control"}>
+            <ComputerControlView
+              onClose={() => handleSelectAgent("general")}
+              isSidebarCollapsed={isSidebarCollapsed}
+            />
+          </div>
+        )}
+        {mountedAgents.has("workflow") && (
+          <div className={activeAgent === "workflow" ? "" : "hidden"} aria-hidden={activeAgent !== "workflow"}>
+            <WorkflowBuilderView
+              onClose={() => handleSelectAgent("general")}
+              isSidebarCollapsed={isSidebarCollapsed}
+              isActive={activeAgent === "workflow"}
+            />
+          </div>
+        )}
+        {mountedAgents.has("content_creator") && (
+          <div className={activeAgent === "content_creator" ? "" : "hidden"} aria-hidden={activeAgent !== "content_creator"}>
+            <ContentCreatorView
+              onClose={() => handleSelectAgent("general")}
+              isSidebarCollapsed={isSidebarCollapsed}
+              isActive={activeAgent === "content_creator"}
+            />
+          </div>
+        )}
+        {showDashboard && (
+          <Dashboard
+            isOpen={showDashboard}
             isSidebarCollapsed={isSidebarCollapsed}
-            isActive={activeAgent === "coding"}
+            onClose={() => {
+              setShowDashboard(false);
+              if (activeFeature === "dashboard" || activeFeature === "system_analysis") {
+                setActiveFeature(null);
+              }
+            }}
           />
-        </div>
-      )}
-      {mountedAgents.has("trading") && (
-        <div className={activeAgent === "trading" ? "" : "hidden"} aria-hidden={activeAgent !== "trading"}>
-          <TradingTerminal
-            onClose={() => handleSelectAgent("general")}
-            isSidebarCollapsed={isSidebarCollapsed}
-            isActive={activeAgent === "trading"}
+        )}
+        {showGlobalSettings && (
+          <UnifiedSettingsModal
+            open={showGlobalSettings}
+            onClose={() => {
+              setShowGlobalSettings(false);
+              setGlobalSettingsTab("routing");
+            }}
+            initialTab={globalSettingsTab as any}
           />
-        </div>
-      )}
-      {mountedAgents.has("hacking") && (
-        <div className={activeAgent === "hacking" ? "" : "hidden"} aria-hidden={activeAgent !== "hacking"}>
-          <CyberSecurityView
-            onClose={() => handleSelectAgent("general")}
-            isSidebarCollapsed={isSidebarCollapsed}
-            isActive={activeAgent === "hacking"}
-          />
-        </div>
-      )}
-      {mountedAgents.has("computer_control") && (
-        <div className={activeAgent === "computer_control" ? "" : "hidden"} aria-hidden={activeAgent !== "computer_control"}>
-          <ComputerControlView
-            onClose={() => handleSelectAgent("general")}
-            isSidebarCollapsed={isSidebarCollapsed}
-          />
-        </div>
-      )}
-      {mountedAgents.has("workflow") && (
-        <div className={activeAgent === "workflow" ? "" : "hidden"} aria-hidden={activeAgent !== "workflow"}>
-          <WorkflowBuilderView
-            onClose={() => handleSelectAgent("general")}
-            isSidebarCollapsed={isSidebarCollapsed}
-            isActive={activeAgent === "workflow"}
-          />
-        </div>
-      )}
-      {mountedAgents.has("content_creator") && (
-        <div className={activeAgent === "content_creator" ? "" : "hidden"} aria-hidden={activeAgent !== "content_creator"}>
-          <ContentCreatorView
-            onClose={() => handleSelectAgent("general")}
-            isSidebarCollapsed={isSidebarCollapsed}
-            isActive={activeAgent === "content_creator"}
-          />
-        </div>
-      )}
-      <Dashboard
-        isOpen={showDashboard}
-        isSidebarCollapsed={isSidebarCollapsed}
-        onClose={() => {
-          setShowDashboard(false);
-          if (activeFeature === "dashboard" || activeFeature === "system_analysis") {
-            setActiveFeature(null);
-          }
-        }}
-      />
-      <UnifiedSettingsModal
-        open={showGlobalSettings}
-        onClose={() => {
-          setShowGlobalSettings(false);
-          setGlobalSettingsTab("routing");
-        }}
-        initialTab={globalSettingsTab as any}
-      />
+        )}
+      </Suspense>
     </div>
   );
 }
