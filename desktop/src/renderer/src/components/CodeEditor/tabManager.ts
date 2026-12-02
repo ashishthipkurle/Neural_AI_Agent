@@ -148,3 +148,46 @@ export function markTabModified(tabs: TabFile[], path: string, modified: boolean
         return t;
     });
 }
+
+/**
+ * Resolves the secondary split-editor file path after tabs change (close / closeOthers / closeAll).
+ */
+export function resolveSplitAfterClose(
+    remainingPaths: string[],
+    currentSplitPath: string | null,
+    nextPrimaryPath: string | null
+): string | null {
+    if (!currentSplitPath || remainingPaths.length === 0) return null;
+    if (remainingPaths.includes(currentSplitPath)) {
+        return currentSplitPath;
+    }
+    const fallback = remainingPaths.find((p) => p !== nextPrimaryPath);
+    return fallback ?? null;
+}
+
+/**
+ * Deterministic fallback formatter when a language lacks a rich LSP/Monaco formatter
+ * or before saving: trims trailing spaces, normalizes line endings, ensures final newline,
+ * and formats valid JSON cleanly.
+ */
+export function formatTextDeterministic(content: string, language: string, tabSize = 2): string {
+    const raw = String(content ?? '');
+    const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+    const lang = String(language || '').toLowerCase();
+
+    if (lang === 'json' || lang === 'jsonc') {
+        try {
+            const parsed = JSON.parse(raw);
+            return JSON.stringify(parsed, null, Math.max(2, Math.min(8, tabSize))) + eol;
+        } catch {
+            // Fall back to line hygiene for JSONC or partial JSON
+        }
+    }
+
+    const lines = raw.split(/\r?\n/).map((line) => line.replace(/[ \t]+$/g, ''));
+    while (lines.length > 1 && lines[lines.length - 1] === '') {
+        lines.pop();
+    }
+    const joined = lines.join(eol);
+    return joined.length > 0 ? `${joined}${eol}` : '';
+}

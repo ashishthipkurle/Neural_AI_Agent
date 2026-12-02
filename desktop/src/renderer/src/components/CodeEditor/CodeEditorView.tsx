@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, Suspense } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Check, FolderOpen, ChevronRight, ChevronDown, FileText, Folder, Send, Sparkles, Code2, Wand2, Plus, FilePlus, Save, Copy, Scissors, Clipboard, RotateCcw, RotateCw, Eye, EyeOff, Terminal, Settings, GitBranch, Play, Square, Pause, ArrowDown, ArrowUp, CornerDownRight } from 'lucide-react';
+import { X, Check, FolderOpen, ChevronRight, ChevronDown, FileText, Folder, Send, Sparkles, Code2, Wand2, Plus, FilePlus, Save, Copy, Scissors, Clipboard, RotateCcw, RotateCw, Eye, EyeOff, Terminal, Settings, GitBranch, Play, Square, Pause, ArrowDown, ArrowUp, CornerDownRight, Columns } from 'lucide-react';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 import TerminalPanel from './TerminalPanel';
 import { DiffPreview } from './DiffPreview';
@@ -32,7 +32,7 @@ import type { ProblemItem, OutputLogItem, DebugConsoleEntry } from './TerminalPa
 import type { DetectedTask, DebugLaunchConfig, DebugStackFrame, DiscoveredTestSuite, DiscoveredTestCase, TestRunResult, AcpAgentEntry, ContextSkillItem, ArtifactRecord, BrowserStateSnapshot } from '../../types/electron';
 import type { ManagedAgentRun } from './AgentManagerModal';
 import { extractPlanBlock, buildApprovedPlanPrompt } from './artifactHelpers';
-import { openTab, closeTab, closeOtherTabs, closeTabsToRight, reorderTabs, markTabModified } from './tabManager';
+import { openTab, closeTab, closeOtherTabs, closeTabsToRight, reorderTabs, markTabModified, resolveSplitAfterClose, formatTextDeterministic } from './tabManager';
 import { registerMonacoThemes, convertVsCodeThemeToMonaco, sanitizeExtensionThemeId } from '../../theme/monacoThemes';
 import type { ThemeMode } from '../../theme/tokens';
 import type { AgentStatus, AgentEngineMode, AgentPlanningMode, ProviderSettingsConfig, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
@@ -631,6 +631,12 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const [conflictWidgetPositions, setConflictWidgetPositions] = useState<Array<{ block: MergeConflictBlock; top: number; left: number; editorHeight: number }>>([]);
     const [activeConflictIndex, setActiveConflictIndex] = useState<number>(0);
     const [editorMountedSeq, setEditorMountedSeq] = useState(0);
+    const [splitEditorFile, setSplitEditorFile] = useState<string | null>(null);
+    const [focusedEditorPane, setFocusedEditorPane] = useState<'primary' | 'split'>('primary');
+    const splitEditorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+    const [formatOnSave, setFormatOnSave] = useState<boolean>(() => safeGet('shilpi_format_on_save') === '1');
+    const formatOnSaveRef = useRef<boolean>(formatOnSave);
+    formatOnSaveRef.current = formatOnSave;
     const inlineProviderDisposableRef = useRef<monaco.IDisposable | null>(null);
     const markerDisposableRef = useRef<monaco.IDisposable | null>(null);
     const monacoApiRef = useRef<typeof monaco>(monaco);
@@ -644,6 +650,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         if (!isActive) return;
         const raf = window.requestAnimationFrame(() => {
             editorRef.current?.layout();
+            splitEditorRef.current?.layout();
             window.dispatchEvent(new Event('resize'));
         });
         return () => window.cancelAnimationFrame(raf);
@@ -3971,11 +3978,78 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         }
     };
 
+    const handleSplitEditorRight = useCallback((explicitPath?: string | null) => {
+        const target = explicitPath || activeFileRef.current || openFilesRef.current[0]?.path || null;
+        if (!target) return;
+        if (!explicitPath && splitEditorFile) {
+            setSplitEditorFile(null);
+            setFocusedEditorPane('primary');
+            return;
+        }
+        setSplitEditorFile(target);
+        setFocusedEditorPane('split');
+    }, [splitEditorFile]);
+
+    const toggleFormatOnSave = useCallback(() => {
+        setFormatOnSave((prev) => {
+            const next = !prev;
+            safeSet('shilpi_format_on_save', next ? '1' : '0');
+            return next;
+        });
+    }, []);
+
+    const formatActiveDocument = useCallback(async (
+        explicitPath?: string | null,
+        explicitEditor?: monaco.editor.IStandaloneCodeEditor | null
+    ): Promise<string | null> => {
+        const targetIsSplit = !explicitPath && focusedEditorPane === 'split' && Boolean(splitEditorFile);
+        const targetPath = explicitPath || (targetIsSplit ? splitEditorFile : activeFileRef.current);
+        if (!targetPath) return null;
+        const targetEd = explicitEditor || (targetIsSplit && splitEditorRef.current ? splitEditorRef.current : editorRef.current);
+        const fileObj = openFilesRef.current.find((f) => f.path === targetPath);
+        if (!fileObj || fileObj.isDiff || fileObj.isBinary) return fileObj?.content ?? null;
+
+        const beforeVal = targetEd?.getModel()?.getValue() ?? fileObj.content;
+        try {
+            const act = targetEd?.getAction('editor.action.formatDocument');
+            if (act) {
+                await act.run();
+            }
+        } catch {
+            // Fall through to deterministic cleanup formatter
+        }
+
+        const afterMonaco = targetEd?.getModel()?.getValue() ?? beforeVal;
+        if (afterMonaco !== beforeVal) {
+            updateFileContent(targetPath, afterMonaco);
+            return afterMonaco;
+        }
+
+        const cleaned = formatTextDeterministic(afterMonaco, fileObj.language || getLanguage(targetPath), tabSize);
+        if (cleaned !== afterMonaco) {
+            const model = targetEd?.getModel();
+            if (model) {
+                model.setValue(cleaned);
+            }
+            updateFileContent(targetPath, cleaned);
+            return cleaned;
+        }
+        return afterMonaco;
+    }, [focusedEditorPane, splitEditorFile, tabSize]);
+
     const handleSaveActiveFile = async () => {
-        if (!activeFile) return;
-        const current = openFiles.find(f => f.path === activeFile);
+        const targetPath = (focusedEditorPane === 'split' && splitEditorFile) ? splitEditorFile : activeFileRef.current;
+        if (!targetPath) return;
+        const current = openFilesRef.current.find(f => f.path === targetPath);
         if (!current) return;
-        await saveFileToBackend(current.path, current.content, current.name);
+        let contentToSave = current.content;
+        if (formatOnSaveRef.current && !current.isDiff && !current.isBinary) {
+            const formatted = await formatActiveDocument(current.path);
+            if (formatted !== null) {
+                contentToSave = formatted;
+            }
+        }
+        await saveFileToBackend(current.path, contentToSave, current.name);
     };
 
     // ─── Phase B: Inline Edit Handlers ───────────────────────────────
@@ -4394,6 +4468,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         const res = closeOtherTabs(openFiles, keepPath);
         setOpenFiles(res.tabs);
         setActiveFile(res.nextActivePath);
+        setSplitEditorFile((cur) => resolveSplitAfterClose(res.tabs.map((t) => t.path), cur, res.nextActivePath));
     };
 
     const handleCloseTabsToRight = (targetPath: string) => {
@@ -4407,6 +4482,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         const res = closeTabsToRight(openFiles, targetPath);
         setOpenFiles(res.tabs);
         setActiveFile(res.nextActivePath);
+        setSplitEditorFile((cur) => resolveSplitAfterClose(res.tabs.map((t) => t.path), cur, res.nextActivePath));
     };
 
     const handleCloseAllTabs = () => {
@@ -4416,6 +4492,8 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         }
         setOpenFiles([]);
         setActiveFile(null);
+        setSplitEditorFile(null);
+        setFocusedEditorPane('primary');
     };
 
     const handleReorderTabs = (fromIdx: number, toIdx: number) => {
@@ -4849,7 +4927,29 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             category: 'Edit',
             shortcut: 'Shift+Alt+F',
             action: () => {
-                editorRef.current?.trigger('keyboard', 'editor.action.formatDocument', null);
+                void formatActiveDocument();
+            }
+        },
+        {
+            id: 'editor:toggle-format-on-save',
+            title: 'Editor: Toggle Format on Save',
+            category: 'Preferences',
+            action: toggleFormatOnSave
+        },
+        {
+            id: 'view:split-editor',
+            title: 'View: Split Editor Right',
+            category: 'View',
+            shortcut: 'Ctrl+\\',
+            action: () => handleSplitEditorRight()
+        },
+        {
+            id: 'view:close-split-editor',
+            title: 'View: Close Split Editor',
+            category: 'View',
+            action: () => {
+                setSplitEditorFile(null);
+                setFocusedEditorPane('primary');
             }
         },
         {
@@ -5019,7 +5119,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                         action: () => {
                             console.log(`[extension] Executed ${cmd.command} (${ext.id})`);
                             if (cmd.command.toLowerCase().includes('format')) {
-                                editorRef.current?.getAction('editor.action.formatDocument')?.run();
+                                void formatActiveDocument();
                             } else if (cmd.command.toLowerCase().includes('graph')) {
                                 setShowGitGraph(true);
                             }
@@ -5232,6 +5332,16 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 setWordWrap(prev => (prev === 'on' ? 'off' : 'on'));
                 return;
             }
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === '\\') {
+                e.preventDefault();
+                handleSplitEditorRight();
+                return;
+            }
+            if (e.shiftKey && e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'f') {
+                e.preventDefault();
+                void formatActiveDocument();
+                return;
+            }
             // Phase B: Escape to close inline edit
             if (e.key === 'Escape' && inlineEditVisible) {
                 handleInlineEditReject();
@@ -5241,7 +5351,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
 
         window.addEventListener('keydown', handleGlobalKeyDown);
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, [isActive, activeFile, openFiles, rootPath, handleSaveActiveFile, inlineEditVisible, editorSelectionText, handleInlineEditOpen, handleInlineEditReject, activeProfile, openSettingsTab]);
+    }, [isActive, activeFile, openFiles, rootPath, handleSaveActiveFile, handleSplitEditorRight, formatActiveDocument, inlineEditVisible, editorSelectionText, handleInlineEditOpen, handleInlineEditReject, activeProfile, openSettingsTab]);
 
     // Load children when folder is expanded
     const loadChildren = async (node: FileNode): Promise<FileNode[]> => {
@@ -5411,11 +5521,15 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         lspDidClose(path, resolveRootForFile(path, workspaceRootsRef.current, rootPathRef.current));
         setOpenFiles(prev => {
             const remaining = prev.filter(f => f.path !== path);
+            let nextPrimary = activeFile;
             if (activeFile === path && remaining.length > 0) {
-                setActiveFile(remaining[remaining.length - 1].path);
+                nextPrimary = remaining[remaining.length - 1].path;
+                setActiveFile(nextPrimary);
             } else if (remaining.length === 0) {
+                nextPrimary = null;
                 setActiveFile(null);
             }
+            setSplitEditorFile((cur) => resolveSplitAfterClose(remaining.map((f) => f.path), cur, nextPrimary));
             return remaining;
         });
     };
@@ -5424,10 +5538,11 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         setOpenFiles(prev => prev.map(f => f.path === path ? { ...f, content, modified: true } : f));
     };
 
-    const handleEditorChange = (value: string) => {
-        if (!activeFile) return;
-        updateFileContent(activeFile, value);
-        const changedPath = activeFile;
+    const handleEditorChange = (value: string, explicitPath?: string | null) => {
+        const targetPath = explicitPath || activeFile;
+        if (!targetPath) return;
+        updateFileContent(targetPath, value);
+        const changedPath = targetPath;
         if (lspChangeTimerRef.current) clearTimeout(lspChangeTimerRef.current);
         lspChangeTimerRef.current = setTimeout(() => {
             lspDidChange(changedPath, value, resolveRootForFile(changedPath, workspaceRootsRef.current, rootPathRef.current));
@@ -5839,12 +5954,7 @@ User request: ${requestText}
     }, [scheduleLiveWorkspaceRefresh]);
 
     const saveCurrentFile = () => {
-        if (currentFile) {
-            console.log('💾 Manual Save Triggered via Ctrl+S');
-            saveFileToBackend(currentFile.path, currentFile.content);
-        } else {
-            console.log('⚠️ No active file to save');
-        }
+        void handleSaveActiveFile();
     };
 
     // Update ref for keyboard shortcuts
@@ -9533,6 +9643,30 @@ USER REQUEST: ${originalMessage}`,
                                 No open files
                             </div>
                         )}
+                        {projectOpenFiles.length > 0 && (
+                            <div className="ml-auto flex items-center gap-0.5 px-1.5 shrink-0 border-l border-[rgba(22,21,40,0.06)] dark:border-white/[0.06] bg-[#f4f5fa] dark:bg-[#161522] sticky right-0">
+                                <button
+                                    type="button"
+                                    onClick={() => void formatActiveDocument()}
+                                    title="Format Document (Shift+Alt+F)"
+                                    className="p-1.5 rounded-md text-[var(--ink-3)] hover:text-[var(--ink)] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.06] transition-colors"
+                                >
+                                    <Wand2 size={13} />
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleSplitEditorRight()}
+                                    title={splitEditorFile ? 'Close Split Editor (Ctrl+\\)' : 'Split Editor Right (Ctrl+\\)'}
+                                    className={`p-1.5 rounded-md transition-colors ${
+                                        splitEditorFile
+                                            ? 'bg-[var(--brand)]/12 text-[var(--brand)] dark:text-[#a792ff]'
+                                            : 'text-[var(--ink-3)] hover:text-[var(--ink)] dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.06]'
+                                    }`}
+                                >
+                                    <Columns size={13} />
+                                </button>
+                            </div>
+                        )}
                     </div>
 
                     {/* Breadcrumbs Row + Minimap quick toggle */}
@@ -9748,71 +9882,171 @@ USER REQUEST: ${originalMessage}`,
                                                 </button>
                                             </div>
                                         )}
-                                        <Editor
-                                            height="100%"
-                                            path={effectiveActiveFile}
-                                            defaultLanguage={getLanguage(effectiveActiveFile)}
-                                            defaultValue={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
-                                            value={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
-                                            theme={customMonacoThemeId || (themeMode === 'dark' ? 'neural-dark' : 'neural-light')}
-                                            beforeMount={(monacoInstance) => {
-                                                registerMonacoThemes(monacoInstance);
-                                                if (!customMonacoThemeId) {
-                                                    monacoInstance.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
-                                                }
-                                            }}
-                                            onMount={handleEditorDidMount}
-                                            onValidate={() => {
-                                                syncMonacoMarkers(monacoApiRef.current || monaco);
-                                            }}
-                                            onChange={(value) => {
-                                                if (value !== undefined) handleEditorChange(value);
-                                            }}
-                                            options={{
-                                                glyphMargin: true,
-                                                minimap: {
-                                                    enabled: minimap,
-                                                    side: 'right',
-                                                    size: 'proportional',
-                                                    renderCharacters: true,
-                                                    scale: 1,
-                                                    maxColumn: 120,
-                                                    showSlider: 'always',
-                                                    autohide: 'none',
-                                                },
-                                                fontSize: fontSize,
-                                                tabSize: tabSize,
-                                                wordWrap: wordWrap,
-                                                fontFamily: "'Geist Mono', monospace",
-                                                lineHeight: 24,
-                                                padding: { top: 14 },
-                                                scrollBeyondLastLine: false,
-                                                smoothScrolling: true,
-                                                cursorBlinking: "smooth",
-                                                cursorSmoothCaretAnimation: "on",
-                                                renderLineHighlight: "all",
-                                                bracketPairColorization: { enabled: true },
-                                                guides: {
-                                                indentation: true,
-                                                bracketPairs: true
-                                            },
-                                            automaticLayout: true,
-                                            suggestOnTriggerCharacters: true,
-                                            quickSuggestions: { other: true, comments: false, strings: true },
-                                            wordBasedSuggestions: 'allDocuments',
-                                            suggest: {
-                                                showKeywords: true,
-                                                showSnippets: true,
-                                                showWords: true,
-                                                showFunctions: true,
-                                                showClasses: true,
-                                                preview: true,
-                                                insertMode: 'insert'
-                                            },
-                                                acceptSuggestionOnEnter: 'smart',
-                                                tabCompletion: 'on'
-                                            }}
-                                        />
+                                        {(() => {
+                                            const splitFileObj = splitEditorFile
+                                                ? projectOpenFiles.find((f) => f.path === splitEditorFile && !f.isDiff && !f.isBinary) || null
+                                                : null;
+                                            return (
+                                                <div className="flex-1 min-w-0 min-h-0 flex">
+                                                    <div
+                                                        onMouseDown={() => setFocusedEditorPane('primary')}
+                                                        className={`flex-1 min-w-0 min-h-0 relative ${
+                                                            splitFileObj && focusedEditorPane === 'primary'
+                                                                ? 'ring-1 ring-inset ring-[var(--brand)]/35'
+                                                                : ''
+                                                        }`}
+                                                    >
+                                                        <Editor
+                                                            height="100%"
+                                                            path={effectiveActiveFile}
+                                                            defaultLanguage={getLanguage(effectiveActiveFile)}
+                                                            defaultValue={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
+                                                            value={openFiles.find(f => f.path === effectiveActiveFile)?.content || ''}
+                                                            theme={customMonacoThemeId || (themeMode === 'dark' ? 'neural-dark' : 'neural-light')}
+                                                            beforeMount={(monacoInstance) => {
+                                                                registerMonacoThemes(monacoInstance);
+                                                                if (!customMonacoThemeId) {
+                                                                    monacoInstance.editor.setTheme(themeMode === 'dark' ? 'neural-dark' : 'neural-light');
+                                                                }
+                                                            }}
+                                                            onMount={handleEditorDidMount}
+                                                            onValidate={() => {
+                                                                syncMonacoMarkers(monacoApiRef.current || monaco);
+                                                            }}
+                                                            onChange={(value) => {
+                                                                if (value !== undefined) handleEditorChange(value);
+                                                            }}
+                                                            options={{
+                                                                glyphMargin: true,
+                                                                minimap: {
+                                                                    enabled: minimap,
+                                                                    side: 'right',
+                                                                    size: 'proportional',
+                                                                    renderCharacters: true,
+                                                                    scale: 1,
+                                                                    maxColumn: 120,
+                                                                    showSlider: 'always',
+                                                                    autohide: 'none',
+                                                                },
+                                                                fontSize: fontSize,
+                                                                tabSize: tabSize,
+                                                                wordWrap: wordWrap,
+                                                                fontFamily: "'Geist Mono', monospace",
+                                                                lineHeight: 24,
+                                                                padding: { top: 14 },
+                                                                scrollBeyondLastLine: false,
+                                                                smoothScrolling: true,
+                                                                cursorBlinking: "smooth",
+                                                                cursorSmoothCaretAnimation: "on",
+                                                                renderLineHighlight: "all",
+                                                                bracketPairColorization: { enabled: true },
+                                                                guides: {
+                                                                    indentation: true,
+                                                                    bracketPairs: true
+                                                                },
+                                                                automaticLayout: true,
+                                                                suggestOnTriggerCharacters: true,
+                                                                quickSuggestions: { other: true, comments: false, strings: true },
+                                                                wordBasedSuggestions: 'allDocuments',
+                                                                suggest: {
+                                                                    showKeywords: true,
+                                                                    showSnippets: true,
+                                                                    showWords: true,
+                                                                    showFunctions: true,
+                                                                    showClasses: true,
+                                                                    preview: true,
+                                                                    insertMode: 'insert'
+                                                                },
+                                                                acceptSuggestionOnEnter: 'smart',
+                                                                tabCompletion: 'on'
+                                                            }}
+                                                        />
+                                                    </div>
+
+                                                    {splitFileObj && (
+                                                        <div
+                                                            onMouseDown={() => setFocusedEditorPane('split')}
+                                                            className={`flex-1 min-w-0 min-h-0 flex flex-col border-l border-[rgba(22,21,40,0.08)] dark:border-white/[0.08] bg-white dark:bg-[#11101a] ${
+                                                                focusedEditorPane === 'split'
+                                                                    ? 'ring-1 ring-inset ring-[var(--brand)]/35'
+                                                                    : ''
+                                                            }`}
+                                                        >
+                                                            <div className="h-7 px-2.5 flex items-center justify-between gap-2 bg-[#f8f9fc] dark:bg-[#161522] border-b border-[rgba(22,21,40,0.06)] dark:border-white/[0.06] text-[11px] font-mono shrink-0">
+                                                                <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto">
+                                                                    <select
+                                                                        aria-label="Split pane file"
+                                                                        value={splitFileObj.path}
+                                                                        onChange={(e) => {
+                                                                            setSplitEditorFile(e.target.value);
+                                                                            setFocusedEditorPane('split');
+                                                                        }}
+                                                                        className="bg-transparent text-[var(--ink)] dark:text-[var(--surface-2)] font-medium outline-none max-w-[200px] truncate cursor-pointer"
+                                                                    >
+                                                                        {projectOpenFiles
+                                                                            .filter((f) => !f.isDiff && !f.isBinary)
+                                                                            .map((f) => (
+                                                                                <option
+                                                                                    key={f.path}
+                                                                                    value={f.path}
+                                                                                    className="bg-white dark:bg-[#191826] text-[#16151f] dark:text-[#f3f2f8]"
+                                                                                >
+                                                                                    {f.name}{f.modified ? ' ●' : ''}
+                                                                                </option>
+                                                                            ))}
+                                                                    </select>
+                                                                    {splitFileObj.modified && (
+                                                                        <span className="text-[var(--warn)] text-[10px]">●</span>
+                                                                    )}
+                                                                </div>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => {
+                                                                        e.stopPropagation();
+                                                                        setSplitEditorFile(null);
+                                                                        setFocusedEditorPane('primary');
+                                                                    }}
+                                                                    title="Close Split Pane"
+                                                                    className="p-0.5 rounded hover:bg-black/[0.07] dark:hover:bg-white/[0.08] text-[var(--ink-3)] hover:text-[var(--ink)] dark:hover:text-white"
+                                                                >
+                                                                    <X size={12} />
+                                                                </button>
+                                                            </div>
+                                                            <div className="flex-1 min-h-0 relative">
+                                                                <Editor
+                                                                    height="100%"
+                                                                    path={splitFileObj.path}
+                                                                    defaultLanguage={getLanguage(splitFileObj.path)}
+                                                                    defaultValue={splitFileObj.content || ''}
+                                                                    value={splitFileObj.content || ''}
+                                                                    theme={customMonacoThemeId || (themeMode === 'dark' ? 'neural-dark' : 'neural-light')}
+                                                                    onMount={(ed) => {
+                                                                        splitEditorRef.current = ed;
+                                                                    }}
+                                                                    onChange={(value) => {
+                                                                        if (value !== undefined) handleEditorChange(value, splitFileObj.path);
+                                                                    }}
+                                                                    options={{
+                                                                        glyphMargin: true,
+                                                                        minimap: { enabled: false },
+                                                                        fontSize: fontSize,
+                                                                        tabSize: tabSize,
+                                                                        wordWrap: wordWrap,
+                                                                        fontFamily: "'Geist Mono', monospace",
+                                                                        lineHeight: 24,
+                                                                        padding: { top: 14 },
+                                                                        scrollBeyondLastLine: false,
+                                                                        smoothScrolling: true,
+                                                                        bracketPairColorization: { enabled: true },
+                                                                        automaticLayout: true,
+                                                                    }}
+                                                                />
+                                                            </div>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })()}
                                         {effectiveActiveFile?.toLowerCase().endsWith('.ipynb') && (
                                             !notebookRawModeFiles[effectiveActiveFile] ? (
                                                 <div className="absolute inset-0 z-20">
@@ -10358,6 +10592,8 @@ USER REQUEST: ${originalMessage}`,
                     isGitDirty={isGitDirty || openFiles.some(f => f.modified)}
                     tabSize={tabSize}
                     encoding="UTF-8"
+                    formatOnSave={formatOnSave}
+                    onToggleFormatOnSave={toggleFormatOnSave}
                     onToggleTerminal={() => setTerminalOpen(prev => !prev)}
                     isTerminalOpen={terminalOpen}
                     onChangeTabSize={setTabSize}
@@ -10732,6 +10968,16 @@ USER REQUEST: ${originalMessage}`,
                     className="w-48 py-1.5 rounded-xl bg-white/95 dark:bg-[var(--surface)]/95 backdrop-blur-xl border border-[rgba(22,21,40,0.12)] dark:border-[rgba(255,255,255,0.12)] shadow-2xl text-[12px] text-[var(--ink)] dark:text-[var(--surface-2)] animate-in fade-in zoom-in-95 duration-100"
                     onClick={(e) => e.stopPropagation()}
                 >
+                    <button
+                        onClick={() => {
+                            handleSplitEditorRight(tabContextMenu.tabPath);
+                            setTabContextMenu(null);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-[var(--brand)]/10 hover:text-[var(--brand)] transition-colors"
+                    >
+                        Open to the Side (Split)
+                    </button>
+                    <div className="my-1 border-t border-[rgba(22,21,40,0.06)] dark:border-[rgba(255,255,255,0.06)]" />
                     <button
                         onClick={() => {
                             handleRequestCloseTab(tabContextMenu.tabPath);

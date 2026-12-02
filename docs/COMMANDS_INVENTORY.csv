@@ -23,6 +23,7 @@ editor:find,Find in File,Edit,Ctrl+F,command_palette,desktop/src/renderer/src/co
 editor:format,Format Document,Edit,Shift+Alt+F,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 editor:goto-line,Go to Line…,Edit,Ctrl+G,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 editor:replace,Replace in File,Edit,Ctrl+H,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+editor:toggle-format-on-save,Editor: Toggle Format on Save,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 file:close-all-tabs,Close All Tabs,File,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 file:close-tab,Close Active Tab,File,Ctrl+W,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 file:new-file,New File,File,Ctrl+N,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
@@ -39,6 +40,8 @@ remote:control,"Shilpi: Open Remote Control, Pairing & CLI Settings",Preferences
 search:find-in-files,Find in Workspace Files,Search,Ctrl+Shift+F,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 theme:dark,Theme: Switch to Neural Dark,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 theme:light,Theme: Switch to Neural Light,Preferences,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+view:close-split-editor,View: Close Split Editor,View,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
+view:split-editor,View: Split Editor Right,View,Ctrl+\\,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 view:toggle-agent,Toggle AI Agent Panel,View,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 view:toggle-minimap,Toggle Minimap,View,,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx
 view:toggle-sidebar,Toggle Primary Sidebar,View,Ctrl+B,command_palette,desktop/src/renderer/src/components/CodeEditor/CodeEditorView.tsx

@@ -789,4 +789,37 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
         assert.equal(halted.steps?.[1]?.status, 'failed');
         assert.equal(halted.tools?.[0]?.status, 'error');
     });
+
+    unitTest('tabManager split-group lifecycle and deterministic document formatter work cleanly', async () => {
+        const {
+            formatTextDeterministic,
+            resolveSplitAfterClose,
+        } = await import('../src/renderer/src/components/CodeEditor/tabManager');
+
+        assert.equal(
+            resolveSplitAfterClose(['a.ts', 'b.ts'], 'b.ts', 'a.ts'),
+            'b.ts'
+        );
+        assert.equal(
+            resolveSplitAfterClose(['a.ts', 'c.ts'], 'b.ts', 'a.ts'),
+            'c.ts'
+        );
+        assert.equal(
+            resolveSplitAfterClose(['a.ts'], 'b.ts', 'a.ts'),
+            null
+        );
+        assert.equal(
+            resolveSplitAfterClose([], 'b.ts', null),
+            null
+        );
+
+        assert.equal(
+            formatTextDeterministic('{"a":1,"b":[2,3]}', 'json', 2),
+            '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}\n'
+        );
+        assert.equal(
+            formatTextDeterministic('const x = 1;   \r\nconst y = 2;\t \r\n\r\n', 'typescript', 2),
+            'const x = 1;\r\nconst y = 2;\r\n'
+        );
+    });
 }

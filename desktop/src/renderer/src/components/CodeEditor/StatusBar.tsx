@@ -21,6 +21,8 @@ interface StatusBarProps {
     isGitDirty?: boolean;
     tabSize?: number;
     encoding?: string;
+    formatOnSave?: boolean;
+    onToggleFormatOnSave?: () => void;
     onToggleTerminal: () => void;
     isTerminalOpen: boolean;
     hasNewTerminalOutput?: boolean;
@@ -41,6 +43,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     isGitDirty = false,
     tabSize = 2,
     encoding = 'UTF-8',
+    formatOnSave = false,
+    onToggleFormatOnSave,
     onToggleTerminal,
     isTerminalOpen,
     hasNewTerminalOutput,
@@ -172,6 +176,21 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                         >
                             Spaces: {tabSize}
                         </button>
+
+                        {/* Format on Save toggle */}
+                        {onToggleFormatOnSave && (
+                            <button
+                                onClick={onToggleFormatOnSave}
+                                title={formatOnSave ? 'Format on Save: Enabled (click to disable)' : 'Format on Save: Disabled (click to enable)'}
+                                className={`px-1.5 py-0.5 rounded text-[10px] transition-colors ${
+                                    formatOnSave
+                                        ? 'bg-[#5b46e8]/12 text-[#5b46e8] dark:text-[#a78bfa] font-semibold'
+                                        : 'hover:text-[#16151f] dark:hover:text-[#f3f2f8]'
+                                }`}
+                            >
+                                Fmt: {formatOnSave ? 'On' : 'Off'}
+                            </button>
+                        )}
 
                         {/* Encoding */}
                         <div title="File encoding" className="hover:text-[#16151f] dark:hover:text-[#f3f2f8] transition-colors">
