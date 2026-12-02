@@ -1236,6 +1236,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             let assistantMessageID: string | undefined
             let sessionErrorMessage: string | null = null
             let accumulatedReasoning = ''
+            let lastReasoningPartId: string | null = null
             let hasProducedActionOrText = false
 
             const sub = await client.event.subscribe({ directory }, { signal: runState.abortController.signal })
@@ -1375,9 +1376,12 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 await client.permission.reply({ requestID, directory, reply: 'once' }).catch(() => undefined)
             }
 
-            const handleReasoningDelta = (delta: string) => {
+            const handleReasoningDelta = (delta: string, partId?: string) => {
                 if (!delta) return
-                accumulatedReasoning += delta
+                const needsBreak = Boolean(partId && lastReasoningPartId && partId !== lastReasoningPartId && accumulatedReasoning.length > 0 && !/\n$/.test(accumulatedReasoning))
+                if (partId) lastReasoningPartId = partId
+                const formattedDelta = needsBreak ? `\n\n${delta}` : delta
+                accumulatedReasoning += formattedDelta
                 const loopCheck = detectReasoningLoop(accumulatedReasoning, hasProducedActionOrText)
                 if (loopCheck.looped) {
                     loopAbortReason = loopCheck.reason || 'Stopped repetitive Shilpi 2 reasoning loop.'
@@ -1387,7 +1391,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     runState.abortController.abort()
                     return
                 }
-                emitEvent({ runId, type: 'thought', text: delta, appendRaw: true })
+                emitEvent({ runId, type: 'thought', text: formattedDelta, appendRaw: true })
             }
 
             const eventConsumer = (async () => {
@@ -1423,6 +1427,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             info.error?.message ||
                                             info.error?.name
                                         if (eMsg) sessionErrorMessage = String(eMsg)
+                                    } else if (info.time?.completed) {
+                                        sessionErrorMessage = null
                                     }
                                 }
                             }
@@ -1434,7 +1440,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                             if (props.field === 'reasoning' && props.delta) {
                                 const prev = reasoningLengthByPart.get(props.partID) || 0
                                 reasoningLengthByPart.set(props.partID, prev + props.delta.length)
-                                handleReasoningDelta(props.delta)
+                                handleReasoningDelta(props.delta, props.partID)
                             }
                         } else if (ev.type === 'message.part.updated') {
                             const part: Part = ev.properties.part
@@ -1454,7 +1460,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                 if (fullText.length > seen) {
                                     const delta = fullText.slice(seen)
                                     reasoningLengthByPart.set(part.id, fullText.length)
-                                    handleReasoningDelta(delta)
+                                    handleReasoningDelta(delta, part.id)
                                 }
                             } else if (part.type === 'text') {
                                 if (msgRole !== 'assistant') continue
@@ -1661,13 +1667,20 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     contextLines.push(`Active editor / LSP Problems:\n${compactDiag}`)
                 }
             }
+            const formatFileHeader = (filePath: string, content: string): string => {
+                const text = content || ''
+                const lines = text ? text.split(/\r?\n/).length : 0
+                return text.length <= maxFileChars
+                    ? `${filePath} (complete file, ${lines} lines)`
+                    : `${filePath} (first ${maxFileChars} of ${text.length} chars, ${lines} total lines)`
+            }
             if (payload.contextFiles && payload.contextFiles.length > 0) {
                 contextLines.push('Referenced context files:')
                 for (const cf of payload.contextFiles) {
                     const normCf = normalizeSlashes(cf.path).toLowerCase()
                     seenContextPaths.add(normCf)
-                    const snippet = (cf.content || '').slice(0, maxFileChars)
-                    contextLines.push(`--- ${cf.path} ---\n${snippet}`)
+                    const raw = cf.content || ''
+                    contextLines.push(`--- ${formatFileHeader(cf.path, raw)} ---\n${raw.slice(0, maxFileChars)}`)
                 }
             }
             if (!isCasualTurn && payload.openFiles && payload.openFiles.length > 0) {
@@ -1679,7 +1692,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     for (const df of dirtyFiles) {
                         const targetPath = scratchDir ? df.path.replace(/^unsaved\//i, '') : df.path
                         seenContextPaths.add(normalizeSlashes(df.path).toLowerCase())
-                        contextLines.push(`--- ${targetPath} ---\n${(df.content || '').slice(0, maxFileChars)}`)
+                        const raw = df.content || ''
+                        contextLines.push(`--- ${formatFileHeader(targetPath, raw)} ---\n${raw.slice(0, maxFileChars)}`)
                     }
                 }
                 if (payload.activeFile) {
@@ -1691,7 +1705,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     if (activeOpen && !alreadyAttached && activeOpen.content) {
                         const targetPath = scratchDir ? activeOpen.path.replace(/^unsaved\//i, '') : activeOpen.path
                         contextLines.push(
-                            `Current contents of active file (${targetPath}):\n${activeOpen.content.slice(0, maxFileChars)}`
+                            `Current contents of active file (${formatFileHeader(targetPath, activeOpen.content)}):\n${activeOpen.content.slice(0, maxFileChars)}`
                         )
                     }
                 }
@@ -1730,9 +1744,9 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             }
 
             const baseSystem = isTightTpm
-                ? 'When fixing bugs, explain why it happened, how you fixed it, and verification checks concisely.'
+                ? 'Fix root causes cleanly (never put unescaped backticks ` or ${...} inside JS template literal <script> blocks) and explain why, how fixed, and checks concisely.'
                 : 'You are Shilpi 2 integrated inside Sutra Code IDE. ' +
-                  'Follow all coding standards strictly, use tools directly instead of guessing file contents, and verify edits concisely. ' +
+                  'Follow all coding standards strictly, use complete provided file contents directly instead of redundant reads, and verify syntax cleanly (avoid unescaped backticks ` or ${...} inside JS template literal <script> blocks). ' +
                   'When solving bugs or making edits, always explain concisely in your final reply: (1) why the issue was happening, (2) how you fixed or implemented it, and (3) what checks passed.'
             const fullSystemPrompt =
                 contextLines.length > 0 ? `${baseSystem}\n\n${contextLines.join('\n\n')}` : baseSystem
@@ -1787,9 +1801,14 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
 
             const infoErrorObj: any = (promptRes.data?.info as any)?.error
             const promptErrObj: any = promptRes.error
+            const promptCompletedWithOutput = Boolean(
+                !promptErrObj &&
+                !infoErrorObj &&
+                ((promptRes.data?.parts && promptRes.data.parts.length > 0) || hasProducedActionOrText)
+            )
             const resolvedError =
                 loopAbortReason ||
-                sessionErrorMessage ||
+                (promptCompletedWithOutput ? null : sessionErrorMessage) ||
                 (promptErrObj ? (promptErrObj?.data?.message || promptErrObj?.message || promptErrObj?.name || 'Shilpi 2 prompt failed') : null) ||
                 (infoErrorObj ? (infoErrorObj?.data?.message || infoErrorObj?.message || infoErrorObj?.name || 'Shilpi 2 model call failed') : null)
 
@@ -1959,7 +1978,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             })
 
             const msgInfo: any = promptRes.data?.info || {}
-            emitEvent({
+            const finalPayload = {
                 runId,
                 type: 'final',
                 summary: responseText,
@@ -1971,9 +1990,11 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 ask_before_editing: Boolean(payload.askBeforeEditing),
                 usage: msgInfo.tokens && typeof msgInfo.tokens === 'object' ? msgInfo.tokens : undefined,
                 cost: typeof msgInfo.cost === 'number' ? msgInfo.cost : undefined,
-            })
+            }
+            emitEvent(finalPayload)
+            await new Promise((r) => setTimeout(r, 25))
 
-            return { ok: true }
+            return { ok: true, finalEvent: finalPayload }
         } catch (err: any) {
             sessionByWorkspace.delete(sessionKey)
             if (runState.cancelled && !loopAbortReason) {

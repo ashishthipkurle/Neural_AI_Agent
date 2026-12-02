@@ -233,7 +233,7 @@ const opencodeAPI = {
         ipcRenderer.invoke('opencode:getStatus'),
     models: (settings?: any): Promise<{ ok: boolean; binaryFound: boolean; models: Array<{ id: string; name: string; tag: 'local' | 'cloud'; provider: string }> }> =>
         ipcRenderer.invoke('opencode:models', settings),
-    run: (payload: any): Promise<{ ok: boolean; aborted?: boolean; fallbackToClassic?: boolean; error?: string }> =>
+    run: (payload: any): Promise<{ ok: boolean; aborted?: boolean; fallbackToClassic?: boolean; error?: string; finalEvent?: Record<string, any> }> =>
         ipcRenderer.invoke('opencode:run', payload),
     abort: (runId: string): Promise<{ ok: boolean }> =>
         ipcRenderer.invoke('opencode:abort', runId),

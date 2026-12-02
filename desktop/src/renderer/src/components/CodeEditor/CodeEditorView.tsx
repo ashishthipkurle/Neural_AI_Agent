@@ -184,6 +184,7 @@ function haltTurnProgress(
     return {
         ...turn,
         isWorking: false,
+        workPhase: outcome === 'failed' ? 'error' : 'done',
         currentActivity: undefined,
         steps: nextSteps,
         tools: nextTools,
@@ -8237,7 +8238,13 @@ USER REQUEST: ${originalMessage}`,
                         processEvent(ev);
                     }
                 });
-                let ocResult: { ok: boolean; aborted?: boolean; fallbackToClassic?: boolean; error?: string } | undefined;
+                let ocResult: {
+                    ok: boolean;
+                    aborted?: boolean;
+                    fallbackToClassic?: boolean;
+                    error?: string;
+                    finalEvent?: any;
+                } | undefined;
                 const matchedChosenModel = discoveredModels.find((m) => m.id === chosenModel);
                 try {
                     ocResult = await ocBridge.run({
@@ -8279,6 +8286,10 @@ USER REQUEST: ${originalMessage}`,
                     }
                 }
 
+                if (activeRunIdRef.current === runId && !receivedFinal && ocResult?.ok && ocResult.finalEvent) {
+                    processEvent(ocResult.finalEvent);
+                }
+
                 if (
                     ocResult &&
                     !ocResult.ok &&
@@ -8306,6 +8317,7 @@ USER REQUEST: ${originalMessage}`,
                         });
                     } else {
                         updateTurn((t) => haltTurnProgress(t, { outcome: 'failed' }));
+                        setEditorStage('idle');
                     }
                 }
             }
@@ -8463,6 +8475,7 @@ USER REQUEST: ${originalMessage}`,
                 setIsLoading(false);
                 setPendingCommandApproval(null);
                 abortControllerRef.current = null;
+                setEditorStage((prev) => (prev === 'error' ? prev : 'idle'));
                 if (rootPath) {
                     refreshFileTree();
                     void refreshGitStatus();

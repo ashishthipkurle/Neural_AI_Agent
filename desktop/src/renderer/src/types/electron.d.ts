@@ -158,7 +158,7 @@ export interface OpencodeAPI {
         apiKey?: string
         baseUrl?: string
         providerSettings?: Partial<OpencodeProviderSettings>
-    }) => Promise<{ ok: boolean; aborted?: boolean; fallbackToClassic?: boolean; error?: string }>
+    }) => Promise<{ ok: boolean; aborted?: boolean; fallbackToClassic?: boolean; error?: string; finalEvent?: Record<string, any> }>
     abort: (runId: string) => Promise<{ ok: boolean }>
     permissionDecision: (approvalId: string, decision: 'approved' | 'denied' | 'auto_approve') => Promise<{ ok: boolean }>
     onEvent: (cb: (ev: any) => void) => () => void

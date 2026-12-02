@@ -237,7 +237,7 @@ export function getTightTpmOpencodeOverrides(): {
     return {
         agent: {
             build: {
-                prompt: 'You are Shilpi 2 inside Sutra Code IDE. Use read/edit/write/bash directly without redundant reads when file content or errors are already provided.',
+                prompt: 'You are Shilpi 2 inside Sutra Code IDE. Use provided complete file content directly instead of calling read unnecessarily. Fix all syntax errors cleanly (avoid unescaped backticks ` or ${...} inside nested JS template literals/script blocks), verify with node --check or syntax check if helpful, and briefly explain why the bug happened, how you fixed it, and verification results.',
                 tools: allowedTools,
             },
             title: { disable: true },
