@@ -16,8 +16,12 @@ import {
     advanceShilpi2Tasks,
     buildShilpi2DefaultTasks,
     buildShilpi2GroundedSummary,
+    compactDiagnosticsForPrompt,
     detectReasoningLoop,
+    getTightTpmOpencodeOverrides,
     isOpencodeCompactionText,
+    isOpencodeOverflowOrRateError,
+    isTightTpmProvider,
     resolveShilpi2SessionKey,
     type ShilpiTaskStep,
 } from './opencodeHelpers'
@@ -239,7 +243,8 @@ function normalizeGeminiBaseUrlForAiSdk(rawUrl?: string): string | undefined {
 }
 
 function buildActiveCloudModelsMap(
-    modelIds: Array<string | undefined>
+    modelIds: Array<string | undefined>,
+    outputLimit = 16_384
 ): NonNullable<NonNullable<Config['provider']>[string]['models']> {
     const out: Record<
         string,
@@ -260,7 +265,7 @@ function buildActiveCloudModelsMap(
             status: 'active',
             tool_call: true,
             ...(isReasoning ? { reasoning: true } : {}),
-            limit: { context: 131_072, output: 16_384 },
+            limit: { context: 131_072, output: outputLimit },
         }
     }
     return out
@@ -677,7 +682,7 @@ function buildOpencodeConfig(
                 'qwen-qwq-32b',
                 ...(modelsByProvider.groq || []),
                 reqIdFor('groq'),
-            ]),
+            ], 4_096),
         }
     }
     if (settings.huggingfaceKey?.trim()) {
@@ -713,11 +718,18 @@ function buildOpencodeConfig(
         }
     }
 
-    const mcpConfig = getMcpManager().toOpencodeMcpConfig(workspaceRoot)
+    const isTightTpm = isTightTpmProvider(requestedModelRef?.providerID)
+    const mcpConfig = isTightTpm ? {} : getMcpManager().toOpencodeMcpConfig(workspaceRoot)
+    const tightTpmOverrides = isTightTpm ? getTightTpmOpencodeOverrides() : null
 
     const config: Config = {
         provider,
         mcp: Object.keys(mcpConfig).length > 0 ? mcpConfig : undefined,
+        ...(tightTpmOverrides ? {
+            agent: tightTpmOverrides.agent,
+            tools: tightTpmOverrides.tools,
+            lsp: tightTpmOverrides.lsp,
+        } : {}),
         compaction: {
             auto: false,
             prune: false,
@@ -1189,6 +1201,9 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
         const wsKey = workspaceRoot || `scratch:${runId}`
         const sessionKey = resolveShilpi2SessionKey(wsKey, modelRef, payload.chatSessionId)
         let loopAbortReason: string | null = null
+        let emittedInitialTasks = false
+        let modelControlsTodos = false
+        let defaultTasks: ShilpiTaskStep[] = buildShilpi2DefaultTasks(payload.instruction, payload.activeFile)
         try {
             emitEvent({ runId, type: 'status', phase: 'initializing', text: 'Working' })
             const { client: makeClient } = await ensureOpencodeServer(extraOllama, payload.workspaceRoot, modelRef)
@@ -1221,9 +1236,6 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             let sessionErrorMessage: string | null = null
             let accumulatedReasoning = ''
             let hasProducedActionOrText = false
-            let emittedInitialTasks = false
-            let modelControlsTodos = false
-            let defaultTasks: ShilpiTaskStep[] = buildShilpi2DefaultTasks(payload.instruction, payload.activeFile)
 
             const sub = await client.event.subscribe({ directory }, { signal: runState.abortController.signal })
             let sseActive = true
@@ -1622,51 +1634,68 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 }
             })()
 
+            const isTightTpm = isTightTpmProvider(modelRef?.providerID)
+            const maxFileChars = isTightTpm ? 4_500 : 12_000
+            const maxHistItems = isTightTpm ? 2 : 6
+            const maxHistChars = isTightTpm ? 320 : 800
+            const seenContextPaths = new Set<string>()
+            const instructionHasProblems = /\[Active Editor \/ LSP Problems\]/i.test(payload.instruction || '')
+
             const contextLines: string[] = []
             if (payload.activeFile) {
                 const activeDisplay = scratchDir ? payload.activeFile.replace(/^unsaved\//i, '') : payload.activeFile
                 contextLines.push(`Active file in editor: ${activeDisplay}`)
             }
-            if (payload.diagnostics && payload.diagnostics.trim()) {
-                contextLines.push(`Active editor / LSP Problems:\n${payload.diagnostics.trim()}`)
+            if (payload.diagnostics && payload.diagnostics.trim() && !instructionHasProblems) {
+                const compactDiag = compactDiagnosticsForPrompt(
+                    payload.diagnostics,
+                    isTightTpm ? 12 : 24,
+                    isTightTpm ? 900 : 2_400
+                )
+                if (compactDiag) {
+                    contextLines.push(`Active editor / LSP Problems:\n${compactDiag}`)
+                }
             }
             if (payload.contextFiles && payload.contextFiles.length > 0) {
                 contextLines.push('Referenced context files:')
                 for (const cf of payload.contextFiles) {
-                    contextLines.push(`--- ${cf.path} ---\n${cf.content || ''}`)
+                    const normCf = normalizeSlashes(cf.path).toLowerCase()
+                    seenContextPaths.add(normCf)
+                    const snippet = (cf.content || '').slice(0, maxFileChars)
+                    contextLines.push(`--- ${cf.path} ---\n${snippet}`)
                 }
             }
             if (payload.openFiles && payload.openFiles.length > 0) {
-                const dirtyFiles = payload.openFiles.filter((f) => f.isDirty)
+                const dirtyFiles = payload.openFiles.filter(
+                    (f) => f.isDirty && !seenContextPaths.has(normalizeSlashes(f.path).toLowerCase())
+                )
                 if (dirtyFiles.length > 0) {
                     contextLines.push('Unsaved editor buffer contents (prefer these over disk when editing):')
                     for (const df of dirtyFiles) {
                         const targetPath = scratchDir ? df.path.replace(/^unsaved\//i, '') : df.path
-                        contextLines.push(`--- ${targetPath} ---\n${df.content}`)
+                        seenContextPaths.add(normalizeSlashes(df.path).toLowerCase())
+                        contextLines.push(`--- ${targetPath} ---\n${(df.content || '').slice(0, maxFileChars)}`)
                     }
                 }
                 if (payload.activeFile) {
+                    const normActive = normalizeSlashes(payload.activeFile).toLowerCase()
                     const activeOpen = payload.openFiles.find(
-                        (f) => f.path.toLowerCase() === payload.activeFile!.toLowerCase()
+                        (f) => normalizeSlashes(f.path).toLowerCase() === normActive
                     )
-                    const alreadyAttached =
-                        activeOpen?.isDirty ||
-                        (payload.contextFiles || []).some(
-                            (cf) => cf.path.toLowerCase() === payload.activeFile!.toLowerCase()
-                        )
+                    const alreadyAttached = seenContextPaths.has(normActive)
                     if (activeOpen && !alreadyAttached && activeOpen.content) {
                         const targetPath = scratchDir ? activeOpen.path.replace(/^unsaved\//i, '') : activeOpen.path
                         contextLines.push(
-                            `Current contents of active file (${targetPath}):\n${activeOpen.content.slice(0, 12_000)}`
+                            `Current contents of active file (${targetPath}):\n${activeOpen.content.slice(0, maxFileChars)}`
                         )
                     }
                 }
             }
             if (payload.history && payload.history.length > 0) {
-                const recent = payload.history.slice(-6)
+                const recent = payload.history.slice(-maxHistItems)
                 contextLines.push('Recent conversation context:')
                 for (const h of recent) {
-                    const snippet = (h.content || '').slice(0, 800)
+                    const snippet = (h.content || '').slice(0, maxHistChars)
                     contextLines.push(`${h.role.toUpperCase()}: ${snippet}`)
                 }
             }
@@ -1687,13 +1716,17 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
 
             const ctxBundle = getContextEngine().buildPromptContext(payload.workspaceRoot, payload.activeFile)
             if (ctxBundle.promptBlock) {
-                contextLines.unshift(ctxBundle.promptBlock)
+                const trimmedBlock = isTightTpm ? ctxBundle.promptBlock.slice(0, 600).trim() : ctxBundle.promptBlock
+                if (trimmedBlock) {
+                    contextLines.unshift(trimmedBlock)
+                }
             }
 
-            const baseSystem =
-                'You are Shilpi 2 integrated inside Sutra Code IDE. ' +
-                'Follow all coding standards strictly, use tools directly instead of guessing file contents, and verify edits concisely. ' +
-                'When solving bugs or making edits, always explain concisely in your final reply: (1) why the issue was happening, (2) how you fixed or implemented it, and (3) what checks passed.'
+            const baseSystem = isTightTpm
+                ? 'When fixing bugs, explain why it happened, how you fixed it, and verification checks concisely.'
+                : 'You are Shilpi 2 integrated inside Sutra Code IDE. ' +
+                  'Follow all coding standards strictly, use tools directly instead of guessing file contents, and verify edits concisely. ' +
+                  'When solving bugs or making edits, always explain concisely in your final reply: (1) why the issue was happening, (2) how you fixed or implemented it, and (3) what checks passed.'
             const fullSystemPrompt =
                 contextLines.length > 0 ? `${baseSystem}\n\n${contextLines.join('\n\n')}` : baseSystem
 
@@ -1767,21 +1800,34 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 const shouldFallback = Boolean(
                     payload.autoFallback &&
                     (Boolean(loopAbortReason) ||
+                        isOpencodeOverflowOrRateError(errStr) ||
                         /does not support tools|tool.*not support|more system memory|insufficient memory|unexpected server error|unknown.?error|server error|model not found|provider.*error|not found|404|connect|refused|econn|enotfound|etimedout/i.test(errStr))
                 )
                 if (shouldFallback) {
                     return { ok: false, fallbackToClassic: true, error: errStr }
                 }
-                if (!modelControlsTodos) {
+                if (!modelControlsTodos && emittedInitialTasks) {
                     emitEvent({ runId, type: 'task_update', tasks: advanceShilpi2Tasks(defaultTasks, 'failed') })
                 }
+                const errCode = /more system memory|insufficient memory/i.test(errStr)
+                    ? 507
+                    : isOpencodeOverflowOrRateError(errStr)
+                    ? 429
+                    : 500
+                const errTitle =
+                    errCode === 507
+                        ? 'Insufficient system memory'
+                        : errCode === 429
+                        ? 'Provider Rate / Size Limit'
+                        : 'Shilpi 2 Error'
                 emitEvent({
                     runId,
                     type: 'error',
-                    code: /more system memory|insufficient memory/i.test(errStr) ? 507 : 500,
-                    title: /more system memory|insufficient memory/i.test(errStr) ? 'Insufficient system memory' : 'Shilpi 2 Error',
+                    code: errCode,
+                    title: errTitle,
                     message: errStr,
                 })
+                await new Promise((r) => setTimeout(r, 25))
                 return { ok: false, error: errStr }
             }
 
@@ -1931,6 +1977,9 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             if (loopAbortReason && payload.autoFallback) {
                 return { ok: false, fallbackToClassic: true, error: message }
             }
+            if (!modelControlsTodos && emittedInitialTasks) {
+                emitEvent({ runId, type: 'task_update', tasks: advanceShilpi2Tasks(defaultTasks, 'failed') })
+            }
             void getHooksManager().runEvent({
                 event: 'OnError',
                 tool: 'opencode_run',
@@ -1941,9 +1990,11 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             emitEvent({
                 runId,
                 type: 'error',
-                title: 'Shilpi 2 Error',
+                code: isOpencodeOverflowOrRateError(message) ? 429 : 500,
+                title: isOpencodeOverflowOrRateError(message) ? 'Provider Rate / Size Limit' : 'Shilpi 2 Error',
                 message,
             })
+            await new Promise((r) => setTimeout(r, 25))
             return { ok: false, error: message }
         } finally {
             activeRuns.delete(runId)

@@ -1765,6 +1765,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         const totalRemoved = entry.totalRemoved ?? fileChanges.reduce((acc, f) => acc + (f.removed || 0), 0)
                         const processOpen = expandedProcesses[entry.id] ?? false
                         const isEarlyPhase = steps.length === 0 && activeTools.length === 0 && phaseSegments.length === 0
+                        const hasVisibleBody =
+                            entry.isWorking ||
+                            steps.length > 0 ||
+                            tools.length > 0 ||
+                            phaseSegments.length > 0 ||
+                            fileChanges.length > 0 ||
+                            Boolean(entry.summary || entry.content || entry.thoughtText)
+                        if (!hasVisibleBody) return null
                         const hasActiveDropdown = activeTools.length > 0 || (entry.isWorking && !isEarlyPhase) || (!entry.isWorking && !!entry.thoughtText && tools.length === 0)
                         const headerSummary = entry.isWorking
                             ? entry.currentActivity || (activeTools.length > 0 ? summarizeToolGroup(activeTools) : 'Working')

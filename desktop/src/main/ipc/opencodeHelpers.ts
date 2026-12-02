@@ -165,3 +165,85 @@ export function buildShilpi2GroundedSummary(
 
     return lines.join('\n').trim();
 }
+
+export function isTightTpmProvider(providerID?: string): boolean {
+    const low = (providerID || '').trim().toLowerCase();
+    return low === 'groq';
+}
+
+export function isOpencodeOverflowOrRateError(errStr: string): boolean {
+    return /request too large|context.?overflow|tokens per minute|\btpm\b|rate.?limit|rate_limit_exceeded|\b429\b/i.test(
+        String(errStr || '')
+    );
+}
+
+export function compactDiagnosticsForPrompt(
+    rawDiagnostics: string,
+    maxLines = 18,
+    maxChars = 1400
+): string {
+    const lines = String(rawDiagnostics || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+    if (lines.length === 0) return '';
+
+    const hasErrOrWarn = lines.some((l) => /^\[(?:ERROR|WARN)/i.test(l));
+    const filtered = hasErrOrWarn
+        ? lines.filter((l) => !/^\[INFO\].*may be converted to an ES module/i.test(l))
+        : lines;
+
+    const rank = (line: string): number => {
+        if (/^\[ERROR\]/i.test(line)) return 0;
+        if (/^\[WARN/i.test(line)) return 1;
+        return 2;
+    };
+    const sorted = [...filtered].sort((a, b) => rank(a) - rank(b)).slice(0, maxLines);
+    const out: string[] = [];
+    let total = 0;
+    for (const line of sorted) {
+        if (total + line.length + 1 > maxChars && out.length > 0) break;
+        out.push(line);
+        total += line.length + 1;
+    }
+    return out.join('\n');
+}
+
+export function getTightTpmOpencodeOverrides(): {
+    agent: Record<string, any>;
+    tools: Record<string, boolean>;
+    lsp: boolean;
+} {
+    const allowedTools: Record<string, boolean> = {
+        read: true,
+        edit: true,
+        write: true,
+        bash: true,
+        glob: true,
+        grep: true,
+        list: false,
+        apply_patch: true,
+        webfetch: false,
+        websearch: false,
+        codesearch: false,
+        todowrite: false,
+        todoread: false,
+        task: false,
+        question: false,
+        skill: false,
+        lsp: false,
+    };
+    return {
+        agent: {
+            build: {
+                prompt: 'You are Shilpi 2 inside Sutra Code IDE. Use read/edit/write/bash directly without redundant reads when file content or errors are already provided.',
+                tools: allowedTools,
+            },
+            title: { disable: true },
+            summary: { disable: true },
+            compaction: { disable: true },
+        },
+        tools: allowedTools,
+        lsp: false,
+    };
+}

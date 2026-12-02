@@ -153,6 +153,7 @@ function haltTurnProgress(
     const outcome = opts?.outcome || 'failed';
     const now = Date.now();
     const steps = turn.steps || [];
+    const alreadyFailed = steps.some((st) => st.status === 'failed');
     let markedStep = false;
     let nextSteps = steps.map((st) => {
         if (st.status === 'in_progress') {
@@ -161,7 +162,7 @@ function haltTurnProgress(
         }
         return st;
     });
-    if (outcome === 'failed' && !markedStep && nextSteps.some((st) => st.status === 'pending')) {
+    if (outcome === 'failed' && !markedStep && !alreadyFailed && nextSteps.some((st) => st.status === 'pending')) {
         let applied = false;
         nextSteps = nextSteps.map((st) => {
             if (!applied && st.status === 'pending') {
@@ -8059,12 +8060,24 @@ USER REQUEST: ${originalMessage}`,
                 }
             }
 
-            const orderedProblems = [
-                ...problems.filter((p) => effectiveActiveFile && isSamePath(p.filePath, effectiveActiveFile)),
-                ...problems.filter((p) => !effectiveActiveFile || !isSamePath(p.filePath, effectiveActiveFile)),
-            ];
+            const sevOrder: Record<string, number> = { error: 0, warning: 1, info: 2, hint: 3 };
+            const baseProblems = [...problems].sort((a, b) => {
+                const ra = sevOrder[String(a.severity || '').toLowerCase()] ?? 3;
+                const rb = sevOrder[String(b.severity || '').toLowerCase()] ?? 3;
+                if (ra !== rb) return ra - rb;
+                const aAct = effectiveActiveFile && isSamePath(a.filePath, effectiveActiveFile) ? 0 : 1;
+                const bAct = effectiveActiveFile && isSamePath(b.filePath, effectiveActiveFile) ? 0 : 1;
+                return aAct - bAct || a.startLineNumber - b.startLineNumber;
+            });
+            const hasBlockingDiag = baseProblems.some((p) => {
+                const s = String(p.severity || '').toLowerCase();
+                return s === 'error' || s === 'warning';
+            });
+            const orderedProblems = hasBlockingDiag
+                ? baseProblems.filter((p) => !/may be converted to an ES module/i.test(p.message || ''))
+                : baseProblems;
             const formattedProblems = orderedProblems
-                .slice(0, 40)
+                .slice(0, 20)
                 .map((p) => `[${p.severity.toUpperCase()}] ${p.filePath}:${p.startLineNumber} - ${p.message}`)
                 .join('\n');
             const hasActiveProblem = Boolean(
@@ -8271,7 +8284,21 @@ USER REQUEST: ${originalMessage}`,
                     }));
                     runWithClassic = true;
                 } else if (activeRunIdRef.current === runId && !receivedFinal && !ocResult?.aborted) {
-                    updateTurn((t) => haltTurnProgress(t, { outcome: 'failed' }));
+                    if (ocResult?.error) {
+                        const eMsg = ocResult.error;
+                        processEvent({
+                            type: 'error',
+                            code: /more system memory|insufficient memory/i.test(eMsg)
+                                ? 507
+                                : /429|rate limit|too large|tokens per minute|\btpm\b/i.test(eMsg)
+                                ? 429
+                                : 500,
+                            title: 'Shilpi 2 Error',
+                            message: eMsg,
+                        });
+                    } else {
+                        updateTurn((t) => haltTurnProgress(t, { outcome: 'failed' }));
+                    }
                 }
             }
 

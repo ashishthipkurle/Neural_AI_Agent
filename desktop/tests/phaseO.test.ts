@@ -382,4 +382,46 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
         assert.equal(isOpencodeCompactionText('We need to produce a summary based on conversation'), true);
         assert.equal(isOpencodeCompactionText('Fixed unclosed brace in getHandler on line 7.'), false);
     });
+
+    unitTest('tight-TPM Groq guards compact diagnostics, trim OpenCode config, and classify overflow/rate errors', async () => {
+        const {
+            compactDiagnosticsForPrompt,
+            getTightTpmOpencodeOverrides,
+            isOpencodeOverflowOrRateError,
+            isTightTpmProvider,
+        } = await import('../src/main/ipc/opencodeHelpers');
+
+        assert.equal(isTightTpmProvider('groq'), true);
+        assert.equal(isTightTpmProvider('Groq'), true);
+        assert.equal(isTightTpmProvider('google'), false);
+
+        assert.equal(
+            isOpencodeOverflowOrRateError(
+                'Request too large for model `openai/gpt-oss-120b` on tokens per minute (TPM): Limit 8000, Requested 9208'
+            ),
+            true
+        );
+        assert.equal(isOpencodeOverflowOrRateError('SyntaxError on line 7'), false);
+
+        const compacted = compactDiagnosticsForPrompt(
+            [
+                "[INFO] calculator.js:1 - File is a CommonJS module; it may be converted to an ES module.",
+                "[INFO] calculator.js:1 - 'http' is declared but its value is never read.",
+                "[ERROR] calculator.js:24 - ',' expected.",
+                "[WARN] calculator.js:18 - Unreachable code.",
+            ].join('\n')
+        );
+        const outLines = compacted.split('\n');
+        assert.equal(outLines[0].startsWith('[ERROR]'), true);
+        assert.equal(outLines[1].startsWith('[WARN]'), true);
+        assert.equal(compacted.includes('CommonJS module'), false);
+
+        const overrides = getTightTpmOpencodeOverrides();
+        assert.equal(overrides.lsp, false);
+        assert.equal(overrides.tools.read, true);
+        assert.equal(overrides.tools.edit, true);
+        assert.equal(overrides.tools.webfetch, false);
+        assert.equal(overrides.agent.title.disable, true);
+        assert.equal(overrides.agent.compaction.disable, true);
+    });
 }
