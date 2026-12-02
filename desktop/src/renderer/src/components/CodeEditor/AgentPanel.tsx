@@ -61,6 +61,7 @@ import {
     groupModelsByProvider,
     formatModelRowBracketSpecs
 } from './codeAgentTypes'
+import { deriveInitialPhaseLabel, summarizeToolGroup } from './turnProgressHelpers'
 import type { PatchEntry } from './editor-core/types'
 import { safeCopyToClipboard } from '../../lib/clipboard'
 import { formatCostUsd, formatTokenCount } from '../../lib/tokenCostTracker'
@@ -532,6 +533,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null)
     const [showTechnicalDetails, setShowTechnicalDetails] = useState<Record<string, boolean>>({})
     const [expandedProcesses, setExpandedProcesses] = useState<Record<string, boolean>>({})
+    const [expandedPhaseSegs, setExpandedPhaseSegs] = useState<Record<string, boolean>>({})
     const [expandedToolIds, setExpandedToolIds] = useState<Record<string, boolean>>({})
     const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({})
     const [expandedTurnFiles, setExpandedTurnFiles] = useState<Record<string, boolean>>({})
@@ -1750,24 +1752,184 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         )
                     }
 
-                    // Antigravity-Style Turn Block (Task Card + Expandable Process Dropdown w/ Live Durations)
+                    // Antigravity-Style Turn Block (Working -> Thinking -> Single Task Card + Single Dropdown -> Completion)
                     if (entry.role === 'turn') {
                         const tools = entry.tools || []
                         const steps = entry.steps || []
+                        const phaseSegments = entry.phaseSegments || []
+                        const archivedCount = entry.archivedToolCount || 0
+                        const activeTools = tools.slice(archivedCount)
                         const fileChanges = entry.fileChanges || []
                         const turnFilesExpanded = !!expandedTurnFiles[entry.id]
                         const totalAdded = entry.totalAdded ?? fileChanges.reduce((acc, f) => acc + (f.added || 0), 0)
                         const totalRemoved = entry.totalRemoved ?? fileChanges.reduce((acc, f) => acc + (f.removed || 0), 0)
-                        const processOpen = expandedProcesses[entry.id] ?? !!entry.isWorking
-                        const hasToolsOrThoughts = tools.length > 0 || !!entry.thoughtText || !!entry.isWorking
+                        const processOpen = expandedProcesses[entry.id] ?? false
+                        const isEarlyPhase = steps.length === 0 && activeTools.length === 0 && phaseSegments.length === 0
+                        const hasActiveDropdown = activeTools.length > 0 || (entry.isWorking && !isEarlyPhase) || (!entry.isWorking && !!entry.thoughtText && tools.length === 0)
                         const headerSummary = entry.isWorking
-                            ? entry.currentActivity || 'Shilpi is working...'
-                            : summarizeProcessActivity(tools)
+                            ? entry.currentActivity || (activeTools.length > 0 ? summarizeToolGroup(activeTools) : 'Working')
+                            : summarizeToolGroup(activeTools.length > 0 ? activeTools : tools)
                         const canClickFile = (t: string) => /\.[a-zA-Z0-9]{1,8}$/.test(t) && !t.includes(' ')
+
+                        const renderToolRows = (toolList: ToolCallItem[]) =>
+                            toolList.map((tool) => {
+                                const detailOpen = !!expandedToolIds[tool.id]
+                                const clickableDetail = !!tool.detail
+                                return (
+                                    <div key={tool.id} className="flex flex-col">
+                                        <div
+                                            onClick={() => {
+                                                if (clickableDetail) {
+                                                    setExpandedToolIds((p) => ({ ...p, [tool.id]: !p[tool.id] }))
+                                                }
+                                            }}
+                                            className={`px-2 py-1 rounded-lg flex items-center justify-between gap-2 text-[11.5px] transition-colors ${
+                                                clickableDetail
+                                                    ? 'cursor-pointer hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'
+                                                    : ''
+                                            }`}
+                                        >
+                                            <div className="flex items-center gap-1.5 min-w-0">
+                                                {toolIcon(tool, entry.isWorking !== false)}
+                                                <span className="text-[var(--ink-3)] dark:text-slate-400 shrink-0">
+                                                    {tool.label}
+                                                </span>
+                                                {canClickFile(tool.target) && onOpenFile ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation()
+                                                            onOpenFile(tool.target)
+                                                        }}
+                                                        className="font-mono text-[var(--ink)] dark:text-slate-100 truncate hover:text-[#5b46e8] transition-colors"
+                                                    >
+                                                        {tool.target}
+                                                    </button>
+                                                ) : (
+                                                    <span className="font-mono text-[var(--ink)] dark:text-slate-100 truncate">
+                                                        {tool.target}
+                                                    </span>
+                                                )}
+                                            </div>
+
+                                            <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10.5px]">
+                                                {typeof tool.added === 'number' && (
+                                                    <span className="text-emerald-600 dark:text-emerald-400">+{tool.added}</span>
+                                                )}
+                                                {typeof tool.removed === 'number' && (
+                                                    <span className="text-rose-600 dark:text-rose-400">-{tool.removed}</span>
+                                                )}
+                                                {tool.tool === 'verify' && tool.detail && (
+                                                    <span className={tool.status === 'error' ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}>
+                                                        {tool.status === 'error' ? 'issue' : 'ok'}
+                                                    </span>
+                                                )}
+                                                {(tool.status === 'running' || typeof tool.durationMs === 'number') && (
+                                                    <LiveElapsedTimer
+                                                        startedAt={tool.startedAt}
+                                                        durationMs={tool.durationMs}
+                                                        isRunning={tool.status === 'running' && entry.isWorking !== false}
+                                                        compactSubSecond
+                                                        className="text-[10px] text-[var(--ink-3)] dark:text-slate-500"
+                                                    />
+                                                )}
+                                                {clickableDetail && (
+                                                    detailOpen ? <ChevronDown size={11} className="text-[var(--ink-3)]" /> : <ChevronRight size={11} className="text-[var(--ink-3)]" />
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        {detailOpen && tool.detail && (
+                                            <div className={`mx-2 mb-1 px-2.5 py-1.5 rounded-lg text-[10.5px] font-mono leading-relaxed whitespace-pre-wrap break-words border select-text ${
+                                                tool.status === 'error'
+                                                    ? 'bg-rose-500/[0.06] border-rose-500/20 text-rose-700 dark:text-rose-300'
+                                                    : 'bg-black/[0.03] dark:bg-white/[0.04] border-black/[0.06] dark:border-white/[0.08] text-[var(--ink-2)] dark:text-slate-300'
+                                            }`}>
+                                                {tool.detail}
+                                            </div>
+                                        )}
+                                    </div>
+                                )
+                            })
 
                         return (
                             <div key={entry.id} className="flex flex-col gap-2.5 animate-in fade-in duration-150">
-                                {/* Task Checklist Card */}
+                                {/* Stage 1: Clean "Working" / "Thinking" State before Tasks Card arrives */}
+                                {isEarlyPhase && entry.isWorking && (
+                                    <div className="flex flex-col gap-1.5">
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (entry.thoughtText) {
+                                                    setExpandedThoughts((p) => ({ ...p, [entry.id]: !p[entry.id] }))
+                                                }
+                                            }}
+                                            className={`w-full flex items-center justify-between gap-2 px-1 py-0.5 rounded-lg text-left ${
+                                                entry.thoughtText ? 'hover:bg-black/[0.03] dark:hover:bg-white/[0.04]' : 'cursor-default'
+                                            }`}
+                                        >
+                                            <div className="flex items-center gap-2 min-w-0">
+                                                <ShilpiSpinner size={14} />
+                                                <span className="text-[12px] font-medium shilpi-working-text">
+                                                    {deriveInitialPhaseLabel(entry)}
+                                                </span>
+                                            </div>
+                                            <div className="flex items-center gap-1.5 shrink-0 text-[11px] text-[var(--ink-3)] dark:text-slate-400">
+                                                <LiveElapsedTimer
+                                                    startedAt={entry.startedAt || entry.timestamp}
+                                                    durationMs={entry.thinkingMs}
+                                                    isRunning
+                                                />
+                                                {entry.thoughtText && (expandedThoughts[entry.id] ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+                                            </div>
+                                        </button>
+                                        {entry.thoughtText && expandedThoughts[entry.id] && (
+                                            <div className="px-2.5 py-1.5 rounded-lg border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.025] text-[11px] text-[var(--ink-3)] dark:text-slate-400 leading-relaxed whitespace-pre-wrap max-h-44 overflow-y-auto select-text">
+                                                {entry.thoughtText}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+
+                                {/* Collapsed Completed Phases (keeps finished steps concise above active Task Card) */}
+                                {phaseSegments.length > 0 && (
+                                    <div className="flex flex-col gap-1">
+                                        {phaseSegments.map((seg) => {
+                                            const segOpen = !!expandedPhaseSegs[seg.id]
+                                            return (
+                                                <div key={seg.id} className="flex flex-col gap-0.5">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setExpandedPhaseSegs((p) => ({ ...p, [seg.id]: !segOpen }))}
+                                                        className="w-fit flex items-center gap-1.5 px-1 py-0.5 rounded-md text-[11.5px] text-[var(--ink-3)] dark:text-slate-400 hover:text-[var(--ink)] dark:hover:text-white hover:bg-black/[0.03] dark:hover:bg-white/[0.04] transition-colors"
+                                                    >
+                                                        <span>{seg.summary}</span>
+                                                        {segOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                                                    </button>
+                                                    {seg.note && (
+                                                        <div className="px-1 text-[11.5px] text-[var(--ink-2)] dark:text-slate-300 leading-relaxed">
+                                                            {seg.note}
+                                                        </div>
+                                                    )}
+                                                    {segOpen && seg.tools.length > 0 && (
+                                                        <div className="pl-2.5 ml-1.5 border-l border-black/[0.08] dark:border-white/[0.10] flex flex-col gap-0.5 py-0.5">
+                                                            {renderToolRows(seg.tools)}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )
+                                        })}
+                                    </div>
+                                )}
+
+                                {/* Intermediate Explanation right above Task Checklist Card */}
+                                {entry.isWorking && entry.progressNote && !phaseSegments.some((s) => s.note === entry.progressNote) && (
+                                    <div className="px-1 text-[11.5px] text-[var(--ink-2)] dark:text-slate-300 leading-relaxed">
+                                        {entry.progressNote}
+                                    </div>
+                                )}
+
+                                {/* THE SINGLE Task Checklist Card — Positioned Directly Above the Active Activity Dropdown */}
                                 {steps.length > 0 && (
                                     <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.09] bg-black/[0.015] dark:bg-white/[0.025] px-3 py-2.5 flex flex-col gap-1.5">
                                         {steps.map((st) => (
@@ -1809,8 +1971,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                     </div>
                                 )}
 
-                                {/* Collapsible Process Activity Bar + Live Duration */}
-                                {hasToolsOrThoughts && (
+                                {/* THE SINGLE Collapsible Activity Dropdown — Directly Below the Task Checklist Card */}
+                                {hasActiveDropdown && (
                                     <div className="flex flex-col gap-1.5">
                                         <button
                                             type="button"
@@ -1844,13 +2006,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                             </div>
                                         </button>
 
-                                        {entry.isWorking && (
-                                            <div className="h-[2px] w-full rounded-full bg-black/[0.05] dark:bg-white/[0.07] overflow-hidden">
-                                                <div className="h-full shilpi-sweep-bar rounded-full" />
-                                            </div>
-                                        )}
-
-                                        {processOpen && (tools.length > 0 || entry.thoughtText) && (
+                                        {processOpen && (activeTools.length > 0 || entry.thoughtText) && (
                                             <div className="pl-2.5 ml-1.5 border-l border-black/[0.08] dark:border-white/[0.10] flex flex-col gap-1 py-0.5">
                                                 {entry.thoughtText && (() => {
                                                     const thoughtOpen = !!expandedThoughts[entry.id]
@@ -1887,85 +2043,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                         </div>
                                                     )
                                                 })()}
-                                                {tools.map((tool) => {
-                                                    const detailOpen = !!expandedToolIds[tool.id]
-                                                    const clickableDetail = !!tool.detail
-                                                    return (
-                                                        <div key={tool.id} className="flex flex-col">
-                                                            <div
-                                                                onClick={() => {
-                                                                    if (clickableDetail) {
-                                                                        setExpandedToolIds((p) => ({ ...p, [tool.id]: !p[tool.id] }))
-                                                                    }
-                                                                }}
-                                                                className={`px-2 py-1 rounded-lg flex items-center justify-between gap-2 text-[11.5px] transition-colors ${
-                                                                    clickableDetail
-                                                                        ? 'cursor-pointer hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'
-                                                                        : ''
-                                                                }`}
-                                                            >
-                                                                <div className="flex items-center gap-1.5 min-w-0">
-                                                                    {toolIcon(tool, entry.isWorking !== false)}
-                                                                    <span className="text-[var(--ink-3)] dark:text-slate-400 shrink-0">
-                                                                        {tool.label}
-                                                                    </span>
-                                                                    {canClickFile(tool.target) && onOpenFile ? (
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={(e) => {
-                                                                                e.stopPropagation()
-                                                                                onOpenFile(tool.target)
-                                                                            }}
-                                                                            className="font-mono text-[var(--ink)] dark:text-slate-100 truncate hover:text-[#5b46e8] transition-colors"
-                                                                        >
-                                                                            {tool.target}
-                                                                        </button>
-                                                                    ) : (
-                                                                        <span className="font-mono text-[var(--ink)] dark:text-slate-100 truncate">
-                                                                            {tool.target}
-                                                                        </span>
-                                                                    )}
-                                                                </div>
-
-                                                                <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10.5px]">
-                                                                    {typeof tool.added === 'number' && (
-                                                                        <span className="text-emerald-600 dark:text-emerald-400">+{tool.added}</span>
-                                                                    )}
-                                                                    {typeof tool.removed === 'number' && (
-                                                                        <span className="text-rose-600 dark:text-rose-400">-{tool.removed}</span>
-                                                                    )}
-                                                                    {tool.tool === 'verify' && tool.detail && (
-                                                                        <span className={tool.status === 'error' ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}>
-                                                                            {tool.status === 'error' ? 'issue' : 'ok'}
-                                                                        </span>
-                                                                    )}
-                                                                    {(tool.status === 'running' || typeof tool.durationMs === 'number') && (
-                                                                        <LiveElapsedTimer
-                                                                            startedAt={tool.startedAt}
-                                                                            durationMs={tool.durationMs}
-                                                                            isRunning={tool.status === 'running' && entry.isWorking !== false}
-                                                                            compactSubSecond
-                                                                            className="text-[10px] text-[var(--ink-3)] dark:text-slate-500"
-                                                                        />
-                                                                    )}
-                                                                    {clickableDetail && (
-                                                                        detailOpen ? <ChevronDown size={11} className="text-[var(--ink-3)]" /> : <ChevronRight size={11} className="text-[var(--ink-3)]" />
-                                                                    )}
-                                                                </div>
-                                                            </div>
-
-                                                            {detailOpen && tool.detail && (
-                                                                <div className={`mx-2 mb-1 px-2.5 py-1.5 rounded-lg text-[10.5px] font-mono leading-relaxed whitespace-pre-wrap break-words border ${
-                                                                    tool.status === 'error'
-                                                                        ? 'bg-rose-500/[0.06] border-rose-500/20 text-rose-700 dark:text-rose-300'
-                                                                        : 'bg-black/[0.03] dark:bg-white/[0.04] border-black/[0.06] dark:border-white/[0.08] text-[var(--ink-2)] dark:text-slate-300'
-                                                                }`}>
-                                                                    {tool.detail}
-                                                                </div>
-                                                            )}
-                                                        </div>
-                                                    )
-                                                })}
+                                                {renderToolRows(activeTools)}
                                             </div>
                                         )}
                                     </div>
@@ -2340,114 +2418,130 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 <div ref={timelineEndRef} />
             </div>
 
-            {/* 4. Sticky Minimalist "N File(s) With Changes" Review Tray */}
-            {pendingPatches.length > 0 && (
-                <div className="mx-3 mb-2 rounded-xl border border-black/[0.09] dark:border-white/[0.12] bg-white/95 dark:bg-[#1b1d2a] shadow-sm overflow-hidden shrink-0">
-                    <div className="px-2.5 py-2 flex items-center justify-between gap-2 bg-black/[0.02] dark:bg-white/[0.03]">
-                        <button
-                            type="button"
-                            onClick={() => setChangesTrayOpen((p) => !p)}
-                            className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink)] dark:text-white min-w-0"
-                        >
-                            <FileText size={12} className="text-[#5b46e8] dark:text-[#9a82ff] shrink-0" />
-                            <span className="truncate">
-                                {pendingPatches.length} File{pendingPatches.length === 1 ? '' : 's'} With Changes
-                            </span>
-                            {changesTrayOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-                        </button>
-                        <div className="flex items-center gap-1.5 shrink-0">
+            {/* 4. Sticky Minimalist "N File(s) With Changes" Review Tray directly ABOVE Composer */}
+            {pendingPatches.length > 0 && (() => {
+                const trayTotals = pendingPatches.reduce(
+                    (acc, p) => {
+                        const st = countPatchStats(p)
+                        return { added: acc.added + st.added, removed: acc.removed + st.removed }
+                    },
+                    { added: 0, removed: 0 }
+                )
+                return (
+                    <div className="mx-3 mb-2 rounded-xl border border-black/[0.09] dark:border-white/[0.12] bg-white/95 dark:bg-[#1b1d2a] shadow-sm overflow-hidden shrink-0">
+                        {changesTrayOpen && (
+                            <div className="max-h-40 overflow-y-auto border-b border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.04] dark:divide-white/[0.05]">
+                                {pendingPatches.map((p) => {
+                                    const norm = p.filePath.replace(/\\/g, '/')
+                                    const name = norm.split('/').pop() || p.filePath
+                                    const compactPath = norm.length > 36 ? `...${norm.slice(-34)}` : norm
+                                    const stats = countPatchStats(p)
+                                    return (
+                                        <div
+                                            key={p.filePath}
+                                            className="group px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] hover:bg-black/[0.025] dark:hover:bg-white/[0.04]"
+                                        >
+                                            <button
+                                                type="button"
+                                                onClick={() => (onReviewChanges ? onReviewChanges(p.filePath) : onOpenFile?.(p.filePath))}
+                                                className="flex items-center gap-1.5 min-w-0 text-left flex-1"
+                                                title={p.filePath}
+                                            >
+                                                <span
+                                                    className={`w-3.5 h-3.5 rounded text-[9px] font-bold flex items-center justify-center shrink-0 ${
+                                                        p.isNewFile
+                                                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                                    }`}
+                                                >
+                                                    {p.isNewFile ? 'A' : 'M'}
+                                                </span>
+                                                <span className="font-mono text-emerald-600 dark:text-emerald-400 text-[10px] shrink-0">
+                                                    +{stats.added}
+                                                </span>
+                                                <span className="font-mono text-rose-600 dark:text-rose-400 text-[10px] shrink-0">
+                                                    -{stats.removed}
+                                                </span>
+                                                <span className="font-mono font-medium text-[var(--ink)] dark:text-slate-100 shrink-0">
+                                                    {name}
+                                                </span>
+                                                <span className="font-mono text-[10px] text-[var(--ink-3)] dark:text-slate-500 truncate">
+                                                    {compactPath}
+                                                </span>
+                                            </button>
+
+                                            <div className="flex items-center gap-0.5 shrink-0">
+                                                {onReviewChanges && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => onReviewChanges(p.filePath)}
+                                                        className="p-1 rounded hover:bg-black/[0.06] dark:hover:bg-white/10 text-[var(--ink-3)] hover:text-[#5b46e8]"
+                                                        title="Review diff"
+                                                    >
+                                                        <FileDiff size={11} />
+                                                    </button>
+                                                )}
+                                                {onRejectFile && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => onRejectFile(p.filePath)}
+                                                        className="p-1 rounded hover:bg-rose-500/15 text-[var(--ink-3)] hover:text-rose-600"
+                                                        title="Reject file"
+                                                    >
+                                                        <RotateCcw size={11} />
+                                                    </button>
+                                                )}
+                                                {onAcceptFile && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => onAcceptFile(p.filePath)}
+                                                        className="p-1 rounded hover:bg-emerald-500/15 text-[var(--ink-3)] hover:text-emerald-600"
+                                                        title="Accept file"
+                                                    >
+                                                        <Check size={11} />
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+                                    )
+                                })}
+                            </div>
+                        )}
+
+                        <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 bg-black/[0.02] dark:bg-white/[0.03]">
                             <button
                                 type="button"
-                                onClick={onUndoChanges}
-                                className="px-2 py-1 rounded-md text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.06] dark:hover:bg-white/10 transition-colors"
+                                onClick={() => setChangesTrayOpen((p) => !p)}
+                                className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink)] dark:text-white min-w-0"
                             >
-                                Reject all
+                                <FileText size={12} className="text-[#5b46e8] dark:text-[#9a82ff] shrink-0" />
+                                <span className="truncate">
+                                    {pendingPatches.length} File{pendingPatches.length === 1 ? '' : 's'} With Changes
+                                </span>
+                                <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">+{trayTotals.added}</span>
+                                <span className="font-mono text-[10px] text-rose-600 dark:text-rose-400">-{trayTotals.removed}</span>
+                                {changesTrayOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
                             </button>
-                            <button
-                                type="button"
-                                onClick={onKeepChanges}
-                                className="px-2.5 py-1 rounded-md bg-[#5b46e8] hover:bg-[#4c38d4] text-white text-[10.5px] font-semibold shadow-sm transition-colors"
-                            >
-                                Accept all
-                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={onUndoChanges}
+                                    className="px-2 py-1 rounded-md text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.06] dark:hover:bg-white/10 transition-colors"
+                                >
+                                    Reject all
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={onKeepChanges}
+                                    className="px-2.5 py-1 rounded-md bg-[#5b46e8] hover:bg-[#4c38d4] text-white text-[10.5px] font-semibold shadow-sm transition-colors"
+                                >
+                                    Accept all
+                                </button>
+                            </div>
                         </div>
                     </div>
-
-                    {changesTrayOpen && (
-                        <div className="max-h-36 overflow-y-auto border-t border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.04] dark:divide-white/[0.05]">
-                            {pendingPatches.map((p) => {
-                                const name = p.filePath.split(/[\\/]/).pop() || p.filePath
-                                const stats = countPatchStats(p)
-                                return (
-                                    <div
-                                        key={p.filePath}
-                                        className="group px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] hover:bg-black/[0.025] dark:hover:bg-white/[0.04]"
-                                    >
-                                        <button
-                                            type="button"
-                                            onClick={() => onOpenFile?.(p.filePath)}
-                                            className="flex items-center gap-1.5 min-w-0 text-left flex-1"
-                                            title={p.filePath}
-                                        >
-                                            <span
-                                                className={`w-3.5 h-3.5 rounded text-[9px] font-bold flex items-center justify-center shrink-0 ${
-                                                    p.isNewFile
-                                                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                                        : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                                                }`}
-                                            >
-                                                {p.isNewFile ? 'A' : 'M'}
-                                            </span>
-                                            <span className="font-mono text-emerald-600 dark:text-emerald-400 text-[10px] shrink-0">
-                                                +{stats.added}
-                                            </span>
-                                            <span className="font-mono text-rose-600 dark:text-rose-400 text-[10px] shrink-0">
-                                                -{stats.removed}
-                                            </span>
-                                            <span className="font-mono font-medium text-[var(--ink)] dark:text-slate-100 truncate">
-                                                {name}
-                                            </span>
-                                        </button>
-
-                                        <div className="flex items-center gap-0.5 shrink-0">
-                                            {onReviewChanges && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => onReviewChanges(p.filePath)}
-                                                    className="p-1 rounded hover:bg-black/[0.06] dark:hover:bg-white/10 text-[var(--ink-3)] hover:text-[#5b46e8]"
-                                                    title="Review diff"
-                                                >
-                                                    <FileDiff size={11} />
-                                                </button>
-                                            )}
-                                            {onRejectFile && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => onRejectFile(p.filePath)}
-                                                    className="p-1 rounded hover:bg-rose-500/15 text-[var(--ink-3)] hover:text-rose-600"
-                                                    title="Reject file"
-                                                >
-                                                    <RotateCcw size={11} />
-                                                </button>
-                                            )}
-                                            {onAcceptFile && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => onAcceptFile(p.filePath)}
-                                                    className="p-1 rounded hover:bg-emerald-500/15 text-[var(--ink-3)] hover:text-emerald-600"
-                                                    title="Accept file"
-                                                >
-                                                    <Check size={11} />
-                                                </button>
-                                            )}
-                                        </div>
-                                    </div>
-                                )
-                            })}
-                        </div>
-                    )}
-                </div>
-            )}
+                )
+            })()}
 
             {/* 5. Antigravity Composer with Image + File Context Attachments */}
             <div className="p-3 pt-1.5 flex flex-col shrink-0 relative">

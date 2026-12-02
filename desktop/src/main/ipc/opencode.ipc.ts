@@ -15,6 +15,7 @@ import { getSecretVault, getSecurityManager } from '../security/securityRefs'
 import {
     advanceShilpi2Tasks,
     buildShilpi2DefaultTasks,
+    buildShilpi2GroundedSummary,
     detectReasoningLoop,
     isOpencodeCompactionText,
     resolveShilpi2SessionKey,
@@ -1189,7 +1190,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
         const sessionKey = resolveShilpi2SessionKey(wsKey, modelRef, payload.chatSessionId)
         let loopAbortReason: string | null = null
         try {
-            emitEvent({ runId, type: 'status', phase: 'initializing', text: 'Starting Shilpi 2 engine...' })
+            emitEvent({ runId, type: 'status', phase: 'initializing', text: 'Working' })
             const { client: makeClient } = await ensureOpencodeServer(extraOllama, payload.workspaceRoot, modelRef)
             const client = makeClient(directory)
 
@@ -1220,9 +1221,9 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             let sessionErrorMessage: string | null = null
             let accumulatedReasoning = ''
             let hasProducedActionOrText = false
+            let emittedInitialTasks = false
             let modelControlsTodos = false
             let defaultTasks: ShilpiTaskStep[] = buildShilpi2DefaultTasks(payload.instruction, payload.activeFile)
-            emitEvent({ runId, type: 'task_update', tasks: defaultTasks })
 
             const sub = await client.event.subscribe({ directory }, { signal: runState.abortController.signal })
             let sseActive = true
@@ -1457,7 +1458,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                     }
                                     hasProducedActionOrText = true
                                     textPartsById.set(part.id, { messageID: part.messageID, text: part.text })
-                                    emitEvent({ runId, type: 'status', phase: 'editing', text: 'Shilpi 2 writing response...' })
+                                    emitEvent({ runId, type: 'status', phase: 'editing', text: 'Writing response...' })
                                 }
                             } else if (part.type === 'tool') {
                                 assistantMessageID = part.messageID
@@ -1482,20 +1483,42 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             snapshotFileIfMissing(preTurnSnapshots, abs)
                                             touchedFiles.add(path.resolve(abs))
                                         }
-                                        if (!modelControlsTodos) {
+                                        if (!modelControlsTodos && lowerTool !== 'todowrite') {
+                                            if (!emittedInitialTasks) {
+                                                emittedInitialTasks = true
+                                                emitEvent({ runId, type: 'task_update', tasks: defaultTasks })
+                                            }
                                             if (isEditTool) {
-                                                defaultTasks = advanceShilpi2Tasks(defaultTasks, 'editing')
-                                                emitEvent({ runId, type: 'task_update', tasks: defaultTasks })
+                                                const nextTasks = advanceShilpi2Tasks(defaultTasks, 'editing')
+                                                if (JSON.stringify(nextTasks) !== JSON.stringify(defaultTasks)) {
+                                                    defaultTasks = nextTasks
+                                                    emitEvent({
+                                                        runId,
+                                                        type: 'task_update',
+                                                        tasks: defaultTasks,
+                                                        note: candPath
+                                                            ? `Inspected workspace context; updating ${path.basename(candPath)}.`
+                                                            : 'Inspected workspace context; applying changes.',
+                                                    })
+                                                }
                                             } else if (isVerifyTool) {
-                                                defaultTasks = advanceShilpi2Tasks(defaultTasks, 'verifying')
-                                                emitEvent({ runId, type: 'task_update', tasks: defaultTasks })
+                                                const nextTasks = advanceShilpi2Tasks(defaultTasks, 'verifying')
+                                                if (JSON.stringify(nextTasks) !== JSON.stringify(defaultTasks)) {
+                                                    defaultTasks = nextTasks
+                                                    emitEvent({
+                                                        runId,
+                                                        type: 'task_update',
+                                                        tasks: defaultTasks,
+                                                        note: 'Code updated; verifying changes.',
+                                                    })
+                                                }
                                             }
                                         }
                                         emitEvent({
                                             runId,
                                             type: 'status',
                                             phase: isEditTool ? 'editing' : 'reading',
-                                            text: `Shilpi 2: ${formatToolLabel(part.tool, input)}...`,
+                                            text: formatToolLabel(part.tool, input),
                                         })
                                         emitEvent({
                                             runId,
@@ -1507,19 +1530,25 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                         })
                                         if (lowerTool === 'todowrite' && Array.isArray(input?.todos)) {
                                             modelControlsTodos = true
+                                            emittedInitialTasks = true
+                                            const mappedTodos = input.todos.map((td: any, idx: number) => ({
+                                                id: String(td?.id || idx + 1),
+                                                title: String(td?.content || td?.title || 'Task'),
+                                                status:
+                                                    td?.status === 'completed'
+                                                        ? 'completed'
+                                                        : td?.status === 'in_progress'
+                                                            ? 'in_progress'
+                                                            : 'pending',
+                                            }))
+                                            const completedTodos = mappedTodos.filter((td: any) => td.status === 'completed')
                                             emitEvent({
                                                 runId,
                                                 type: 'task_update',
-                                                tasks: input.todos.map((td: any, idx: number) => ({
-                                                    id: String(td?.id || idx + 1),
-                                                    title: String(td?.content || td?.title || 'Task'),
-                                                    status:
-                                                        td?.status === 'completed'
-                                                            ? 'completed'
-                                                            : td?.status === 'in_progress'
-                                                                ? 'in_progress'
-                                                                : 'pending',
-                                                })),
+                                                tasks: mappedTodos,
+                                                ...(completedTodos.length > 0
+                                                    ? { note: `Completed: ${completedTodos[completedTodos.length - 1].title}` }
+                                                    : {}),
                                             })
                                         }
                                     } else if (status === 'completed') {
@@ -1663,15 +1692,16 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
 
             const baseSystem =
                 'You are Shilpi 2 integrated inside Sutra Code IDE. ' +
-                'Follow all coding standards strictly, use tools directly instead of guessing file contents, and verify edits concisely.'
+                'Follow all coding standards strictly, use tools directly instead of guessing file contents, and verify edits concisely. ' +
+                'When solving bugs or making edits, always explain concisely in your final reply: (1) why the issue was happening, (2) how you fixed or implemented it, and (3) what checks passed.'
             const fullSystemPrompt =
                 contextLines.length > 0 ? `${baseSystem}\n\n${contextLines.join('\n\n')}` : baseSystem
 
             emitEvent({
                 runId,
                 type: 'status',
-                phase: 'running',
-                text: modelRef ? `Shilpi 2 running (${modelRef.providerID}/${modelRef.modelID})...` : 'Shilpi 2 thinking...',
+                phase: 'thinking',
+                text: 'Thinking',
             })
 
             const promptRes = await client.session.prompt(
@@ -1849,12 +1879,22 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     finalTextChunks.push(p.text)
                 }
             }
-            const responseText =
+            const rawResponseText =
                 finalTextChunks.join('\n').trim() ||
-                Array.from(textPartsById.values()).map((v) => v.text).join('\n').trim() ||
-                (changedFileRecords.length > 0 ? 'Completed changes.' : 'Done.')
+                Array.from(textPartsById.values()).map((v) => v.text).join('\n').trim()
+            const responseText = buildShilpi2GroundedSummary(
+                rawResponseText,
+                changedFileRecords.map((f) => ({
+                    name: f.name,
+                    is_new: f.is_new,
+                    added: f.added,
+                    removed: f.removed,
+                })),
+                Boolean(payload.askBeforeEditing)
+            )
 
-            if (!modelControlsTodos) {
+            const shouldEmitFinalTasks = !modelControlsTodos && (emittedInitialTasks || changedFileRecords.length > 0)
+            if (shouldEmitFinalTasks) {
                 defaultTasks = advanceShilpi2Tasks(defaultTasks, 'completed')
             }
 
@@ -1870,7 +1910,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 runId,
                 type: 'final',
                 summary: responseText,
-                ...(!modelControlsTodos ? { tasks: defaultTasks } : {}),
+                ...(shouldEmitFinalTasks ? { tasks: defaultTasks } : {}),
                 files_changed: changedFileRecords,
                 total_added: changedFileRecords.reduce((a, b) => a + b.added, 0),
                 total_removed: changedFileRecords.reduce((a, b) => a + b.removed, 0),

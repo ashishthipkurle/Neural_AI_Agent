@@ -136,6 +136,16 @@ export interface FileChangeRecord {
     status?: 'pending' | 'accepted' | 'rejected'
 }
 
+export interface TimelinePhaseSegment {
+    id: string
+    summary: string
+    note?: string
+    tools: ToolCallItem[]
+    completed: boolean
+    startedAt: number
+    endedAt?: number
+}
+
 export interface FileSnapshot {
     path: string
     content: string
@@ -159,7 +169,11 @@ export interface TimelineEntry {
     steps?: PlanStep[]
     diff?: DiffSummary
     isWorking?: boolean
+    workPhase?: 'working' | 'thinking' | 'executing' | 'done' | 'error'
     currentActivity?: string
+    progressNote?: string
+    phaseSegments?: TimelinePhaseSegment[]
+    archivedToolCount?: number
     thinkingMs?: number
     thoughtText?: string
     tools?: ToolCallItem[]

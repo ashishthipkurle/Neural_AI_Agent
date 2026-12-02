@@ -2759,9 +2759,13 @@ def _build_grounded_summary(
     model_prose: str,
     staged_for_review: bool = False,
 ) -> str:
-    """Build a concise Antigravity-style summary explaining what was done & how."""
+    """Build a concise summary explaining why, what changed, how it was fixed, and line totals."""
     if not files_changed:
         return model_prose.strip() or "Completed."
+
+    tot_added = sum(int(fc.get("added", 0) or 0) for fc in files_changed)
+    tot_removed = sum(int(fc.get("removed", 0) or 0) for fc in files_changed)
+    file_noun = "file" if len(files_changed) == 1 else "files"
 
     lines: List[str] = []
     if model_prose and len(model_prose.strip()) >= 15 and "here is the" not in model_prose.lower()[:40]:
@@ -2769,7 +2773,7 @@ def _build_grounded_summary(
     else:
         file_list = ", ".join(f"`{fc['name']}`" for fc in files_changed)
         if staged_for_review:
-            lines.append(f"Prepared {file_list} for review (click **Accept** to save to disk).")
+            lines.append(f"Prepared {file_list} for review (click **Accept all** below or **Accept** to apply).")
         else:
             lines.append(f"Updated {file_list} directly in your workspace.")
 
@@ -2783,6 +2787,8 @@ def _build_grounded_summary(
 
     if verification_notes:
         lines.append(f"- **Verification:** {verification_notes[-1].splitlines()[0]}")
+
+    lines.append(f"- **Total changes:** `+{tot_added} -{tot_removed}` lines across {len(files_changed)} {file_noun}.")
 
     return "\n".join(lines).strip()
 
@@ -3141,7 +3147,7 @@ class ClaudeCodeHookEngine:
             "1. UNDERSTAND INTENT: Read existing project files first. Preserve ALL existing working data structures, logic, and functions unless explicitly told to delete them.\n"
             "2. NO STUBS / NO TRUNCATION: Every function MUST be fully implemented with real runnable statements and compile/parse cleanly. Never leave `...`, `// existing code`, or placeholder comments.\n"
             "3. CLEAN ARCHITECTURE: If the task calls for new components/modules/headers/styles, create cleanly named folders and files (`write_file` / `<file path=\"...\">`) and wire imports/includes properly.\n"
-            "4. RUN & VERIFY: When asked to run or test code, execute via `run_command` in the terminal. Do not claim edits succeeded unless the file write & syntax checks passed. End with a crisp summary of WHAT changed/ran and HOW it works."
+            "4. RUN & VERIFY: When asked to run or test code, execute via `run_command` in the terminal. Do not claim edits succeeded unless the file write & syntax checks passed. End with a crisp completion summary explaining WHY the issue occurred (when solving errors), HOW you fixed or implemented it, WHAT changed/ran, and verification results."
         )
 
     async def _execute_terminal_command(
@@ -3525,7 +3531,7 @@ class ClaudeCodeHookEngine:
             inspect_verb = "Checking"
             inspect_target = ws_label
 
-        await _emit({"type": "status", "phase": "thinking", "text": f"Shilpi is {inspect_verb.lower()} {inspect_target}..."})
+        await _emit({"type": "status", "phase": "thinking", "text": "Thinking"})
         await _emit({"type": "task_update", "tasks": tasks})
 
         t_inspect = time.time()
@@ -3863,7 +3869,11 @@ class ClaudeCodeHookEngine:
             tasks[0]["status"] = "completed"
             if len(tasks) > 1:
                 tasks[1]["status"] = "in_progress"
-            await _emit({"type": "task_update", "tasks": tasks})
+            await _emit({
+                "type": "task_update",
+                "tasks": tasks,
+                "note": f"Completed: {tasks[0]['title']}; starting implementation.",
+            })
 
         fast_run_done = False
         is_simple_run_req = bool(
@@ -4857,6 +4867,15 @@ class ClaudeCodeHookEngine:
                         consecutive_integrity_rejections = 0
                         consecutive_syntax_errors = 0
                         consecutive_identical_syntax_errors = 0
+                        if len(tasks) >= 3 and tasks[1].get("status") == "in_progress":
+                            tasks[1]["status"] = "completed"
+                            tasks[2]["status"] = "in_progress"
+                            edited_names = ", ".join(r.get("name", "file") for r in applied_records[:3])
+                            await _emit({
+                                "type": "task_update",
+                                "tasks": tasks,
+                                "note": f"Applied changes to {edited_names}; running final verification.",
+                            })
                         prose_only = strip_large_code_blocks_for_summary(raw_text, applied_records)
                         if is_run and not ran_command:
                             run_summary, last_run_rc = await self._run_fallback_command(

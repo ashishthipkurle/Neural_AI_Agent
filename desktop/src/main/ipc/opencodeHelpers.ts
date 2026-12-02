@@ -119,3 +119,49 @@ export function advanceShilpi2Tasks(
         return st;
     });
 }
+
+export interface Shilpi2ChangedFileSummary {
+    name: string;
+    is_new?: boolean;
+    added: number;
+    removed: number;
+}
+
+export function buildShilpi2GroundedSummary(
+    modelProse: string,
+    filesChanged: Shilpi2ChangedFileSummary[],
+    stagedForReview = false
+): string {
+    const prose = String(modelProse || '').trim();
+    if (!filesChanged || filesChanged.length === 0) {
+        return prose || 'Done.';
+    }
+
+    const totalAdded = filesChanged.reduce((acc, f) => acc + (Number(f.added) || 0), 0);
+    const totalRemoved = filesChanged.reduce((acc, f) => acc + (Number(f.removed) || 0), 0);
+    const fileNoun = filesChanged.length === 1 ? 'file' : 'files';
+
+    const lines: string[] = [];
+    if (prose && !/^completed changes\.?$/i.test(prose)) {
+        lines.push(prose);
+    } else {
+        const names = filesChanged.map((f) => `\`${f.name}\``).join(', ');
+        lines.push(
+            stagedForReview
+                ? `Prepared ${names} for review (click **Accept all** below or **Accept** in the diff to apply).`
+                : `Updated ${names} in your workspace.`
+        );
+    }
+
+    if (!/\*\*what changed & how:\*\*/i.test(prose)) {
+        lines.push('');
+        lines.push('**What changed & how:**');
+        for (const fc of filesChanged) {
+            const verb = fc.is_new ? 'Created' : 'Updated';
+            lines.push(`- ${verb} \`${fc.name}\` (\`+${fc.added} -${fc.removed}\`).`);
+        }
+        lines.push(`- **Total changes:** \`+${totalAdded} -${totalRemoved}\` lines across ${filesChanged.length} ${fileNoun}.`);
+    }
+
+    return lines.join('\n').trim();
+}

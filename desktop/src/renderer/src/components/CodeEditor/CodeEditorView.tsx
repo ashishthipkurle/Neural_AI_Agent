@@ -43,6 +43,7 @@ import { registerMonacoThemes, convertVsCodeThemeToMonaco, sanitizeExtensionThem
 import type { ThemeMode } from '../../theme/tokens';
 import type { AgentStatus, AgentEngineMode, AgentPlanningMode, ProviderSettingsConfig, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
 import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS, forkChatSession, pickFallbackSuggestion } from './codeAgentTypes';
+import { applyTaskUpdateTransition } from './turnProgressHelpers';
 import { computeRunTokenUsage } from '../../lib/tokenCostTracker';
 import {
     WORKBENCH_PREFS_EVENT,
@@ -7559,9 +7560,12 @@ USER REQUEST: ${originalMessage}`,
             timestamp: now,
             startedAt: now,
             isWorking: true,
-            currentActivity: 'Shilpi is analysing workspace...',
+            workPhase: 'working',
+            currentActivity: 'Working',
             tools: [],
             steps: [],
+            phaseSegments: [],
+            archivedToolCount: 0,
             fileChanges: [],
             preTurnFiles: [],
         };
@@ -7776,7 +7780,21 @@ USER REQUEST: ${originalMessage}`,
             if (!ev || typeof ev !== 'object') return;
             if (ev.type === 'status') {
                 setEditorStage(ev.phase === 'editing' ? 'generating_patch' : 'planning');
-                updateTurn((t) => ({ ...t, currentActivity: ev.text || ev.message || t.currentActivity }));
+                const nextWorkPhase =
+                    ev.phase === 'thinking'
+                        ? ('thinking' as const)
+                        : ev.phase === 'initializing'
+                        ? ('working' as const)
+                        : ('executing' as const);
+                updateTurn((t) => ({
+                    ...t,
+                    workPhase: nextWorkPhase,
+                    currentActivity:
+                        ev.text ||
+                        ev.message ||
+                        (nextWorkPhase === 'thinking' ? 'Thinking' : t.currentActivity),
+                    ...(ev.note ? { progressNote: String(ev.note) } : {}),
+                }));
             } else if (ev.type === 'thought') {
                 const thoughtChunk = String(ev.text || ev.content || '');
                 if (
@@ -7789,6 +7807,7 @@ USER REQUEST: ${originalMessage}`,
                 }
                 updateTurn((t) => ({
                     ...t,
+                    workPhase: (!t.tools || t.tools.length === 0) && (!t.steps || t.steps.length === 0) ? 'thinking' : t.workPhase,
                     thoughtText: ev.appendRaw
                         ? `${t.thoughtText || ''}${thoughtChunk}`
                         : t.thoughtText
@@ -7798,7 +7817,7 @@ USER REQUEST: ${originalMessage}`,
                 }));
             } else if (ev.type === 'task_update' && Array.isArray(ev.tasks)) {
                 streamedTasks = ev.tasks;
-                updateTurn((t) => ({ ...t, steps: ev.tasks }));
+                updateTurn((t) => applyTaskUpdateTransition(t, ev.tasks, ev.note ? String(ev.note) : undefined));
             } else if (ev.type === 'tool_start') {
                 streamedToolsCount += 1;
                 const item: ToolCallItem = {
@@ -7921,9 +7940,13 @@ USER REQUEST: ${originalMessage}`,
                 updateTurn((t) => ({
                     ...t,
                     isWorking: false,
+                    workPhase: 'done',
                     currentActivity: undefined,
+                    progressNote: undefined,
                     summary: ev.summary || t.summary || 'Completed.',
-                    steps: Array.isArray(ev.tasks) ? ev.tasks : t.steps,
+                    steps: Array.isArray(ev.tasks)
+                        ? ev.tasks
+                        : (t.steps || []).map((st) => (st.status === 'pending' || st.status === 'in_progress' ? { ...st, status: 'completed' as const } : st)),
                     fileChanges: finalFiles.length > 0 ? finalFiles : (t.fileChanges || []),
                     preTurnFiles: Array.from(turnPreFiles.values()),
                     totalAdded: ev.total_added ?? t.totalAdded ?? 0,

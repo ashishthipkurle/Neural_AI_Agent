@@ -259,3 +259,127 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
     const done = advanceShilpi2Tasks(editing, 'completed');
     assert.ok(done.every((s) => s.status === 'completed'));
 });
+
+{
+    const { test: unitTest } = require('node:test') as typeof import('node:test');
+
+    unitTest('turnProgressHelpers models Working -> Thinking -> archived phaseSegments lifecycle', async () => {
+        const {
+            applyTaskUpdateTransition,
+            deriveInitialPhaseLabel,
+            summarizeToolGroup,
+        } = await import('../src/renderer/src/components/CodeEditor/turnProgressHelpers');
+
+        assert.equal(
+            deriveInitialPhaseLabel({ isWorking: true, workPhase: 'working', currentActivity: 'Working' }),
+            'Working'
+        );
+        assert.equal(
+            deriveInitialPhaseLabel({ isWorking: true, workPhase: 'thinking', currentActivity: 'Thinking' }),
+            'Thinking'
+        );
+        assert.equal(
+            deriveInitialPhaseLabel({ isWorking: true, thoughtText: 'Checking syntax error', currentActivity: 'Working' }),
+            'Thinking'
+        );
+        assert.equal(
+            deriveInitialPhaseLabel({ isWorking: false, workPhase: 'done' }),
+            'Done'
+        );
+
+        const initialTurn: any = {
+            id: 'turn-1',
+            role: 'turn',
+            userText: 'solve the error',
+            isWorking: true,
+            workPhase: 'thinking',
+            currentActivity: 'Thinking',
+            phaseSegments: [],
+            archivedToolCount: 0,
+            tools: [
+                {
+                    id: 't1',
+                    tool: 'read_file',
+                    label: 'Reading',
+                    target: 'calculator.js',
+                    status: 'done',
+                    startedAt: 1000,
+                },
+            ],
+            steps: [
+                { id: 1, title: 'Inspect calculator.js & error diagnostics', status: 'in_progress' },
+                { id: 2, title: 'Fix issues in calculator.js', status: 'pending' },
+                { id: 3, title: 'Verify changes & summarize results', status: 'pending' },
+            ],
+        };
+
+        const afterInspect = applyTaskUpdateTransition(
+            initialTurn,
+            [
+                { id: 1, title: 'Inspect calculator.js & error diagnostics', status: 'completed' },
+                { id: 2, title: 'Fix issues in calculator.js', status: 'in_progress' },
+                { id: 3, title: 'Verify changes & summarize results', status: 'pending' },
+            ],
+            'Found unclosed template string on line 8; applying fix.'
+        );
+
+        assert.equal(afterInspect.workPhase, 'executing');
+        assert.equal(afterInspect.progressNote, 'Found unclosed template string on line 8; applying fix.');
+        assert.equal(afterInspect.archivedToolCount, 1);
+        assert.equal(afterInspect.phaseSegments?.length, 1);
+        assert.equal(afterInspect.phaseSegments?.[0].summary, 'Explored files');
+        assert.equal(afterInspect.phaseSegments?.[0].completed, true);
+
+        const withEditTool: any = {
+            ...afterInspect,
+            tools: [
+                ...(afterInspect.tools || []),
+                {
+                    id: 't2',
+                    tool: 'write_file',
+                    label: 'Updating',
+                    target: 'calculator.js',
+                    status: 'done',
+                    startedAt: 2000,
+                },
+            ],
+        };
+
+        const afterEdit = applyTaskUpdateTransition(
+            withEditTool,
+            [
+                { id: 1, title: 'Inspect calculator.js & error diagnostics', status: 'completed' },
+                { id: 2, title: 'Fix issues in calculator.js', status: 'completed' },
+                { id: 3, title: 'Verify changes & summarize results', status: 'in_progress' },
+            ],
+            'Applied fix to calculator.js; verifying syntax.'
+        );
+
+        assert.equal(afterEdit.archivedToolCount, 2);
+        assert.equal(afterEdit.phaseSegments?.length, 2);
+        assert.equal(afterEdit.phaseSegments?.[1].summary, 'Updated code');
+        assert.equal(summarizeToolGroup([{ id: 't3', tool: 'write_file', label: 'Creating', target: 'new.js', status: 'done' }]), 'Created files');
+    });
+
+    unitTest('buildShilpi2GroundedSummary preserves root-cause explanation and adds per-file & total line stats', async () => {
+        const { buildShilpi2GroundedSummary, isOpencodeCompactionText } = await import('../src/main/ipc/opencodeHelpers');
+
+        const summary = buildShilpi2GroundedSummary(
+            'The server handler failed because `htmlContent` had an unescaped backtick. Escaped the template literal cleanly.',
+            [
+                { name: 'calculator.js', is_new: false, added: 12, removed: 4 },
+                { name: 'calculator.test.js', is_new: true, added: 18, removed: 0 },
+            ],
+            true
+        );
+
+        assert.match(summary, /unescaped backtick/i);
+        assert.match(summary, /\*\*What changed & how:\*\*/);
+        assert.match(summary, /Updated `calculator\.js` \(`\+12 -4`\)/);
+        assert.match(summary, /Created `calculator\.test\.js` \(`\+18 -0`\)/);
+        assert.match(summary, /\*\*Total changes:\*\* `\+30 -4` lines across 2 files\./);
+
+        assert.equal(isOpencodeCompactionText('We need to produce a summary based on conversation'), true);
+        assert.equal(isOpencodeCompactionText('Fixed unclosed brace in getHandler on line 7.'), false);
+    });
+}
