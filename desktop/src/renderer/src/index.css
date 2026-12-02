@@ -115,8 +115,8 @@ body,
 /* Background gradient per specification:
    background-color #f5f6fb with radial-gradient(120% 90% at 55% 30%, #fff, #eceef6 62%) */
 .neural-bg {
-  background-color: #f5f6fb;
-  background-image: radial-gradient(120% 90% at 55% 30%, #ffffff 0%, #eceef6 62%, #e5e8f2 100%);
+  background-color: #eceef7;
+  background-image: radial-gradient(120% 90% at 60% 25%, #f6f7fc 0%, #eceef7 58%, #e4e7f2 100%);
 }
 
 /* Electron Window Drag Regions */
@@ -160,6 +160,37 @@ body,
   border: 1px solid var(--glass-border);
   border-radius: 18px;
   box-shadow: var(--glass-shadow);
+}
+
+/* Uniform Floating Page Container (all right-hand pages beside the borderless sidebar) */
+@layer components {
+  .shilpi-floating-page {
+    position: fixed;
+    top: 58px;
+    right: 14px;
+    bottom: 14px;
+    left: 14px;
+    border-radius: 24px;
+    border: 1px solid rgba(22, 21, 40, 0.08);
+    box-shadow: 0 2px 6px rgba(22, 21, 40, 0.04), 0 18px 44px -16px rgba(40, 30, 90, 0.14);
+    overflow: hidden;
+    transition: left 0.3s ease, border-radius 0.3s ease, box-shadow 0.3s ease;
+  }
+
+  @media (min-width: 768px) {
+    .shilpi-floating-page {
+      left: 294px;
+    }
+    .shilpi-floating-page.is-sidebar-collapsed {
+      left: 82px;
+    }
+  }
+
+  .shilpi-floating-page-surface {
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+  }
 }
 
 /* Active tab top bar: 2px accent-deep inset */

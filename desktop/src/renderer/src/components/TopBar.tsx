@@ -100,7 +100,7 @@ export default function TopBar({
   const strokeDashoffset = circumference - (cpuPercent / 100) * circumference;
 
   return (
-    <header className="h-[52px] fixed top-0 left-0 right-0 z-50 flex items-center justify-between px-4 drag-region border-b border-[rgba(22,21,40,0.06)] bg-white/40 backdrop-blur-md">
+    <header className="h-[52px] fixed top-0 left-0 right-0 z-50 flex items-center justify-between px-4 drag-region bg-transparent">
       {/* Left: Brand mark & Wordmark */}
       <div className="flex items-center gap-3">
         {/* Rotating conic gradient mark */}

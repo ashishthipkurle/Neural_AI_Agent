@@ -9,9 +9,10 @@ import ConformanceView from './ConformanceView';
 interface DashboardProps {
     isOpen: boolean;
     onClose: () => void;
+    isSidebarCollapsed?: boolean;
 }
 
-export default function Dashboard({ isOpen, onClose }: DashboardProps) {
+export default function Dashboard({ isOpen, onClose, isSidebarCollapsed = false }: DashboardProps) {
     const [activeTab, setActiveTab] = useState<'learning' | 'tasks' | 'telegram' | 'conformance'>('tasks');
 
     const tabs = [
@@ -25,10 +26,12 @@ export default function Dashboard({ isOpen, onClose }: DashboardProps) {
 
     return (
         <motion.div
-            initial={{ opacity: 0, scale: 0.95, y: 20 }}
+            initial={{ opacity: 0, scale: 0.985, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, y: 20 }}
-            className="absolute top-20 left-1/2 -translate-x-1/2 w-[700px] h-[600px] bg-[#020a12]/90 backdrop-blur-xl border border-cyan-500/30 rounded-2xl shadow-2xl z-40 flex flex-col overflow-hidden"
+            exit={{ opacity: 0, scale: 0.985, y: 8 }}
+            className={`shilpi-floating-page ${
+                isSidebarCollapsed ? 'is-sidebar-collapsed' : ''
+            } bg-[#040c18]/95 backdrop-blur-xl border-cyan-500/30 shadow-2xl z-40 flex flex-col`}
         >
             {/* Header */}
             <div className="px-5 py-4 border-b border-cyan-500/20 flex justify-between items-center bg-cyan-900/10">

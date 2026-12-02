@@ -515,9 +515,9 @@ export default function Sidebar({
 
   return (
     <>
-      {/* Desktop Persistent Floating Sidebar */}
+      {/* Desktop Persistent Borderless Sidebar */}
       <aside
-        className={`hidden md:block fixed left-4 top-[64px] bottom-4 z-40 transition-all duration-300 ${
+        className={`hidden md:block fixed left-3 top-[58px] bottom-3 z-40 transition-all duration-300 ${
           isCollapsed ? "w-[56px]" : "w-[268px]"
         }`}
       >
@@ -532,7 +532,9 @@ export default function Sidebar({
             onClick={onCloseMobile}
           />
           <div className="relative z-10 m-3 h-[calc(100%-24px)] animate-in slide-in-from-left duration-200">
-            {expandedSidebarContent}
+            <div className="neural-sidebar-mobile-drawer">
+              {expandedSidebarContent}
+            </div>
           </div>
         </div>
       )}

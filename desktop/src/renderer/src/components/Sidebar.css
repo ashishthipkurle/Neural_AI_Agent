@@ -2,15 +2,15 @@
    Neural Sidebar Redesign - Design Tokens, Micro-Animations & Layout
    ========================================================================== */
 
-/* 1. Core Panel Structure */
+/* 1. Core Panel Structure (Borderless on Shell Canvas) */
 .neural-sidebar-panel {
   width: 268px;
   height: 100%;
-  background: #ffffff;
-  border: 1px solid #E6E3F3;
-  border-radius: 28px;
-  padding: 14px 12px;
-  box-shadow: 0 1px 2px rgba(40, 30, 90, 0.04), 0 12px 32px rgba(40, 30, 90, 0.08);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 8px 8px 12px 10px;
+  box-shadow: none;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -23,11 +23,11 @@
 .neural-sidebar-panel-collapsed {
   width: 56px;
   height: 100%;
-  background: #ffffff;
-  border: 1px solid #E6E3F3;
-  border-radius: 28px;
-  padding: 12px 6px;
-  box-shadow: 0 1px 2px rgba(40, 30, 90, 0.04), 0 12px 32px rgba(40, 30, 90, 0.08);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 8px 4px;
+  box-shadow: none;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -35,6 +35,17 @@
   justify-content: space-between;
   box-sizing: border-box;
   user-select: none;
+}
+
+.neural-sidebar-mobile-drawer {
+  background: rgba(246, 247, 252, 0.96);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid #E6E3F3;
+  border-radius: 24px;
+  box-shadow: 0 18px 44px -12px rgba(40, 30, 90, 0.22);
+  height: 100%;
+  padding: 4px;
 }
 
 /* 2. Top Bar: New Chat Button & Collapse Action */
@@ -91,8 +102,8 @@
   width: 44px;
   height: 44px;
   border-radius: 16px;
-  border: 1px solid #E3E1EE;
-  background: #ffffff;
+  border: 1px solid rgba(22, 21, 40, 0.08);
+  background: rgba(255, 255, 255, 0.72);
   color: #6B6780;
   display: flex;
   align-items: center;
@@ -103,7 +114,7 @@
 }
 
 .sidebar-collapse-btn:hover {
-  background: #F1EEFF;
+  background: #ffffff;
   color: #5B3DF5;
   border-color: rgba(91, 61, 245, 0.25);
   transform: scale(1.03);
@@ -117,13 +128,13 @@
 .sidebar-search-box {
   height: 40px;
   border-radius: 14px;
-  background: #F5F4FA;
+  background: rgba(255, 255, 255, 0.72);
   display: flex;
   align-items: center;
   padding: 0 10px 0 12px;
   gap: 8px;
   margin-top: 12px;
-  border: 1px solid transparent;
+  border: 1px solid rgba(22, 21, 40, 0.07);
   transition: background 0.25s, box-shadow 0.25s, border-color 0.25s;
   position: relative;
 }
@@ -209,7 +220,7 @@
 }
 
 .it:hover {
-  background: color-mix(in srgb, var(--c) 9%, #ffffff);
+  background: color-mix(in srgb, var(--c) 8%, rgba(255, 255, 255, 0.72));
   transform: translateX(3px);
 }
 
@@ -227,7 +238,7 @@
   display: grid;
   place-items: center;
   color: var(--c);
-  background: linear-gradient(145deg, color-mix(in srgb, var(--c) 24%, #ffffff), color-mix(in srgb, var(--c) 9%, #ffffff));
+  background: linear-gradient(145deg, color-mix(in srgb, var(--c) 22%, #ffffff), color-mix(in srgb, var(--c) 8%, #ffffff));
   border: 1px solid color-mix(in srgb, var(--c) 22%, #ffffff);
   transition: transform 0.3s cubic-bezier(0.3, 1.6, 0.5, 1), box-shadow 0.3s;
   flex-shrink: 0;
@@ -240,9 +251,10 @@
 
 /* Active Nav Item (.it.on) */
 .it.on {
-  background: color-mix(in srgb, #5B3DF5 11%, #ffffff);
+  background: color-mix(in srgb, #5B3DF5 11%, rgba(255, 255, 255, 0.85));
   color: #3B22C9;
   font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(91, 61, 245, 0.14);
 }
 
 .on .ic {
@@ -255,11 +267,11 @@
 .on::before {
   content: "";
   position: absolute;
-  left: -12px;
-  top: 11px;
-  bottom: 11px;
-  width: 4px;
-  border-radius: 0 4px 4px 0;
+  left: -8px;
+  top: 10px;
+  bottom: 10px;
+  width: 3.5px;
+  border-radius: 99px;
   background: #5B3DF5;
   animation: bar 0.5s 0.35s cubic-bezier(0.3, 1.5, 0.5, 1) both;
 }
@@ -271,8 +283,8 @@
   font-weight: 600;
   letter-spacing: 0.06em;
   color: #5B5775;
-  background: #F4F3FA;
-  border: 1px solid #E3E1EE;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(22, 21, 40, 0.08);
   border-radius: 9999px;
   padding: 4px 7px;
   flex-shrink: 0;
@@ -286,7 +298,7 @@
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  box-shadow: 0 0 0 2px #ffffff;
+  box-shadow: 0 0 0 2px #eff1f8;
   pointer-events: none;
 }
 
@@ -316,7 +328,7 @@
 /* 6. Dividers */
 .sidebar-gradient-divider {
   height: 1px;
-  background: linear-gradient(90deg, transparent, #E3E1EE, transparent);
+  background: linear-gradient(90deg, transparent, rgba(22, 21, 40, 0.11), transparent);
   margin: 8px 6px;
   border: none;
   flex-shrink: 0;
@@ -364,7 +376,7 @@
 }
 
 .chat-group-summary:hover {
-  background: #F5F4FA;
+  background: rgba(255, 255, 255, 0.65);
 }
 
 .chat-group-summary::-webkit-details-marker {
@@ -388,7 +400,8 @@
   min-width: 22px;
   height: 20px;
   border-radius: 10px;
-  background: #ECEAF6;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(22, 21, 40, 0.07);
   font-size: 11px;
   font-weight: 600;
   color: #4A4660;
@@ -417,13 +430,13 @@
 }
 
 .chat-row:hover {
-  background: #F1EEFF;
+  background: color-mix(in srgb, #5B3DF5 9%, rgba(255, 255, 255, 0.82));
   color: #3B22C9;
   padding-left: 18px;
 }
 
 .chat-row.is-active {
-  background: #F1EEFF;
+  background: color-mix(in srgb, #5B3DF5 11%, rgba(255, 255, 255, 0.88));
   color: #3B22C9;
   font-weight: 500;
 }

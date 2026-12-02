@@ -840,13 +840,9 @@ export default function WorkflowBuilderView({ onClose, isSidebarCollapsed = fals
 
     return (
         <main
-            className={`fixed top-[64px] bottom-4 right-4 z-[30] flex flex-col overflow-hidden text-[#16151f] rounded-[22px] border border-[rgba(22,21,40,0.08)] shadow-glass transition-all duration-300 ${
-                isSidebarCollapsed ? 'left-4 md:left-[84px]' : 'left-4 md:left-[296px]'
-            }`}
-            style={{
-                backgroundColor: '#f5f6fb',
-                backgroundImage: 'radial-gradient(110% 80% at 30% 0%, #ffffff 0%, #eceef6 70%)'
-            }}
+            className={`shilpi-floating-page shilpi-floating-page-surface ${
+                isSidebarCollapsed ? 'is-sidebar-collapsed' : ''
+            } z-[30] flex flex-col text-[#16151f]`}
             role="application"
             aria-label="Setu Workflow Agent Application"
         >

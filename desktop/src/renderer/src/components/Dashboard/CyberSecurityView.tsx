@@ -444,12 +444,9 @@ export default function CyberSecurityView({ onClose, isSidebarCollapsed = false,
 
     return (
         <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            className={`fixed top-[64px] bottom-4 right-4 z-[30] bg-[#f5f6fb] flex flex-col overflow-hidden text-[#16151f] font-sans rounded-[22px] border border-[rgba(22,21,40,0.08)] shadow-glass transition-all duration-300 ${
-                isSidebarCollapsed ? 'left-4 md:left-[84px]' : 'left-4 md:left-[296px]'
-            }`}
-            style={{
-                backgroundImage: 'radial-gradient(110% 80% at 30% 0%, #ffffff 0%, #eceef6 70%)'
-            }}>
+            className={`shilpi-floating-page shilpi-floating-page-surface ${
+                isSidebarCollapsed ? 'is-sidebar-collapsed' : ''
+            } z-[30] flex flex-col text-[#16151f] font-sans`}>
 
             {/* ═══ TOP BAR ═══ */}
             <div className="flex items-center justify-between px-5 py-3 border-b border-[rgba(22,21,40,0.08)] bg-white/70 backdrop-blur-md shrink-0">

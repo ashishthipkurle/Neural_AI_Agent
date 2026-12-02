@@ -267,9 +267,9 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
   };
 
   return (
-    <div className={`fixed top-[64px] bottom-4 right-4 z-[30] neural-bg flex flex-col overflow-hidden text-[#16151f] select-none font-sans rounded-[22px] border border-[rgba(22,21,40,0.08)] shadow-glass transition-all duration-300 ${
-      isSidebarCollapsed ? 'left-4 md:left-[84px]' : 'left-4 md:left-[296px]'
-    }`}>
+    <div className={`shilpi-floating-page shilpi-floating-page-surface ${
+      isSidebarCollapsed ? 'is-sidebar-collapsed' : ''
+    } z-[30] flex flex-col text-[#16151f] select-none font-sans`}>
       {/* 1. Header (56px) */}
       <TerminalHeader
         onClose={onClose}

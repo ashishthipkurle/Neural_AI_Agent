@@ -9122,9 +9122,9 @@ USER REQUEST: ${originalMessage}`,
     }, [pendingPatches]);
 
     return (
-        <div className={`neural-code-view fixed top-[64px] bottom-4 right-4 z-[30] transition-all duration-300 rounded-[22px] border border-[rgba(22,21,40,0.08)] dark:border-white/10 shadow-glass overflow-hidden ${
-            isSidebarCollapsed ? 'left-4 md:left-[84px]' : 'left-4 md:left-[296px]'
-        } ${themeMode === 'dark' ? 'dark bg-[#181824]' : 'bg-[#FFFFFF]'} text-[#16151f] dark:text-[#E2E8F0] flex flex-col antialiased select-none font-['Geist']`}>
+        <div className={`neural-code-view shilpi-floating-page ${
+            isSidebarCollapsed ? 'is-sidebar-collapsed' : ''
+        } z-[30] ${themeMode === 'dark' ? 'dark bg-[#181824] border-white/10' : 'bg-[#FFFFFF]'} text-[#16151f] dark:text-[#E2E8F0] flex flex-col antialiased select-none font-['Geist']`}>
             {/* 1. Custom Title Bar (46px) */}
             <CustomTitleBar
                 projectName={projectPages.find(p => p.id === activeProjectPageId)?.name || (rootPath ? rootPath.split(/[\\/]/).pop() : 'Workspace') || 'Workspace'}

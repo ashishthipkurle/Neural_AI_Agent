@@ -281,9 +281,9 @@ export default function ContentCreatorView({ onClose, isSidebarCollapsed = false
 
   return (
     <div
-      className={`fixed top-[64px] bottom-4 right-4 z-[30] flex flex-col overflow-hidden cc-container rounded-[22px] border shadow-glass transition-all duration-300 ${
-        isSidebarCollapsed ? 'left-4 md:left-[84px]' : 'left-4 md:left-[296px]'
-      } ${theme === 'dark' ? 'cc-theme-dark border-white/10' : 'cc-theme-light border-[rgba(22,21,40,0.08)]'} ${
+      className={`shilpi-floating-page ${
+        isSidebarCollapsed ? 'is-sidebar-collapsed' : ''
+      } z-[30] flex flex-col cc-container ${theme === 'dark' ? 'cc-theme-dark border-white/10' : 'cc-theme-light border-[rgba(22,21,40,0.08)]'} ${
         reduceEffects ? 'cc-reduce-effects' : ''
       }`}
       role="main"

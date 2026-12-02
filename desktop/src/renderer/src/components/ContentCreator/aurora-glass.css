@@ -69,7 +69,7 @@
 
 /* Light Theme Tokens */
 .cc-theme-light {
-  --cc-bg: #f4f7fd;
+  --cc-bg: #ffffff;
   --cc-text: #14192e;
   --cc-muted: #6b6682;
   --cc-line: rgba(40, 30, 90, 0.10);

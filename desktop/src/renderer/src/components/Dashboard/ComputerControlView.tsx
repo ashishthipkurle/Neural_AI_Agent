@@ -215,12 +215,9 @@ Then explain what you'll do.`;
     };
 
     return (
-        <div className={`fixed top-[64px] bottom-4 right-4 z-[30] bg-[#f5f6fb] text-[#16151f] flex flex-col rounded-[22px] border border-[rgba(22,21,40,0.08)] shadow-glass overflow-hidden transition-all duration-300 ${
-            isSidebarCollapsed ? 'left-4 md:left-[84px]' : 'left-4 md:left-[296px]'
-        }`}
-        style={{
-            backgroundImage: 'radial-gradient(110% 80% at 30% 0%, #ffffff 0%, #eceef6 70%)'
-        }}>
+        <div className={`shilpi-floating-page shilpi-floating-page-surface ${
+            isSidebarCollapsed ? 'is-sidebar-collapsed' : ''
+        } z-[30] text-[#16151f] flex flex-col`}>
             {/* Header */}
             <div className="flex items-center gap-4 px-6 py-3 border-b border-[rgba(22,21,40,0.08)] bg-white/70 backdrop-blur-md">
                 <div className="w-9 h-9 rounded-xl bg-orange-500/10 border border-orange-500/25 flex items-center justify-center">

@@ -92,7 +92,7 @@ function LiveFeedPanel({ mode, videoRef, onClose }: LiveFeedPanelProps) {
   return (
     <div
       ref={panelRef}
-      className={`fixed right-4 top-[64px] bottom-4 z-40 w-[420px] rounded-[22px] glass-surface shadow-glass overflow-hidden flex flex-col border border-[rgba(22,21,40,0.12)] ${
+      className={`fixed right-[14px] top-[58px] bottom-[14px] z-40 w-[440px] max-w-[calc(100vw-28px)] rounded-[24px] bg-white/95 backdrop-blur-xl shadow-[0_2px_6px_rgba(22,21,40,0.04),0_18px_44px_-16px_rgba(40,30,90,0.18)] overflow-hidden flex flex-col border border-[rgba(22,21,40,0.10)] ${
         isFullscreen ? "!inset-0 !w-full !h-full !rounded-none z-50" : ""
       }`}
     >
@@ -331,6 +331,7 @@ export default function App() {
   const handleSelectAgent = useCallback((id: AgentId) => {
     setActiveAgent(id);
     setActiveFeature(null);
+    setShowDashboard(false);
     if (switchTimerRef.current) {
       clearTimeout(switchTimerRef.current);
       switchTimerRef.current = null;
@@ -375,15 +376,20 @@ export default function App() {
 
   // Feature selection handler
   const handleSelectFeature = (id: FeatureId) => {
-    setActiveFeature((prev) => (prev === id ? null : id));
     if (id === "live_camera") {
+      setActiveFeature((prev) => (prev === id ? null : id));
       setLiveFeedMode((prev) => (prev === "camera" ? "idle" : "camera"));
     } else if (id === "surveillance") {
+      setActiveFeature((prev) => (prev === id ? null : id));
       setLiveFeedMode((prev) => (prev === "cctv" ? "idle" : "cctv"));
-    } else if (id === "system_analysis") {
-      setShowDashboard(true);
-    } else if (id === "dashboard") {
-      setShowDashboard(true);
+    } else if (id === "system_analysis" || id === "dashboard") {
+      if (showDashboard && activeFeature === id) {
+        setShowDashboard(false);
+        setActiveFeature(null);
+      } else {
+        setShowDashboard(true);
+        setActiveFeature(id);
+      }
     }
   };
 
@@ -499,12 +505,14 @@ export default function App() {
           <Menu size={18} />
         </button>
 
-        {/* STAGE: Globe, Hero, Replies & Composer */}
+        {/* STAGE: Globe, Hero, Replies & Composer (Floating Section) */}
         <main
           ref={stageRef}
-          className={`flex-1 flex flex-col items-center justify-between relative px-6 pb-6 overflow-hidden transition-all duration-300 ${
-            isSidebarCollapsed ? "md:ml-[84px]" : "md:ml-[296px]"
-          } ${activeAgent !== "general" ? "hidden pointer-events-none" : ""}`}
+          className={`shilpi-floating-page shilpi-floating-page-surface ${
+            isSidebarCollapsed ? "is-sidebar-collapsed" : ""
+          } z-[20] flex flex-col items-center justify-between px-6 pb-6 ${
+            activeAgent !== "general" ? "hidden pointer-events-none" : ""
+          }`}
         >
           {/* THE GLOBE: Paused completely when hidden or on another agent tab */}
           <div className="absolute inset-0 pointer-events-none z-0 overflow-hidden">
@@ -667,6 +675,7 @@ export default function App() {
       )}
       <Dashboard
         isOpen={showDashboard}
+        isSidebarCollapsed={isSidebarCollapsed}
         onClose={() => {
           setShowDashboard(false);
           if (activeFeature === "dashboard" || activeFeature === "system_analysis") {
