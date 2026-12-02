@@ -518,7 +518,9 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
 
     unitTest('isCasualChatPrompt prevents LSP diagnostics from hijacking greetings into fix tasks', async () => {
         const { buildShilpi2DefaultTasks } = await import('../src/main/ipc/opencodeHelpers');
-        const { isCasualChatPrompt } = await import('../src/renderer/src/components/CodeEditor/turnProgressHelpers');
+        const { getAgentPanelHeaderLayout, isCasualChatPrompt } = await import(
+            '../src/renderer/src/components/CodeEditor/turnProgressHelpers'
+        );
 
         assert.equal(isCasualChatPrompt('hii'), true);
         assert.equal(isCasualChatPrompt('Hello!'), true);
@@ -531,5 +533,31 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
         );
         assert.equal(greetingWithDiag[0].title, 'Inspect calculator.js & workspace context');
         assert.equal(greetingWithDiag[1].title, 'Implement changes in calculator.js');
+
+        // Header layout breakpoints prevent button/text overlaps across narrow & medium widths
+        assert.deepEqual(getAgentPanelHeaderLayout(520), {
+            compactHeaderLabels: false,
+            compactSessionTitle: false,
+            ultraNarrow: false,
+            compactStatusLabel: false,
+        });
+        assert.deepEqual(getAgentPanelHeaderLayout(395), {
+            compactHeaderLabels: true,
+            compactSessionTitle: false,
+            ultraNarrow: false,
+            compactStatusLabel: false,
+        });
+        assert.deepEqual(getAgentPanelHeaderLayout(340), {
+            compactHeaderLabels: true,
+            compactSessionTitle: true,
+            ultraNarrow: false,
+            compactStatusLabel: false,
+        });
+        assert.deepEqual(getAgentPanelHeaderLayout(250), {
+            compactHeaderLabels: true,
+            compactSessionTitle: true,
+            ultraNarrow: true,
+            compactStatusLabel: true,
+        });
     });
 }

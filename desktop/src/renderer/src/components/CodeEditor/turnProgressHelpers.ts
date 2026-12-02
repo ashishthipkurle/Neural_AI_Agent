@@ -107,3 +107,27 @@ export function isCasualChatPrompt(instruction: string): boolean {
         trimmed
     )
 }
+
+export interface AgentPanelHeaderLayout {
+    compactHeaderLabels: boolean
+    compactSessionTitle: boolean
+    ultraNarrow: boolean
+    compactStatusLabel: boolean
+}
+
+export function getAgentPanelHeaderLayout(panelWidth: number): AgentPanelHeaderLayout {
+    if (!Number.isFinite(panelWidth) || panelWidth <= 0) {
+        return {
+            compactHeaderLabels: false,
+            compactSessionTitle: false,
+            ultraNarrow: false,
+            compactStatusLabel: false,
+        }
+    }
+    return {
+        compactHeaderLabels: panelWidth < 480,
+        compactSessionTitle: panelWidth < 370,
+        ultraNarrow: panelWidth < 325,
+        compactStatusLabel: panelWidth < 285,
+    }
+}
