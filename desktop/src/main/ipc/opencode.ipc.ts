@@ -14,13 +14,17 @@ import { getHooksManager } from './automationAndPlugins.ipc'
 import { getSecretVault, getSecurityManager } from '../security/securityRefs'
 import {
     advanceShilpi2Tasks,
+    buildCompactCarryoverPrompt,
     buildShilpi2DefaultTasks,
     buildShilpi2GroundedSummary,
+    classifyOverflowRetryability,
     classifyTerminalTabForCommand,
     compactDiagnosticsForPrompt,
     detectReasoningLoop,
+    estimateApproxTokens,
     extractTerminalEventFromToolPart,
     getTightTpmOpencodeOverrides,
+    isContinuationInstruction,
     isOpencodeCompactionText,
     isOpencodeOverflowOrRateError,
     isRunProjectInstruction,
@@ -348,7 +352,16 @@ function hydrateFullSettings(settings: OpencodeProviderSettings): OpencodeProvid
     return next
 }
 
+interface SessionUsageMeta {
+    sessionID: string
+    lastTokens: number
+    turns: number
+    lastFiles: string[]
+    lastSummary?: string
+}
+
 const sessionByWorkspace = new Map<string, string>()
+const sessionUsageByKey = new Map<string, SessionUsageMeta>()
 const activeRuns = new Map<string, ActiveRunState>()
 const pendingPermissions = new Map<string, PendingPermissionEntry>()
 
@@ -739,7 +752,7 @@ function buildOpencodeConfig(
         } : {}),
         compaction: {
             auto: false,
-            prune: false,
+            prune: true,
         },
         permission: {
             read: 'allow',
@@ -801,6 +814,7 @@ export function stopOpencodeServer(): void {
     serverConfigHash = null
     serverStartPromise = null
     sessionByWorkspace.clear()
+    sessionUsageByKey.clear()
 }
 
 function allocateFreePort(): Promise<number> {
@@ -1263,10 +1277,33 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             const { client: makeClient } = await ensureOpencodeServer(extraOllama, payload.workspaceRoot, modelRef)
             const client = makeClient(directory)
 
+            const isTightTpmEarly = isTightTpmProvider(modelRef?.providerID)
             if (payload.freshSession || !payload.history || payload.history.length === 0) {
                 sessionByWorkspace.delete(sessionKey)
+                sessionUsageByKey.delete(sessionKey)
             }
             let sessionID = sessionByWorkspace.get(sessionKey)
+            let carryoverSeed = ''
+            const prevUsageMeta = sessionUsageByKey.get(sessionKey)
+            if (
+                sessionID &&
+                isTightTpmEarly &&
+                prevUsageMeta &&
+                prevUsageMeta.sessionID === sessionID &&
+                (prevUsageMeta.lastTokens >= 4800 || prevUsageMeta.turns >= 3)
+            ) {
+                carryoverSeed = buildCompactCarryoverPrompt({
+                    instruction: payload.instruction,
+                    previousSummary: prevUsageMeta.lastSummary,
+                    touchedFiles: prevUsageMeta.lastFiles,
+                    history: payload.history,
+                    maxChars: 900,
+                })
+                sessionByWorkspace.delete(sessionKey)
+                sessionUsageByKey.delete(sessionKey)
+                sessionID = undefined
+            }
+            const isNewOrRotatedSession = !sessionID
             if (!sessionID) {
                 const created = await client.session.create({
                     directory,
@@ -1849,13 +1886,17 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 Boolean(payload.casualChat) &&
                 !(payload.contextFiles && payload.contextFiles.length > 0) &&
                 !(payload.diagnostics && payload.diagnostics.trim())
-            const maxFileChars = isTightTpm ? 4_500 : 12_000
+            const isContinuation = isContinuationInstruction(payload.instruction)
+            const maxFileChars = isTightTpm ? 2_600 : 12_000
             const maxHistItems = isTightTpm ? 2 : 6
-            const maxHistChars = isTightTpm ? 320 : 800
+            const maxHistChars = isTightTpm ? 280 : 800
             const seenContextPaths = new Set<string>()
             const instructionHasProblems = /\[Active Editor \/ LSP Problems\]/i.test(payload.instruction || '')
 
             const contextLines: string[] = []
+            if (carryoverSeed) {
+                contextLines.push(`Continuation context:\n${carryoverSeed}`)
+            }
             if (payload.activeFile && !isCasualTurn) {
                 const activeDisplay = scratchDir ? payload.activeFile.replace(/^unsaved\//i, '') : payload.activeFile
                 contextLines.push(`Active file in editor: ${activeDisplay}`)
@@ -1863,8 +1904,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             if (!isCasualTurn && payload.diagnostics && payload.diagnostics.trim() && !instructionHasProblems) {
                 const compactDiag = compactDiagnosticsForPrompt(
                     payload.diagnostics,
-                    isTightTpm ? 12 : 24,
-                    isTightTpm ? 900 : 2_400
+                    isTightTpm ? 10 : 24,
+                    isTightTpm ? 750 : 2_400
                 )
                 if (compactDiag) {
                     contextLines.push(`Active editor / LSP Problems:\n${compactDiag}`)
@@ -1899,7 +1940,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                         contextLines.push(`--- ${formatFileHeader(targetPath, raw)} ---\n${raw.slice(0, maxFileChars)}`)
                     }
                 }
-                if (payload.activeFile) {
+                if (payload.activeFile && !(isTightTpm && !isNewOrRotatedSession && isContinuation)) {
                     const normActive = normalizeSlashes(payload.activeFile).toLowerCase()
                     const activeOpen = payload.openFiles.find(
                         (f) => normalizeSlashes(f.path).toLowerCase() === normActive
@@ -1913,7 +1954,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     }
                 }
             }
-            if (payload.history && payload.history.length > 0) {
+            // Only inject chat history into system when starting a fresh/rotated session or non-tight-TPM providers
+            if ((isNewOrRotatedSession || !isTightTpm) && payload.history && payload.history.length > 0) {
                 const recent = payload.history.slice(-maxHistItems)
                 contextLines.push('Recent conversation context:')
                 for (const h of recent) {
@@ -1936,10 +1978,10 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 }
             }
 
-            if (!isCasualTurn) {
+            if (!isCasualTurn && (isNewOrRotatedSession || !isTightTpm)) {
                 const ctxBundle = getContextEngine().buildPromptContext(payload.workspaceRoot, payload.activeFile)
                 if (ctxBundle.promptBlock) {
-                    const trimmedBlock = isTightTpm ? ctxBundle.promptBlock.slice(0, 600).trim() : ctxBundle.promptBlock
+                    const trimmedBlock = isTightTpm ? ctxBundle.promptBlock.slice(0, 450).trim() : ctxBundle.promptBlock
                     if (trimmedBlock) {
                         contextLines.unshift(trimmedBlock)
                     }
@@ -1947,11 +1989,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             }
 
             const baseSystem = isTightTpm
-                ? 'You are Shilpi 2 inside Sutra Code IDE with full bash/terminal and file tools. ' +
-                  'For multi-step tasks, call todowrite early with 2-5 short, specific steps tailored to this request (never generic filler) and update each step in_progress -> completed as you work. ' +
-                  'When running multiple tasks (setup/install, tests, dev server), you may run parallel bash calls or prefix `# tab: name` to open separate terminal tabs cleanly. ' +
-                  'When asked to run/start/execute code or a project: inspect first, run/verify in bash (stop any temporary test child server before finishing so the port stays free), only edit files if an actual blocker prevents running, and report real output. ' +
-                  'When fixing bugs, avoid unescaped backticks ` or ${...} inside JS template literal <script> blocks and explain why, how fixed, and checks concisely.'
+                ? 'Sutra Code runtime context below. Prefer direct edits/bash verification without re-reading unchanged files.'
                 : 'You are Shilpi 2 integrated inside Sutra Code IDE with full bash/terminal and file tools. ' +
                   'For multi-step tasks, call todowrite early with 2-5 short, specific, actionable steps tailored directly to the user request (never generic boilerplate) and update step statuses live as you complete them. ' +
                   'When running multiple workflows (install/setup, tests, dev servers), you may invoke parallel bash calls or prefix `# tab: name` so Shilpi opens separate terminal tabs automatically. ' +
@@ -1968,21 +2006,102 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 text: 'Thinking',
             })
 
-            const promptRes = await client.session.prompt(
-                {
-                    sessionID,
-                    directory,
-                    model: modelRef,
-                    parts,
-                    system: fullSystemPrompt,
-                },
-                { signal: runState.abortController.signal }
-            )
+            let promptRes: any = null
+            let activeSystemPrompt = fullSystemPrompt
+            let overflowRetried = false
+            while (true) {
+                promptRes = await client.session.prompt(
+                    {
+                        sessionID,
+                        directory,
+                        model: modelRef,
+                        parts,
+                        system: activeSystemPrompt,
+                    },
+                    { signal: runState.abortController.signal }
+                )
 
-            const promptErrPre: any = promptRes.error
-            const infoErrPre: any = (promptRes.data?.info as any)?.error
-            if (!sessionErrorMessage && (promptErrPre || infoErrPre)) {
-                await new Promise((r) => setTimeout(r, 80))
+                const promptErrPre: any = promptRes?.error
+                const infoErrPre: any = (promptRes?.data?.info as any)?.error
+                if (!sessionErrorMessage && (promptErrPre || infoErrPre)) {
+                    await new Promise((r) => setTimeout(r, 80))
+                }
+
+                const attemptCompletedWithOutput = Boolean(
+                    !promptErrPre &&
+                    !infoErrPre &&
+                    ((promptRes?.data?.parts && promptRes.data.parts.length > 0) || hasProducedActionOrText)
+                )
+                const attemptErr =
+                    loopAbortReason ||
+                    (attemptCompletedWithOutput ? null : sessionErrorMessage) ||
+                    (promptErrPre ? (promptErrPre?.data?.message || promptErrPre?.message || promptErrPre?.name || 'Shilpi 2 prompt failed') : null) ||
+                    (infoErrPre ? (infoErrPre?.data?.message || infoErrPre?.message || infoErrPre?.name || 'Shilpi 2 model call failed') : null)
+
+                const retryDecision =
+                    attemptErr && !overflowRetried && !runState.cancelled && !loopAbortReason
+                        ? classifyOverflowRetryability(String(attemptErr))
+                        : { retryable: false, waitMs: 0 }
+                if (!retryDecision.retryable) break
+
+                overflowRetried = true
+                const retryCarryover = buildCompactCarryoverPrompt({
+                    instruction: payload.instruction,
+                    previousSummary: prevUsageMeta?.lastSummary,
+                    touchedFiles: Array.from(touchedFiles).map((p) =>
+                        workspaceRoot ? normalizeSlashes(path.relative(workspaceRoot, p)) : path.basename(p)
+                    ),
+                    ranCommands,
+                    tasks: modelControlsTodos && modelTodoSteps.length > 0 ? modelTodoSteps : defaultTasks,
+                    history: payload.history,
+                    maxChars: 950,
+                })
+                sessionByWorkspace.delete(sessionKey)
+                sessionUsageByKey.delete(sessionKey)
+                emitEvent({
+                    runId,
+                    type: 'status',
+                    phase: 'thinking',
+                    text: 'Compacting context & retrying',
+                })
+                if (retryDecision.waitMs > 0) {
+                    const sleepMs = Math.min(retryDecision.waitMs + 300, 8800)
+                    await new Promise<void>((resolve) => {
+                        const timer = setTimeout(() => {
+                            runState.abortController.signal.removeEventListener('abort', onAbort)
+                            resolve()
+                        }, sleepMs)
+                        const onAbort = () => {
+                            clearTimeout(timer)
+                            resolve()
+                        }
+                        if (runState.abortController.signal.aborted) {
+                            onAbort()
+                        } else {
+                            runState.abortController.signal.addEventListener('abort', onAbort, { once: true })
+                        }
+                    })
+                }
+                if (runState.cancelled) break
+
+                const rotated = await client.session.create({
+                    directory,
+                    title: workspaceRoot ? path.basename(workspaceRoot) : 'Sutra Code Scratch',
+                })
+                const rotatedId = rotated.data?.id
+                if (!rotatedId) break
+                sessionID = rotatedId
+                runState.sessionID = rotatedId
+                sessionByWorkspace.set(sessionKey, rotatedId)
+
+                sessionErrorMessage = null
+                assistantMessageID = undefined
+                accumulatedReasoning = ''
+                lastReasoningPartId = null
+                hasProducedActionOrText = false
+                activeSystemPrompt = retryCarryover
+                    ? `${baseSystem}\n\nContinuation context:\n${retryCarryover}`
+                    : baseSystem
             }
 
             sseActive = false
@@ -1995,12 +2114,12 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 return { ok: false, aborted: true }
             }
 
-            const infoErrorObj: any = (promptRes.data?.info as any)?.error
-            const promptErrObj: any = promptRes.error
+            const infoErrorObj: any = (promptRes?.data?.info as any)?.error
+            const promptErrObj: any = promptRes?.error
             const promptCompletedWithOutput = Boolean(
                 !promptErrObj &&
                 !infoErrorObj &&
-                ((promptRes.data?.parts && promptRes.data.parts.length > 0) || hasProducedActionOrText)
+                ((promptRes?.data?.parts && promptRes.data.parts.length > 0) || hasProducedActionOrText)
             )
             const resolvedError =
                 loopAbortReason ||
@@ -2010,6 +2129,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
 
             if (resolvedError) {
                 sessionByWorkspace.delete(sessionKey)
+                sessionUsageByKey.delete(sessionKey)
                 restoreReviewDiskSnapshots()
                 let errStr = String(resolvedError)
                 if (/unexpected server error|session.*not found|messagedecodeerror|unknown.?error/i.test(errStr)) {
@@ -2060,7 +2180,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             }
 
             // Collect diffs from session.diff as well as preTurnSnapshots
-            const msgId = promptRes.data?.info?.id || assistantMessageID
+            const msgId = promptRes?.data?.info?.id || assistantMessageID
             let sessionDiffs: SnapshotFileDiff[] = []
             if (msgId) {
                 try {
@@ -2127,7 +2247,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             }
 
             // Build final response text from returned parts or streamed parts
-            const returnedParts = promptRes.data?.parts || []
+            const returnedParts = promptRes?.data?.parts || []
             const finalTextChunks: string[] = []
             for (const p of returnedParts) {
                 if (p.type === 'text' && p.text && !isOpencodeCompactionText(p.text)) {
@@ -2228,7 +2348,25 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 sessionId: sessionID || runId,
             })
 
-            const msgInfo: any = promptRes.data?.info || {}
+            const msgInfo: any = promptRes?.data?.info || {}
+            const rawTok: any = msgInfo.tokens
+            const measuredTokens =
+                rawTok && typeof rawTok === 'object'
+                    ? Math.max(
+                          Number(rawTok.total || 0),
+                          Number(rawTok.input || 0) + Number(rawTok.output || 0) + Number(rawTok.cache?.read || 0)
+                      )
+                    : estimateApproxTokens(`${activeSystemPrompt}\n${payload.instruction}\n${rawResponseText}`)
+            if (sessionID) {
+                const prevMeta = sessionUsageByKey.get(sessionKey)
+                sessionUsageByKey.set(sessionKey, {
+                    sessionID,
+                    lastTokens: measuredTokens,
+                    turns: (prevMeta && prevMeta.sessionID === sessionID ? prevMeta.turns : 0) + 1,
+                    lastFiles: changedFileRecords.map((f) => f.rel_path || f.name),
+                    lastSummary: rawResponseText.slice(0, 260),
+                })
+            }
             const finalPayload = {
                 runId,
                 type: 'final',
@@ -2248,6 +2386,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             return { ok: true, finalEvent: finalPayload }
         } catch (err: any) {
             sessionByWorkspace.delete(sessionKey)
+            sessionUsageByKey.delete(sessionKey)
             restoreReviewDiskSnapshots()
             if (runState.cancelled && !loopAbortReason) {
                 emitEvent({ runId, type: 'aborted', text: 'Stopped by user.' })

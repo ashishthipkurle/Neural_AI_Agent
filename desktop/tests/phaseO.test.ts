@@ -688,4 +688,55 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
         });
         assert.equal(multiRes.handled, false);
     });
+
+    unitTest('tight-TPM overflow retryability classifier and carryover digest handle Groq limits safely', async () => {
+        const {
+            buildCompactCarryoverPrompt,
+            classifyOverflowRetryability,
+            estimateApproxTokens,
+            isContinuationInstruction,
+        } = await import('../src/main/ipc/opencodeHelpers');
+
+        assert.equal(isContinuationInstruction('continue'), true);
+        assert.equal(isContinuationInstruction('fix bug in Employee.ts'), false);
+        assert.ok(estimateApproxTokens('hello world') >= 3);
+
+        // Retryable TPM/size overflow on Groq -> retry immediately
+        assert.deepEqual(
+            classifyOverflowRetryability(
+                'Request too large for model `openai/gpt-oss-120b` on tokens per minute (TPM): Limit 8000, Requested 8211, please reduce your message size'
+            ),
+            { retryable: true, waitMs: 0 }
+        );
+
+        // Retryable short cooldown -> retry with bounded waitMs
+        assert.deepEqual(
+            classifyOverflowRetryability('Rate limit reached on tokens per minute (TPM). Please try again in 2.4s.'),
+            { retryable: true, waitMs: 2400 }
+        );
+
+        // Hard daily quota / limit: 0 -> NOT retryable
+        assert.deepEqual(
+            classifyOverflowRetryability(
+                'Quota exceeded for metric: requests per day, limit: 0, model: gemini-3.1-pro. Please retry in 16h18m.'
+            ),
+            { retryable: false, waitMs: 0 }
+        );
+
+        const carryover = buildCompactCarryoverPrompt({
+            instruction: 'continue',
+            previousSummary: 'Created Employee model and EmployeeManager skeleton.',
+            touchedFiles: ['src/Employee.ts', 'src/EmployeeManager.ts'],
+            ranCommands: [{ command: 'npm run build', exitCode: 1, output: 'TS2304 Cannot find Employee' }],
+            tasks: [
+                { title: 'Create Employee.ts', status: 'completed' },
+                { title: 'Fix build errors', status: 'in_progress' },
+            ],
+            maxChars: 900,
+        });
+        assert.ok(carryover.includes('src/Employee.ts'));
+        assert.ok(carryover.includes('[done] Create Employee.ts'));
+        assert.ok(carryover.includes('TS2304'));
+        assert.ok(carryover.length <= 900);
+    });
 }

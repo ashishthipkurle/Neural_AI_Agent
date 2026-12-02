@@ -458,6 +458,106 @@ export function isTightTpmProvider(providerID?: string): boolean {
     return low === 'groq';
 }
 
+export function estimateApproxTokens(text: string): number {
+    return Math.ceil(String(text || '').length / 3.6);
+}
+
+export function isContinuationInstruction(text: string): boolean {
+    return /^(continue|proceed|keep going|go on|next|resume|retry|finish|carry on|do it)[.!?\s]*$/i.test(
+        String(text || '').trim()
+    );
+}
+
+export interface OverflowRetryDecision {
+    retryable: boolean;
+    waitMs: number;
+}
+
+export function classifyOverflowRetryability(errStr: string): OverflowRetryDecision {
+    const msg = String(errStr || '');
+    if (!msg) return { retryable: false, waitMs: 0 };
+    if (
+        /limit:\s*0\b|requests?\s+per\s+day|\brpd\b|tokens?\s+per\s+day|\btpd\b|billing|insufficient_quota|invalid_api_key/i.test(
+            msg
+        )
+    ) {
+        return { retryable: false, waitMs: 0 };
+    }
+    if (/retry\s+in\s+(?:\d+h|\d+m)/i.test(msg)) {
+        return { retryable: false, waitMs: 0 };
+    }
+    const shortDelayMatch = msg.match(/(?:retry|try\s+again)\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s)\b/i);
+    let waitMs = 0;
+    if (shortDelayMatch) {
+        const val = Number(shortDelayMatch[1]);
+        const unit = shortDelayMatch[2].toLowerCase();
+        waitMs = unit === 'ms' ? Math.ceil(val) : Math.ceil(val * 1000);
+        if (waitMs > 8500) {
+            return { retryable: false, waitMs };
+        }
+    }
+    const isSizeOrTpm =
+        /request too large|context.?overflow|context_length_exceeded|maximum context length|tokens?\s+per\s+minute|\btpm\b|reduce your message size|rate_limit_exceeded/i.test(
+            msg
+        );
+    return {
+        retryable: isSizeOrTpm,
+        waitMs: Math.max(0, Math.min(8500, waitMs)),
+    };
+}
+
+export interface CarryoverContextInput {
+    instruction: string;
+    previousSummary?: string;
+    touchedFiles?: string[];
+    ranCommands?: Array<{ command: string; exitCode?: number; output?: string }>;
+    tasks?: Array<{ title: string; status: string }>;
+    history?: Array<{ role: string; content: string }>;
+    maxChars?: number;
+}
+
+export function buildCompactCarryoverPrompt(input: CarryoverContextInput): string {
+    const sections: string[] = [];
+    const cleanFiles = Array.from(new Set((input.touchedFiles || []).filter(Boolean))).slice(-6);
+    if (cleanFiles.length > 0) {
+        sections.push(`Files already touched: ${cleanFiles.join(', ')}`);
+    }
+    const tasks = (input.tasks || []).slice(0, 5);
+    if (tasks.length > 0) {
+        sections.push(
+            'Task progress:\n' +
+                tasks
+                    .map((t) => `- [${t.status === 'completed' ? 'done' : t.status}] ${String(t.title || '').slice(0, 72)}`)
+                    .join('\n')
+        );
+    }
+    const cmds = (input.ranCommands || []).slice(-3);
+    if (cmds.length > 0) {
+        sections.push(
+            'Recent commands:\n' +
+                cmds
+                    .map((c) => {
+                        const snippet = String(c.output || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+                        return `- \`${String(c.command || '').slice(0, 60)}\` (exit ${c.exitCode ?? 0})${snippet ? `: ${snippet}` : ''}`;
+                    })
+                    .join('\n')
+        );
+    }
+    if (input.previousSummary) {
+        sections.push(`Prior summary: ${input.previousSummary.replace(/\s+/g, ' ').trim().slice(0, 260)}`);
+    }
+    const recentHist = (input.history || []).slice(-2);
+    if (recentHist.length > 0) {
+        sections.push(
+            recentHist
+                .map((h) => `${String(h.role || 'user').toUpperCase()}: ${String(h.content || '').replace(/\s+/g, ' ').trim().slice(0, 140)}`)
+                .join('\n')
+        );
+    }
+    const maxChars = input.maxChars ?? 1100;
+    return sections.join('\n').slice(0, maxChars).trim();
+}
+
 export function isOpencodeOverflowOrRateError(errStr: string): boolean {
     return /request too large|context.?overflow|tokens per minute|\btpm\b|rate.?limit|rate_limit_exceeded|\b429\b/i.test(
         String(errStr || '')
