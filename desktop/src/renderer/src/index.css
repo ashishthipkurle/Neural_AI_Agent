@@ -506,3 +506,18 @@ textarea:focus-visible {
 .model-picker-item:focus-visible {
   box-shadow: 0 0 0 1.5px rgba(91,70,232,0.4);
 }
+
+/* Phase O: Accessibility preferences (reduced motion & high-contrast focus ring) */
+html[data-reduced-motion="true"] *,
+html[data-reduced-motion="true"] *::before,
+html[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+html[data-high-contrast-focus="true"] *:focus-visible {
+  outline: 2px solid #7c5cff !important;
+  outline-offset: 2px !important;
+}

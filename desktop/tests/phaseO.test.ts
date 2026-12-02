@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { ContextEngine } from '../src/main/context/ContextEngine';
+import { HooksManager } from '../src/main/hooks/HooksManager';
+import { McpManager } from '../src/main/protocols/McpManager';
+import { MigrationImporter } from '../src/main/services/MigrationImporter';
+import {
+    createShellIntegrationTracker,
+    extractPassivePromptCwd,
+    getShellIntegrationSetupSnippet,
+    parseTerminalOscSequences,
+} from '../src/renderer/src/components/CodeEditor/terminalShellIntegration';
+import {
+    DEFAULT_ACCESSIBILITY_PREFS,
+    type StorageLike,
+    deleteCustomProfile,
+    eventToShortcutCombo,
+    exportProfileBundle,
+    getActiveProfile,
+    getEffectiveShortcut,
+    importProfileBundle,
+    loadProfilesState,
+    mapVsCodeKeybindingsToShilpi,
+    matchesShortcut,
+    normalizeShortcutCombo,
+    saveProfilesState,
+    switchActiveProfile,
+    tLocale,
+    upsertCustomProfile,
+} from '../src/renderer/src/lib/workbenchPrefs';
+
+function createMemoryStorage(): StorageLike {
+    const map = new Map<string, string>();
+    return {
+        getItem(k: string) {
+            return map.has(k) ? map.get(k)! : null;
+        },
+        setItem(k: string, v: string) {
+            map.set(k, v);
+        },
+    };
+}
+
+test('Workbench Keybindings Registry normalizes shortcuts, matches events, and maps VS Code keybindings', () => {
+    assert.equal(normalizeShortcutCombo('ctrl+shift+p'), 'Ctrl+Shift+P');
+    assert.equal(normalizeShortcutCombo('cmd+k'), 'Ctrl+K');
+    assert.equal(normalizeShortcutCombo('alt+z'), 'Alt+Z');
+
+    const fakeEvent = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, key: 'p' };
+    assert.equal(eventToShortcutCombo(fakeEvent), 'Ctrl+Shift+P');
+    assert.equal(matchesShortcut(fakeEvent, 'ctrl+shift+p'), true);
+    assert.equal(matchesShortcut(fakeEvent, 'Ctrl+P'), false);
+
+    assert.equal(getEffectiveShortcut('file:save', {}), 'Ctrl+S');
+    assert.equal(getEffectiveShortcut('file:save', { 'file:save': 'ctrl+alt+s' }), 'Ctrl+Alt+S');
+
+    const mapped = mapVsCodeKeybindingsToShilpi([
+        { key: 'ctrl+e', command: 'workbench.action.quickOpen' },
+        { key: 'ctrl+shift+w', command: 'editor.action.toggleWordWrap' },
+        { key: 'ctrl+s', command: '-workbench.action.files.save' },
+        { key: 'ctrl+f1', command: 'unknown.command.ignored' },
+    ]);
+    assert.equal(mapped['file:quickOpen'], 'Ctrl+E');
+    assert.equal(mapped['editor:toggleWordWrap'], 'Ctrl+Shift+W');
+    assert.equal(mapped['file:save'], undefined);
+});
+
+test('Workbench Profiles, Localization & Accessibility support switching, custom CRUD, and JSON import/export', () => {
+    const storage = createMemoryStorage();
+    let state = loadProfilesState(storage);
+    assert.equal(state.activeProfileId, 'default');
+    assert.ok(state.profiles.length >= 3);
+
+    state = switchActiveProfile(state, 'pair-review');
+    assert.equal(getActiveProfile(state).settings.accessibility.screenReaderMode, true);
+    assert.equal(getActiveProfile(state).settings.themeMode, 'dark');
+
+    state = upsertCustomProfile(state, {
+        name: 'Hindi Focus',
+        builtIn: false,
+        settings: {
+            themeMode: 'light',
+            fontSize: 15,
+            tabSize: 4,
+            minimap: false,
+            wordWrap: 'on',
+            locale: 'hi',
+            accessibility: { ...DEFAULT_ACCESSIBILITY_PREFS, reducedMotion: true },
+            keybindings: { 'workbench:toggleTerminal': 'Ctrl+J' },
+        },
+    });
+    saveProfilesState(state, storage);
+
+    const reloaded = loadProfilesState(storage);
+    const active = getActiveProfile(reloaded);
+    assert.equal(active.name, 'Hindi Focus');
+    assert.equal(active.settings.locale, 'hi');
+    assert.equal(active.settings.accessibility.reducedMotion, true);
+    assert.equal(tLocale(active.settings.locale, 'terminal'), 'टर्मिनल');
+    assert.equal(tLocale('en', 'runTasks'), 'Run Task');
+    assert.equal(tLocale('ja', 'settings'), '設定');
+
+    const bundleJson = exportProfileBundle(active);
+    const imported = importProfileBundle(bundleJson);
+    assert.equal(imported.name, 'Hindi Focus');
+    assert.equal(imported.settings.keybindings['workbench:toggleTerminal'], 'Ctrl+J');
+
+    // Built-in profile cannot be deleted, custom profile can
+    const customId = active.id;
+    const afterAttemptDefaultDelete = deleteCustomProfile(reloaded, 'default');
+    assert.ok(afterAttemptDefaultDelete.profiles.some((p) => p.id === 'default'));
+    const afterCustomDelete = deleteCustomProfile(reloaded, customId);
+    assert.equal(afterCustomDelete.profiles.some((p) => p.id === customId), false);
+});
+
+test('Terminal Shell Integration parses split OSC 633 / OSC 133 / OSC 7 sequences and passive prompts cleanly', () => {
+    const tracker = createShellIntegrationTracker('D:\\Projects\\Demo');
+
+    // Chunk 1 ends mid-escape sequence; Chunk 2 finishes it cleanly
+    tracker.feed('\x1b]633;P;Cwd=D:\\Projects\\');
+    tracker.feed('Shilpi\x07\x1b]633;A\x07\x1b]633;E;npm test\x07\x1b]633;C\x07running tests...');
+    let st = tracker.getState();
+    assert.equal(st.integrated, true);
+    assert.equal(st.currentCwd, 'D:\\Projects\\Shilpi');
+    assert.equal(st.phase, 'executing');
+    assert.equal(st.runningCommand, 'npm test');
+
+    st = tracker.feed('all good\x1b]633;D;0\x07\x1b]633;A\x07', Date.now() + 25);
+    assert.equal(st.phase, 'prompt');
+    assert.equal(st.lastExitCode, 0);
+    assert.equal(st.lastCommand, 'npm test');
+    assert.equal(st.history.length, 1);
+
+    // Non-zero exit via OSC 133 + OSC 7 CWD update
+    st = tracker.feed('\x1b]133;C\x07\x1b]7;file://localhost/D:/Work/Repo\x07\x1b]133;D;2\x07');
+    assert.equal(st.lastExitCode, 2);
+    assert.equal(st.currentCwd, 'D:/Work/Repo');
+
+    assert.equal(extractPassivePromptCwd('(base) PS D:\\All Projects\\App> '), 'D:\\All Projects\\App');
+    assert.equal(extractPassivePromptCwd('dev@box:~/src/app$ '), '~/src/app');
+    assert.equal(parseTerminalOscSequences('\x1b]633;D;127\x07').events[0].exitCode, 127);
+    assert.match(getShellIntegrationSetupSnippet('powershell'), /633;P;Cwd=/);
+    assert.match(getShellIntegrationSetupSnippet('bash'), /PROMPT_COMMAND/);
+});
+
+test('MigrationImporter discovers keybindings & extensions from VS Code and Antigravity and Phase O runner is registered', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shilpi-phaseO-mig-'));
+    try {
+        const storageDir = path.join(root, 'shilpi');
+        const homeDir = path.join(root, 'home');
+        const vscodeUserDir = path.join(root, 'vscode-user');
+        const antigravityUserDir = path.join(root, 'agy-user');
+        const vscodeExtensionsDir = path.join(root, 'vscode-exts');
+        const antigravityExtensionsDir = path.join(root, 'agy-exts');
+
+        fs.mkdirSync(vscodeUserDir, { recursive: true });
+        fs.mkdirSync(antigravityUserDir, { recursive: true });
+        fs.mkdirSync(path.join(vscodeExtensionsDir, 'esbenp.prettier-vscode-10.1.0'), { recursive: true });
+        fs.mkdirSync(path.join(antigravityExtensionsDir, 'ms-python.python-2025.1.0'), { recursive: true });
+
+        fs.writeFileSync(
+            path.join(vscodeExtensionsDir, 'esbenp.prettier-vscode-10.1.0', 'package.json'),
+            JSON.stringify({ publisher: 'esbenp', name: 'prettier-vscode', version: '10.1.0' }),
+            'utf-8'
+        );
+        fs.writeFileSync(
+            path.join(antigravityExtensionsDir, 'ms-python.python-2025.1.0', 'package.json'),
+            JSON.stringify({ publisher: 'ms-python', name: 'python', version: '2025.1.0' }),
+            'utf-8'
+        );
+
+        fs.writeFileSync(
+            path.join(vscodeUserDir, 'keybindings.json'),
+            `// VS Code keybindings JSONC\n[{ "key": "ctrl+e", "command": "workbench.action.quickOpen" }]`,
+            'utf-8'
+        );
+        fs.writeFileSync(
+            path.join(antigravityUserDir, 'keybindings.json'),
+            JSON.stringify([{ key: 'ctrl+shift+k', command: 'inlineChat.start' }]),
+            'utf-8'
+        );
+
+        const importer = new MigrationImporter({
+            contextEngine: new ContextEngine(path.join(storageDir, 'ctx')),
+            mcpManager: new McpManager(path.join(storageDir, 'ctx')),
+            hooksManager: new HooksManager(path.join(storageDir, 'hooks')),
+            homeDir,
+            vscodeUserDir,
+            antigravityUserDir,
+            vscodeExtensionsDir,
+            antigravityExtensionsDir,
+        });
+
+        const scan = importer.scan(null);
+        const kbItems = scan.items.filter((i) => i.kind === 'keybindings');
+        const extItems = scan.items.filter((i) => i.kind === 'extensions');
+        assert.equal(kbItems.length, 2);
+        assert.equal(extItems.length, 2);
+
+        const applied = importer.applyMigration({
+            workspaceRoot: null,
+            itemIds: [...kbItems.map((i) => i.id), ...extItems.map((i) => i.id)],
+        });
+        assert.equal(applied.errors.length, 0);
+        assert.equal(applied.editorPreferences.keybindings?.length, 2);
+        assert.deepEqual(
+            applied.editorPreferences.installedExtensions?.slice().sort(),
+            ['esbenp.prettier-vscode', 'ms-python.python']
+        );
+
+        const scriptsDir = path.resolve(process.cwd(), 'scripts');
+        assert.ok(fs.existsSync(path.join(scriptsDir, 'run-phaseO-tests.mjs')));
+        const runnerSrc = fs.readFileSync(path.join(scriptsDir, 'run-all-tests.mjs'), 'utf-8');
+        assert.match(runnerSrc, /'N',\s*'O'/);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});

@@ -172,6 +172,25 @@ export function extractSettingsInventory(rootDir = DEFAULT_ROOT) {
         });
     }
 
+    const prefsFile = path.join(rootDir, 'desktop', 'src', 'renderer', 'src', 'lib', 'workbenchPrefs.ts');
+    if (fs.existsSync(prefsFile)) {
+        const prefsText = fs.readFileSync(prefsFile, 'utf8');
+        for (const [iface, scope] of [
+            ['IdeProfileSettings', 'workbench.profile'],
+            ['AccessibilityPrefs', 'workbench.accessibility'],
+        ]) {
+            for (const field of parseInterfaceFields(prefsText, iface)) {
+                rows.push({
+                    key: `${scope}.${field.key}`,
+                    type: field.type,
+                    scope,
+                    owner: 'workbenchPrefs',
+                    source_file: 'desktop/src/renderer/src/lib/workbenchPrefs.ts',
+                });
+            }
+        }
+    }
+
     const vscodeExtPkg = path.join(rootDir, 'extensions', 'vscode-shilpi-acp', 'package.json');
     if (fs.existsSync(vscodeExtPkg)) {
         const pkg = JSON.parse(fs.readFileSync(vscodeExtPkg, 'utf8'));
@@ -467,7 +486,7 @@ export function buildParityMarkdown({ ipcRows, settingRows, commandRows, contrib
 
     const phaseMatrix = [
         ['0', 'Environment Bootstrap & Clean Setup', 'Complete', '`scripts/bootstrap.sh`, `scripts/bootstrap.ps1`', '`phaseK.test.ts`'],
-        ['1', 'Inventories & Core IDE Features (LSP, DAP, Testing, Notebooks)', 'Complete', '`generate-inventories.mjs`, `LspManager.ts`, `DapManager.ts`, `testing.ipc.ts`, `workspace.ipc.ts`, `remoteWorkspace.ts`, `NotebookEditor.tsx`', '`phaseA.test.ts`, `phaseK.test.ts`, `phaseL.test.ts`, `phaseM.test.ts`'],
+        ['1', 'Inventories & Core IDE Features (LSP, DAP, Testing, Notebooks, Profiles, Keybindings, Shell Integration)', 'Complete', '`generate-inventories.mjs`, `LspManager.ts`, `DapManager.ts`, `testing.ipc.ts`, `workspace.ipc.ts`, `remoteWorkspace.ts`, `NotebookEditor.tsx`, `workbenchPrefs.ts`, `terminalShellIntegration.ts`', '`phaseA.test.ts`, `phaseK.test.ts`, `phaseL.test.ts`, `phaseM.test.ts`, `phaseO.test.ts`'],
         ['2', 'Open VSX Marketplace, VSIX Sideloading & Extension Themes', 'Complete', '`extensions.ipc.ts` (`sideloadVsixPackage`), `ExtensionsPanel.tsx`, `monacoThemes.ts`', '`phaseK.test.ts`, `phaseL.test.ts`'],
         ['3', 'Open Alternatives Documentation', 'Complete', '`docs/DECISIONS.md`', '`phaseK.test.ts`'],
         ['4', 'Shared Agent Daemon & Multi-Provider LLM', 'Complete', '`agent/api_server.py`, `agent/acp_server.py`, `llmSettings.ts`', '`phaseC.test.ts`, `phaseH.test.ts`'],
@@ -485,7 +504,7 @@ export function buildParityMarkdown({ ipcRows, settingRows, commandRows, contrib
         ['16', 'Remote Control Server, Device Pairing, WSL/SSH & Dev Containers', 'Complete', '`RemoteControlServer.ts`, `RemoteControlTab.tsx`, `remoteWorkspace.ts`, `workspace.ipc.ts`', '`phaseH.test.ts`, `phaseM.test.ts`'],
         ['17', 'Lifecycle Hooks, Ed25519 Signed Plugins & MCP Registry', 'Complete', '`HooksManager.ts`, `PluginsManager.ts`, `PluginsRegistryTab.tsx`', '`phaseG.test.ts`'],
         ['18', 'Enterprise Governance (Managed Policy, SSO, Audit Export, Retention)', 'Complete', '`SecurityManager.ts`, `security.ipc.ts`, `SecurityTab.tsx`', '`phaseK.test.ts`'],
-        ['19', 'Dedicated Settings UI & Config Importer', 'Complete', '`UnifiedSettingsModal.tsx`, `MigrationImporter.ts`, `MigrateTab.tsx`', '`phaseI.test.ts`'],
+        ['19', 'Dedicated Settings UI & Config/Keybindings/Extension Importer', 'Complete', '`UnifiedSettingsModal.tsx`, `MigrationImporter.ts`, `MigrateTab.tsx`', '`phaseI.test.ts`, `phaseO.test.ts`'],
         ['20', 'Cross-Platform Packaging, Launchers & CI Matrix', 'Complete', '`.github/workflows/ci-release.yml`, `launch-electron.mjs`, `force-restart.bat`, `start-all.bat`', '`phaseJ.test.ts`, `phaseK.test.ts`'],
         ['21', 'Automated Inventories, E2E Budget & Maintenance Rebase Routine', 'Complete', '`generate-inventories.mjs`, `scripts/rebase-upstream.sh`, `run-all-tests.mjs`, `deepLinkAndUpdates.ts`, `tokenCostTracker.ts`, `phaseK.test.ts`, `phaseL.test.ts`, `phaseN.test.ts`', '`phaseK.test.ts`, `phaseL.test.ts`, `phaseN.test.ts`'],
     ];

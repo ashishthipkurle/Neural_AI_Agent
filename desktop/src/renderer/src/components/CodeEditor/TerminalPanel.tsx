@@ -35,6 +35,11 @@ import type { AvailableShell } from "../../types/electron";
 import type { ThemeMode } from "../../theme/tokens";
 import { safeCopyToClipboard } from "../../lib/clipboard";
 import { safeSet, safeRemove } from "../../lib/safeStorage";
+import {
+    createShellIntegrationTracker,
+    getShellIntegrationSetupSnippet,
+    type TerminalShellState,
+} from "./terminalShellIntegration";
 
 interface TerminalTab {
     id: string;
@@ -247,6 +252,9 @@ export default function TerminalPanel({
     const termInstances = useRef<Map<string, TermInstanceRecord>>(new Map());
     const earlyDataBuffersRef = useRef<Map<string, string[]>>(new Map());
     const ptyCleanupsRef = useRef<Map<string, () => void>>(new Map());
+    const shellTrackersRef = useRef<Map<string, ReturnType<typeof createShellIntegrationTracker>>>(new Map());
+    const [shellStatesByTab, setShellStatesByTab] = useState<Record<string, TerminalShellState>>({});
+    const [showShellHistory, setShowShellHistory] = useState(false);
     const pendingAgentTermWritesByProjRef = useRef<Map<string, string[]>>(new Map());
     const allTabsRef = useRef<TerminalTab[]>(allTabs);
     allTabsRef.current = allTabs;
@@ -383,9 +391,31 @@ export default function TerminalPanel({
     const ensurePtySubscription = useCallback(
         (tabId: string, tabProjectId: string) => {
             if (ptyCleanupsRef.current.has(tabId) || !api?.terminal) return;
+            if (!shellTrackersRef.current.has(tabId)) {
+                const matchedTab = allTabsRef.current.find((t) => t.id === tabId);
+                shellTrackersRef.current.set(
+                    tabId,
+                    createShellIntegrationTracker(matchedTab?.cwd || effectiveProjectCwd)
+                );
+            }
             const cleanupData = api.terminal.onData(tabId, (data: string) => {
                 scanTextForPorts(tabProjectId, data);
                 appendRecentTerminalText(data);
+                const tracker = shellTrackersRef.current.get(tabId);
+                if (tracker) {
+                    const prevState = tracker.getState();
+                    const nextState = tracker.feed(data);
+                    if (
+                        nextState.integrated !== prevState.integrated ||
+                        nextState.phase !== prevState.phase ||
+                        nextState.currentCwd !== prevState.currentCwd ||
+                        nextState.lastExitCode !== prevState.lastExitCode ||
+                        nextState.lastCommand !== prevState.lastCommand ||
+                        nextState.history.length !== prevState.history.length
+                    ) {
+                        setShellStatesByTab((prev) => ({ ...prev, [tabId]: nextState }));
+                    }
+                }
                 const rec = termInstances.current.get(tabId);
                 if (rec) {
                     rec.term.write(data);
@@ -512,6 +542,13 @@ export default function TerminalPanel({
             ptyCleanupsRef.current.delete(tabId);
         }
         earlyDataBuffersRef.current.delete(tabId);
+        shellTrackersRef.current.delete(tabId);
+        setShellStatesByTab((prev) => {
+            if (!(tabId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[tabId];
+            return copy;
+        });
 
         const instance = termInstances.current.get(tabId);
         if (instance) {
@@ -1228,6 +1265,91 @@ export default function TerminalPanel({
                                 >
                                     <RotateCcw size={12} />
                                 </button>
+
+                                {activeTabId && (() => {
+                                    const shState = shellStatesByTab[activeTabId];
+                                    const activeTabObj = projectTabs.find((t) => t.id === activeTabId);
+                                    const leafCwd = (shState?.currentCwd || activeTabObj?.cwd || '').split(/[\\/]/).filter(Boolean).pop();
+                                    const hasCode = shState && shState.lastExitCode !== null;
+                                    return (
+                                        <div className="relative shrink-0">
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowShellHistory((p) => !p)}
+                                                className="px-1.5 py-0.5 rounded-md text-[10px] font-mono border border-black/[0.08] dark:border-white/10 text-[#6b6780] dark:text-slate-300 hover:text-[#16151f] dark:hover:text-white flex items-center gap-1"
+                                                title={
+                                                    shState?.currentCwd
+                                                        ? `Shell Integration${shState.integrated ? ' (OSC 633 active)' : ''} · CWD: ${shState.currentCwd}`
+                                                        : 'Shell Integration & Command History'
+                                                }
+                                            >
+                                                {shState?.phase === 'executing' ? (
+                                                    <span className="text-[#5b46e8] dark:text-[#a78bfa]">● run</span>
+                                                ) : hasCode ? (
+                                                    <span className={shState.lastExitCode === 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}>
+                                                        {shState.lastExitCode === 0 ? '✓ 0' : `✗ ${shState.lastExitCode}`}
+                                                    </span>
+                                                ) : (
+                                                    <span>{shState?.integrated ? '◎ osc' : 'sh'}</span>
+                                                )}
+                                                {leafCwd && <span className="max-w-[78px] truncate opacity-80">{leafCwd}</span>}
+                                            </button>
+
+                                            {showShellHistory && (
+                                                <div className="absolute right-0 top-full mt-1.5 w-72 bg-white dark:bg-[#1e202b] rounded-xl shadow-2xl border border-black/[0.10] dark:border-white/15 p-2 z-[100] text-[11px] font-mono space-y-2">
+                                                    <div className="flex items-center justify-between gap-2 border-b border-black/[0.06] dark:border-white/10 pb-1.5">
+                                                        <span className="font-semibold text-[#16151f] dark:text-white">
+                                                            Shell Integration
+                                                        </span>
+                                                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10 text-[#6b6780] dark:text-slate-300">
+                                                            {shState?.integrated ? 'OSC 633 Active' : 'Passive Prompt'}
+                                                        </span>
+                                                    </div>
+                                                    {shState?.currentCwd && (
+                                                        <div className="text-[10px] text-[#6b6780] dark:text-slate-400 truncate" title={shState.currentCwd}>
+                                                            CWD: {shState.currentCwd}
+                                                        </div>
+                                                    )}
+                                                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                                                        {shState?.history?.length ? (
+                                                            [...shState.history].reverse().slice(0, 8).map((cmd, idx) => (
+                                                                <button
+                                                                    key={`${cmd.startedAt}-${idx}`}
+                                                                    type="button"
+                                                                    onClick={() => {
+                                                                        api.terminal.input({ id: activeTabId, data: `${cmd.command}\r\n` });
+                                                                        setShowShellHistory(false);
+                                                                    }}
+                                                                    className="w-full text-left px-2 py-1 rounded hover:bg-[#5b46e8]/10 dark:hover:bg-[#7c5cff]/20 flex items-center justify-between gap-2"
+                                                                >
+                                                                    <span className="truncate">{cmd.command}</span>
+                                                                    <span className={cmd.exitCode === 0 ? 'text-emerald-600' : 'text-rose-500'}>
+                                                                        {cmd.exitCode ?? 0}
+                                                                    </span>
+                                                                </button>
+                                                            ))
+                                                        ) : (
+                                                            <div className="text-[10px] text-[#6b6780] dark:text-slate-400 py-1">
+                                                                No tracked commands yet. Inject OSC 633 shell hook to record commands &amp; exit codes cleanly.
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            const snippet = getShellIntegrationSetupSnippet(activeTabObj?.shell || 'powershell');
+                                                            api.terminal.input({ id: activeTabId, data: `${snippet}\r\n` });
+                                                            setShowShellHistory(false);
+                                                        }}
+                                                        className="w-full py-1 px-2 rounded-lg bg-[#5b46e8]/10 hover:bg-[#5b46e8]/20 text-[#5b46e8] dark:text-[#a78bfa] text-[10.5px] font-medium"
+                                                    >
+                                                        Inject OSC 633 Shell Hook Now
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })()}
                             </>
                         ) : activeView === "output" ? (
                             <select

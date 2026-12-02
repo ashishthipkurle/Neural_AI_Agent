@@ -38,6 +38,28 @@ import { PluginsRegistryTab } from './PluginsRegistryTab';
 import { AutomationTab } from './AutomationTab';
 import { RemoteControlTab } from './RemoteControlTab';
 import { MigrateTab } from './MigrateTab';
+import {
+    type AccessibilityPrefs,
+    DEFAULT_KEYBINDINGS,
+    type KeybindingCommandId,
+    LOCALE_LABELS,
+    type ProfilesStoreState,
+    type SupportedLocale,
+    WORKBENCH_PREFS_EVENT,
+    applyAccessibilityToDocument,
+    deleteCustomProfile,
+    eventToShortcutCombo,
+    exportProfileBundle,
+    getActiveProfile,
+    getEffectiveShortcut,
+    importProfileBundle,
+    loadProfilesState,
+    mapVsCodeKeybindingsToShilpi,
+    normalizeShortcutCombo,
+    saveProfilesState,
+    switchActiveProfile,
+    upsertCustomProfile,
+} from '../../lib/workbenchPrefs';
 import type { ThemeMode } from '../../theme/tokens';
 import type { AgentEngineMode, ModelOption } from '../CodeEditor/codeAgentTypes';
 import {
@@ -269,6 +291,37 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
     const [draftKey, setDraftKey] = useState('');
     const [draftModelsText, setDraftModelsText] = useState('');
     const [draftError, setDraftError] = useState('');
+    const [profilesState, setProfilesState] = useState<ProfilesStoreState>(() => loadProfilesState());
+    const [newProfileName, setNewProfileName] = useState('');
+    const [profileJsonNotice, setProfileJsonNotice] = useState<string | null>(null);
+    const [showImportProfileBox, setShowImportProfileBox] = useState(false);
+    const [importProfileJson, setImportProfileJson] = useState('');
+    const [capturingCmdId, setCapturingCmdId] = useState<KeybindingCommandId | null>(null);
+
+    const activeProfile = useMemo(() => getActiveProfile(profilesState), [profilesState]);
+
+    useEffect(() => {
+        const handleSync = () => {
+            setProfilesState(loadProfilesState());
+        };
+        window.addEventListener(WORKBENCH_PREFS_EVENT, handleSync);
+        return () => window.removeEventListener(WORKBENCH_PREFS_EVENT, handleSync);
+    }, []);
+
+    const updateActiveProfileSettings = (
+        updater: (prev: typeof activeProfile.settings) => typeof activeProfile.settings
+    ) => {
+        const updatedSettings = updater(activeProfile.settings);
+        const nextState: ProfilesStoreState = {
+            ...profilesState,
+            profiles: profilesState.profiles.map((p) =>
+                p.id === activeProfile.id ? { ...p, updatedAt: Date.now(), settings: updatedSettings } : p
+            ),
+        };
+        setProfilesState(nextState);
+        saveProfilesState(nextState);
+        applyAccessibilityToDocument(updatedSettings.accessibility, updatedSettings.locale);
+    };
 
     useEffect(() => {
         if (!open) return;
@@ -462,10 +515,8 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
         { id: 'remote', label: 'Remote & CLI', icon: <Wifi size={13} /> },
         { id: 'migrate', label: 'Migrate & Parity', icon: <FolderSync size={13} /> },
         { id: 'security', label: 'Security', icon: <Shield size={13} /> },
+        { id: 'workspace', label: workspaceProps ? 'Editor & Profiles' : 'Profiles & Keys', icon: <Sliders size={13} /> },
     ];
-    if (workspaceProps) {
-        tabs.push({ id: 'workspace', label: 'Editor', icon: <Sliders size={13} /> });
-    }
 
     const inputCls =
         'w-full px-2.5 py-1.5 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-[rgba(255,255,255,0.10)] bg-white dark:bg-[#1a1829] text-[#16151f] dark:text-[#f3f2f8] font-mono text-[11.5px] focus:outline-none focus:border-[#7c5cff]';
@@ -1201,14 +1252,16 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                             </div>
                         )}
 
-                        {/* TAB 5: WORKSPACE & EDITOR */}
-                        {activeTab === 'workspace' && workspaceProps && (
+                        {/* TAB 5: WORKSPACE, EDITOR, PROFILES, KEYBINDINGS, LOCALE & ACCESSIBILITY */}
+                        {activeTab === 'workspace' && (
                             <div className="space-y-6">
-                                <div>
-                                    <label className="text-xs font-semibold text-[#16151f] dark:text-[#f3f2f8] uppercase tracking-wider block mb-3">
-                                        Appearance Theme
-                                    </label>
-                                    <div className="grid grid-cols-2 gap-3">
+                                {workspaceProps && (
+                                    <>
+                                        <div>
+                                            <label className="text-xs font-semibold text-[#16151f] dark:text-[#f3f2f8] uppercase tracking-wider block mb-3">
+                                                Appearance Theme
+                                            </label>
+                                            <div className="grid grid-cols-2 gap-3">
                                         <button
                                             type="button"
                                             onClick={() => workspaceProps.onSelectTheme('light')}
@@ -1338,6 +1391,325 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                                             />
                                         </button>
                                     </div>
+                                        </div>
+                                    </>
+                                )}
+
+                                {/* Profiles Manager */}
+                                <div className="rounded-xl border border-[rgba(22,21,40,0.10)] dark:border-[rgba(255,255,255,0.08)] bg-[#f7f7fc] dark:bg-[#1a1829] p-4 space-y-3">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                        <div>
+                                            <div className="text-xs font-semibold text-[#16151f] dark:text-[#f3f2f8] uppercase tracking-wider">
+                                                IDE &amp; Workspace Profiles
+                                            </div>
+                                            <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">
+                                                Switch, create, export, or import editor/keybinding/accessibility profiles.
+                                            </div>
+                                        </div>
+                                        <div className="flex items-center gap-1.5">
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const json = exportProfileBundle(activeProfile);
+                                                    navigator.clipboard?.writeText(json).catch(() => {});
+                                                    setProfileJsonNotice(`Copied "${activeProfile.name}" profile JSON to clipboard.`);
+                                                    setTimeout(() => setProfileJsonNotice(null), 3000);
+                                                }}
+                                                className="px-2.5 py-1 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[11px] bg-white dark:bg-[#141320] hover:border-[#7c5cff]"
+                                            >
+                                                Export JSON
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowImportProfileBox((p) => !p)}
+                                                className="px-2.5 py-1 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[11px] bg-white dark:bg-[#141320] hover:border-[#7c5cff]"
+                                            >
+                                                Import JSON
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {profileJsonNotice && (
+                                        <div className="text-[11px] text-[#5838d6] dark:text-[#a78bfa]">{profileJsonNotice}</div>
+                                    )}
+
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <select
+                                            value={activeProfile.id}
+                                            onChange={(e) => {
+                                                const next = switchActiveProfile(profilesState, e.target.value);
+                                                setProfilesState(next);
+                                                saveProfilesState(next);
+                                                const prof = getActiveProfile(next);
+                                                applyAccessibilityToDocument(prof.settings.accessibility, prof.settings.locale);
+                                                if (workspaceProps) {
+                                                    workspaceProps.onSelectTheme(prof.settings.themeMode);
+                                                    workspaceProps.onChangeFontSize(prof.settings.fontSize);
+                                                    workspaceProps.onChangeTabSize(prof.settings.tabSize);
+                                                    if (prof.settings.minimap !== workspaceProps.minimap) {
+                                                        workspaceProps.onToggleMinimap();
+                                                    }
+                                                }
+                                            }}
+                                            className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 bg-white dark:bg-[#141320] text-xs"
+                                        >
+                                            {profilesState.profiles.map((prof) => (
+                                                <option key={prof.id} value={prof.id}>
+                                                    {prof.name} {prof.builtIn ? '(Built-in)' : '(Custom)'}
+                                                </option>
+                                            ))}
+                                        </select>
+                                        {!activeProfile.builtIn && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const next = deleteCustomProfile(profilesState, activeProfile.id);
+                                                    setProfilesState(next);
+                                                    saveProfilesState(next);
+                                                }}
+                                                className="px-2.5 py-1.5 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 text-[11px] hover:bg-rose-500/10"
+                                            >
+                                                Delete Profile
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    <div className="flex items-center gap-2">
+                                        <input
+                                            type="text"
+                                            value={newProfileName}
+                                            onChange={(e) => setNewProfileName(e.target.value)}
+                                            placeholder="New custom profile name (e.g. Fast Debug)..."
+                                            className={inputCls}
+                                        />
+                                        <button
+                                            type="button"
+                                            disabled={!newProfileName.trim()}
+                                            onClick={() => {
+                                                const next = upsertCustomProfile(profilesState, {
+                                                    name: newProfileName.trim(),
+                                                    description: 'Saved from Settings',
+                                                    builtIn: false,
+                                                    settings: {
+                                                        ...activeProfile.settings,
+                                                        ...(workspaceProps
+                                                            ? {
+                                                                  themeMode: workspaceProps.themeMode,
+                                                                  fontSize: workspaceProps.fontSize,
+                                                                  tabSize: workspaceProps.tabSize,
+                                                                  minimap: workspaceProps.minimap,
+                                                              }
+                                                            : {}),
+                                                    },
+                                                });
+                                                setProfilesState(next);
+                                                saveProfilesState(next);
+                                                setNewProfileName('');
+                                            }}
+                                            className="px-3 py-1.5 rounded-lg bg-[#7c5cff] hover:bg-[#6a48f0] disabled:opacity-40 text-white text-[11px] font-medium shrink-0"
+                                        >
+                                            Save As New
+                                        </button>
+                                    </div>
+
+                                    {showImportProfileBox && (
+                                        <div className="space-y-2 pt-2 border-t border-black/10 dark:border-white/10">
+                                            <textarea
+                                                value={importProfileJson}
+                                                onChange={(e) => setImportProfileJson(e.target.value)}
+                                                rows={3}
+                                                placeholder='Paste exported "shilpi.profile.v1" JSON here...'
+                                                className={inputCls}
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    try {
+                                                        const imported = importProfileBundle(importProfileJson);
+                                                        const next = upsertCustomProfile(profilesState, imported);
+                                                        setProfilesState(next);
+                                                        saveProfilesState(next);
+                                                        applyAccessibilityToDocument(imported.settings.accessibility, imported.settings.locale);
+                                                        setShowImportProfileBox(false);
+                                                        setImportProfileJson('');
+                                                        setProfileJsonNotice(`Imported profile "${imported.name}".`);
+                                                    } catch (err: any) {
+                                                        setProfileJsonNotice(err?.message || 'Failed to parse profile JSON.');
+                                                    }
+                                                }}
+                                                className="px-3 py-1 rounded-lg bg-[#5838d6] text-white text-[11px] font-medium"
+                                            >
+                                                Apply Imported Profile
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* Localization & Accessibility */}
+                                <div className="rounded-xl border border-[rgba(22,21,40,0.10)] dark:border-[rgba(255,255,255,0.08)] bg-[#f7f7fc] dark:bg-[#1a1829] p-4 space-y-3">
+                                    <div className="text-xs font-semibold text-[#16151f] dark:text-[#f3f2f8] uppercase tracking-wider">
+                                        Display Language (Localization) &amp; Accessibility
+                                    </div>
+                                    <div className="flex items-center justify-between gap-3">
+                                        <div>
+                                            <div className="text-xs font-medium text-[#16151f] dark:text-[#f3f2f8]">UI Display Locale</div>
+                                            <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">Applies localized labels &amp; document language attribute</div>
+                                        </div>
+                                        <select
+                                            value={activeProfile.settings.locale}
+                                            onChange={(e) => {
+                                                const loc = e.target.value as SupportedLocale;
+                                                updateActiveProfileSettings((prev) => ({ ...prev, locale: loc }));
+                                            }}
+                                            className="px-2.5 py-1.5 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 bg-white dark:bg-[#141320] text-xs"
+                                        >
+                                            {(Object.keys(LOCALE_LABELS) as SupportedLocale[]).map((loc) => (
+                                                <option key={loc} value={loc}>
+                                                    {LOCALE_LABELS[loc]}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </div>
+
+                                    {(
+                                        [
+                                            {
+                                                key: 'reducedMotion',
+                                                title: 'Reduced Motion',
+                                                desc: 'Minimize UI animations and transitions for vestibular comfort',
+                                            },
+                                            {
+                                                key: 'highContrastFocus',
+                                                title: 'High-Contrast Focus Ring',
+                                                desc: 'Render prominent 2px focus outlines during keyboard navigation',
+                                            },
+                                            {
+                                                key: 'screenReaderMode',
+                                                title: 'Screen Reader Announcements',
+                                                desc: 'Emit ARIA-live announcements on saves, task runs, and checkpoints',
+                                            },
+                                        ] as Array<{ key: keyof AccessibilityPrefs; title: string; desc: string }>
+                                    ).map((opt) => {
+                                        const enabled = activeProfile.settings.accessibility[opt.key];
+                                        return (
+                                            <div key={opt.key} className="flex items-center justify-between gap-3 pt-1">
+                                                <div>
+                                                    <div className="text-xs font-medium text-[#16151f] dark:text-[#f3f2f8]">{opt.title}</div>
+                                                    <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">{opt.desc}</div>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        updateActiveProfileSettings((prev) => ({
+                                                            ...prev,
+                                                            accessibility: {
+                                                                ...prev.accessibility,
+                                                                [opt.key]: !enabled,
+                                                            },
+                                                        }))
+                                                    }
+                                                    className={`w-9 h-5 rounded-full transition-colors relative shrink-0 ${
+                                                        enabled ? 'bg-[#7c5cff]' : 'bg-[rgba(22,21,40,0.2)] dark:bg-[rgba(255,255,255,0.2)]'
+                                                    }`}
+                                                >
+                                                    <div
+                                                        className={`w-3.5 h-3.5 rounded-full bg-white transition-transform absolute top-[3px] ${
+                                                            enabled ? 'left-5' : 'left-1'
+                                                        }`}
+                                                    />
+                                                </button>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+
+                                {/* Keybindings Editor */}
+                                <div className="rounded-xl border border-[rgba(22,21,40,0.10)] dark:border-[rgba(255,255,255,0.08)] bg-[#f7f7fc] dark:bg-[#1a1829] p-4 space-y-3">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <div>
+                                            <div className="text-xs font-semibold text-[#16151f] dark:text-[#f3f2f8] uppercase tracking-wider">
+                                                Keyboard Shortcuts (Keybindings)
+                                            </div>
+                                            <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">
+                                                Click a shortcut field and press a new combo (or reset to default). Imports from VS Code &amp; Antigravity automatically.
+                                            </div>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => updateActiveProfileSettings((prev) => ({ ...prev, keybindings: {} }))}
+                                            className="px-2.5 py-1 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 text-[11px] bg-white dark:bg-[#141320] hover:border-[#7c5cff]"
+                                        >
+                                            Reset All
+                                        </button>
+                                    </div>
+                                    <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-1">
+                                        {DEFAULT_KEYBINDINGS.map((kb) => {
+                                            const currentCombo = getEffectiveShortcut(kb.commandId, activeProfile.settings.keybindings);
+                                            const isCustomized = Boolean(activeProfile.settings.keybindings[kb.commandId]);
+                                            const isCapturing = capturingCmdId === kb.commandId;
+                                            return (
+                                                <div
+                                                    key={kb.commandId}
+                                                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#141320] border border-[rgba(22,21,40,0.08)] dark:border-white/10 text-[11px]"
+                                                >
+                                                    <div className="min-w-0">
+                                                        <span className="font-medium text-[#16151f] dark:text-[#f3f2f8]">{kb.title}</span>
+                                                        <span className="ml-2 text-[10px] font-mono text-[#7c7994]">{kb.category} · {kb.commandId}</span>
+                                                    </div>
+                                                    <div className="flex items-center gap-1.5 shrink-0">
+                                                        <input
+                                                            type="text"
+                                                            readOnly
+                                                            value={isCapturing ? 'Press keys…' : currentCombo}
+                                                            onFocus={() => setCapturingCmdId(kb.commandId)}
+                                                            onBlur={() => setCapturingCmdId(null)}
+                                                            onKeyDown={(e) => {
+                                                                e.preventDefault();
+                                                                e.stopPropagation();
+                                                                if (e.key === 'Escape') {
+                                                                    setCapturingCmdId(null);
+                                                                    return;
+                                                                }
+                                                                const combo = eventToShortcutCombo(e);
+                                                                if (!combo) return;
+                                                                const norm = normalizeShortcutCombo(combo);
+                                                                if (!norm) return;
+                                                                updateActiveProfileSettings((prev) => ({
+                                                                    ...prev,
+                                                                    keybindings: { ...prev.keybindings, [kb.commandId]: norm },
+                                                                }));
+                                                                setCapturingCmdId(null);
+                                                            }}
+                                                            title="Focus and press new key combination"
+                                                            className={`w-28 text-center font-mono text-[11px] px-2 py-0.5 rounded border outline-none cursor-pointer ${
+                                                                isCapturing
+                                                                    ? 'border-[#7c5cff] bg-[#7c5cff]/10 text-[#5838d6] dark:text-[#a78bfa]'
+                                                                    : isCustomized
+                                                                        ? 'border-[#7c5cff]/40 bg-[#7c5cff]/5 text-[#5838d6] dark:text-[#a78bfa]'
+                                                                        : 'border-black/10 dark:border-white/15 bg-[#f7f7fc] dark:bg-[#1a1829]'
+                                                            }`}
+                                                        />
+                                                        {isCustomized && (
+                                                            <button
+                                                                type="button"
+                                                                title={`Reset to ${kb.defaultShortcut}`}
+                                                                onClick={() => {
+                                                                    updateActiveProfileSettings((prev) => {
+                                                                        const nextKb = { ...prev.keybindings };
+                                                                        delete nextKb[kb.commandId];
+                                                                        return { ...prev, keybindings: nextKb };
+                                                                    });
+                                                                }}
+                                                                className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 text-[#6d6b80]"
+                                                            >
+                                                                <RotateCcw size={11} />
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
                                 </div>
                             </div>
                         )}
@@ -1394,6 +1766,15 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                                         }
                                         if (typeof prefs.minimap === 'boolean' && prefs.minimap !== workspaceProps.minimap) {
                                             workspaceProps.onToggleMinimap();
+                                        }
+                                    }
+                                    if (Array.isArray(prefs.keybindings) && prefs.keybindings.length > 0) {
+                                        const mappedKb = mapVsCodeKeybindingsToShilpi(prefs.keybindings);
+                                        if (Object.keys(mappedKb).length > 0) {
+                                            updateActiveProfileSettings((prev) => ({
+                                                ...prev,
+                                                keybindings: { ...prev.keybindings, ...mappedKb },
+                                            }));
                                         }
                                     }
                                     onProtocolsOrContextChanged?.();

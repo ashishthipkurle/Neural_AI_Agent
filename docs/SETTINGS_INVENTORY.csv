@@ -48,3 +48,14 @@ settings.tab.workspace,SettingsTabId,ui.settings,UnifiedSettingsModal,desktop/sr
 shilpiAcp.agentRepoRoot,string,extension.vscode-shilpi-acp,vscode-shilpi-acp,extensions/vscode-shilpi-acp/package.json
 shilpiAcp.args,array,extension.vscode-shilpi-acp,vscode-shilpi-acp,extensions/vscode-shilpi-acp/package.json
 shilpiAcp.command,string,extension.vscode-shilpi-acp,vscode-shilpi-acp,extensions/vscode-shilpi-acp/package.json
+workbench.accessibility.highContrastFocus,boolean,workbench.accessibility,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.accessibility.reducedMotion,boolean,workbench.accessibility,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.accessibility.screenReaderMode,boolean,workbench.accessibility,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.profile.accessibility,AccessibilityPrefs,workbench.profile,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.profile.fontSize,number,workbench.profile,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.profile.keybindings,"Partial<Record<KeybindingCommandId, string>>",workbench.profile,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.profile.locale,SupportedLocale,workbench.profile,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.profile.minimap,boolean,workbench.profile,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.profile.tabSize,number,workbench.profile,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.profile.themeMode,'light' | 'dark',workbench.profile,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts
+workbench.profile.wordWrap,'on' | 'off',workbench.profile,workbenchPrefs,desktop/src/renderer/src/lib/workbenchPrefs.ts

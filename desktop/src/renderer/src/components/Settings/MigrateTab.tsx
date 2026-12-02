@@ -33,6 +33,8 @@ const KIND_LABELS: Record<MigrationCandidate['kind'], string> = {
     mcp: 'MCP Server',
     hook: 'Hook',
     editor_settings: 'Editor Prefs',
+    keybindings: 'Keybindings',
+    extensions: 'Extensions',
 };
 
 const PARITY_CAPABILITIES = [
@@ -330,6 +332,16 @@ export const MigrateTab: React.FC<MigrateTabProps> = ({ workspaceRoot, inputCls,
                         {lastApply.editorPreferences.recommendedExtensions?.length ? (
                             <div className="text-[10.5px] text-[#5e5d74] dark:text-[#9896b0] mt-1 font-mono truncate">
                                 Recommended VS Code extensions: {lastApply.editorPreferences.recommendedExtensions.join(', ')}
+                            </div>
+                        ) : null}
+                        {lastApply.editorPreferences.keybindings?.length ? (
+                            <div className="text-[10.5px] text-[#5e5d74] dark:text-[#9896b0] mt-1 font-mono truncate">
+                                Imported keybinding rules: {lastApply.editorPreferences.keybindings.length} (synced to active profile)
+                            </div>
+                        ) : null}
+                        {lastApply.editorPreferences.installedExtensions?.length ? (
+                            <div className="text-[10.5px] text-[#5e5d74] dark:text-[#9896b0] mt-1 font-mono truncate">
+                                Detected installed extensions ({lastApply.editorPreferences.installedExtensions.length}): {lastApply.editorPreferences.installedExtensions.slice(0, 6).join(', ')}
                             </div>
                         ) : null}
                     </div>

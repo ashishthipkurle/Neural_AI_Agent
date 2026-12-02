@@ -44,6 +44,18 @@ import type { ThemeMode } from '../../theme/tokens';
 import type { AgentStatus, AgentEngineMode, AgentPlanningMode, ProviderSettingsConfig, TimelineEntry, DiffSummary, PlanStep, FileSnapshot, AgentChatSession, ModelOption, FileChangeRecord, ToolCallItem, ImageAttachment, ContextFileAttachment, PendingCommandApproval } from './codeAgentTypes';
 import { AVAILABLE_MODELS, DEFAULT_PROVIDER_SETTINGS, forkChatSession, pickFallbackSuggestion } from './codeAgentTypes';
 import { computeRunTokenUsage } from '../../lib/tokenCostTracker';
+import {
+    WORKBENCH_PREFS_EVENT,
+    applyAccessibilityToDocument,
+    announceAccessibilityMessage,
+    getActiveProfile,
+    getEffectiveShortcut,
+    loadProfilesState,
+    matchesShortcut,
+    saveProfilesState,
+    switchActiveProfile,
+    type ProfilesStoreState,
+} from '../../lib/workbenchPrefs';
 import { NotebookEditor } from './NotebookEditor';
 import { api } from '../../lib/api';
 import {
@@ -1000,6 +1012,18 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const openSettingsTab = useCallback((tab: SettingsTabId = 'routing') => {
         setSettingsInitialTab(tab);
         setShowSettingsModal(true);
+    }, []);
+    const [profilesState, setProfilesState] = useState<ProfilesStoreState>(() => loadProfilesState());
+    const activeProfile = getActiveProfile(profilesState);
+
+    useEffect(() => {
+        applyAccessibilityToDocument(activeProfile.settings.accessibility, activeProfile.settings.locale);
+    }, [activeProfile.settings.accessibility, activeProfile.settings.locale]);
+
+    useEffect(() => {
+        const syncPrefs = () => setProfilesState(loadProfilesState());
+        window.addEventListener(WORKBENCH_PREFS_EVENT, syncPrefs);
+        return () => window.removeEventListener(WORKBENCH_PREFS_EVENT, syncPrefs);
     }, []);
     const [showTaskRunnerModal, setShowTaskRunnerModal] = useState<boolean>(false);
     const [showDiagnosticsModal, setShowDiagnosticsModal] = useState<boolean>(false);
@@ -5274,12 +5298,44 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             }
         }
 
+        const kb = activeProfile.settings.keybindings;
         baseCmds.push(
+            {
+                id: 'preferences:profiles-keybindings',
+                title: 'Preferences: Profiles, Keybindings, Language & Accessibility',
+                category: 'Preferences',
+                shortcut: getEffectiveShortcut('workbench:openSettings', kb),
+                action: () => openSettingsTab('workspace')
+            },
+            {
+                id: 'tasks:run-workspace-task',
+                title: 'Tasks: Run Workspace Task…',
+                category: 'Tasks',
+                action: () => setShowTaskRunnerModal(true)
+            },
+            ...profilesState.profiles.map((prof) => ({
+                id: `preferences:profile:${prof.id}`,
+                title: `Profile: Switch to "${prof.name}"`,
+                category: 'Preferences',
+                action: () => {
+                    const next = switchActiveProfile(profilesState, prof.id);
+                    setProfilesState(next);
+                    saveProfilesState(next);
+                    setThemeMode(prof.settings.themeMode);
+                    setFontSize(prof.settings.fontSize);
+                    setTabSize(prof.settings.tabSize);
+                    setMinimap(prof.settings.minimap);
+                    announceAccessibilityMessage(
+                        `Switched to profile ${prof.name}`,
+                        prof.settings.accessibility.screenReaderMode
+                    );
+                }
+            })),
             {
                 id: 'testing:show',
                 title: 'Testing: Show Test Explorer',
                 category: 'Testing',
-                shortcut: 'Ctrl+Shift+T',
+                shortcut: getEffectiveShortcut('testing:focusPanel', kb),
                 action: () => {
                     setShowSidebar(true);
                     setActiveSidebarTab('testing');
@@ -5347,14 +5403,14 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 id: 'ai.inlineEdit',
                 title: 'Shilpi: Inline Edit Code',
                 category: 'AI',
-                shortcut: 'Ctrl+K',
+                shortcut: getEffectiveShortcut('agent:inlineEdit', kb),
                 action: () => handleInlineEditOpen(undefined, { allowEmptySelection: true })
             },
             {
                 id: 'ai.nextEdit',
                 title: 'Shilpi: Jump to Next Suggested Edit',
                 category: 'AI',
-                shortcut: 'Alt+N',
+                shortcut: getEffectiveShortcut('agent:nextEdit', kb),
                 action: () => {
                     const s = nextEditNavRef.current.next();
                     if (s) {
@@ -5367,75 +5423,87 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         );
 
         return baseCmds;
-    }, [rootPath, extraRoots, activeFile, openFiles, wordWrap, themeMode, installedExtensions, discoverTests, handleRunAllTests, handleStopTests, handleInlineEditOpen, nextEditSuggestions]);
+    }, [rootPath, extraRoots, activeFile, openFiles, wordWrap, themeMode, installedExtensions, discoverTests, handleRunAllTests, handleStopTests, handleInlineEditOpen, nextEditSuggestions, profilesState, activeProfile, openSettingsTab]);
 
     // Global keyboard shortcuts (scoped strictly to when Shilpi IDE is the active view)
     useEffect(() => {
         if (!isActive) return;
+        const kb = activeProfile.settings.keybindings;
         const handleGlobalKeyDown = (e: KeyboardEvent) => {
-            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') {
+            if (matchesShortcut(e, getEffectiveShortcut('file:quickOpen', kb))) {
                 e.preventDefault();
                 setQuickOpenState({ isOpen: true, mode: 'files' });
                 return;
             }
-            if (
-                ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') ||
-                ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p')
-            ) {
+            if (matchesShortcut(e, getEffectiveShortcut('workbench:commandPalette', kb))) {
+                e.preventDefault();
+                setQuickOpenState({ isOpen: true, mode: 'commands' });
+                return;
+            }
+            if (matchesShortcut(e, getEffectiveShortcut('agent:inlineEdit', kb))) {
                 e.preventDefault();
                 // Phase B: Ctrl+K opens inline edit if selection exists
-                if (e.key.toLowerCase() === 'k' && editorSelectionText) {
+                if (editorSelectionText) {
                     handleInlineEditOpen();
                 } else {
                     setQuickOpenState({ isOpen: true, mode: 'commands' });
                 }
                 return;
             }
-            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+            if (matchesShortcut(e, getEffectiveShortcut('workbench:openSettings', kb))) {
                 e.preventDefault();
-                handleSaveActiveFile();
+                openSettingsTab('workspace');
                 return;
             }
-            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'w') {
+            if (matchesShortcut(e, getEffectiveShortcut('file:save', kb))) {
+                e.preventDefault();
+                handleSaveActiveFile();
+                announceAccessibilityMessage(
+                    `Saved ${activeFile || 'file'}`,
+                    activeProfile.settings.accessibility.screenReaderMode
+                );
+                return;
+            }
+            if (matchesShortcut(e, getEffectiveShortcut('file:closeTab', kb))) {
                 e.preventDefault();
                 if (activeFile) handleRequestCloseTab(activeFile);
                 return;
             }
-            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'b') {
+            if (matchesShortcut(e, getEffectiveShortcut('workbench:toggleSidebar', kb))) {
                 e.preventDefault();
                 setShowSidebar(prev => !prev);
                 return;
             }
-            if ((e.ctrlKey || e.metaKey) && e.key === '`') {
+            if (matchesShortcut(e, getEffectiveShortcut('workbench:toggleTerminal', kb))) {
                 e.preventDefault();
                 setTerminalOpen(prev => !prev);
                 return;
             }
-            if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+            if (matchesShortcut(e, getEffectiveShortcut('search:findInFiles', kb))) {
                 e.preventDefault();
                 setShowSidebar(true);
                 setActiveSidebarTab('search');
                 return;
             }
-            if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'g') {
+            if (matchesShortcut(e, getEffectiveShortcut('git:focusSourceControl', kb))) {
                 e.preventDefault();
                 setShowSidebar(true);
                 setActiveSidebarTab('git');
                 return;
             }
-            if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 't') {
+            if (matchesShortcut(e, getEffectiveShortcut('testing:focusPanel', kb))) {
                 e.preventDefault();
                 setShowSidebar(true);
                 setActiveSidebarTab('testing');
                 return;
             }
-            if (e.altKey && e.key.toLowerCase() === 'z') {
+            if (matchesShortcut(e, getEffectiveShortcut('editor:toggleWordWrap', kb))) {
                 e.preventDefault();
                 setWordWrap(prev => (prev === 'on' ? 'off' : 'on'));
                 return;
             }
             // Phase B: Alt+N / Alt+P for next-edit navigation
-            if (e.altKey && e.key.toLowerCase() === 'n') {
+            if (matchesShortcut(e, getEffectiveShortcut('agent:nextEdit', kb))) {
                 const suggestion = nextEditNavRef.current.next();
                 if (suggestion) {
                     e.preventDefault();
@@ -5444,7 +5512,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 }
                 return;
             }
-            if (e.altKey && e.key.toLowerCase() === 'p') {
+            if (matchesShortcut(e, getEffectiveShortcut('agent:prevEdit', kb))) {
                 const suggestion = nextEditNavRef.current.previous();
                 if (suggestion) {
                     e.preventDefault();
@@ -5462,7 +5530,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
 
         window.addEventListener('keydown', handleGlobalKeyDown);
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, [isActive, activeFile, openFiles, rootPath, handleSaveActiveFile, inlineEditVisible, editorSelectionText, handleInlineEditOpen, handleInlineEditReject, nextEditSuggestions]);
+    }, [isActive, activeFile, openFiles, rootPath, handleSaveActiveFile, inlineEditVisible, editorSelectionText, handleInlineEditOpen, handleInlineEditReject, nextEditSuggestions, activeProfile, openSettingsTab]);
 
     // Load children when folder is expanded
     const loadChildren = async (node: FileNode): Promise<FileNode[]> => {

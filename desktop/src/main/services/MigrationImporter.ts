@@ -8,7 +8,13 @@ import type { McpManager } from '../protocols/McpManager';
 import { parseJsonc } from '../utils/jsonc';
 
 export type MigrationSourceId = 'vscode' | 'cursor' | 'claude' | 'antigravity';
-export type MigrationItemKind = 'rule' | 'skill' | 'mcp' | 'hook' | 'editor_settings';
+export type MigrationItemKind = 'rule' | 'skill' | 'mcp' | 'hook' | 'editor_settings' | 'keybindings' | 'extensions';
+
+export interface MigrationKeybindingEntry {
+    key: string;
+    command: string;
+    when?: string;
+}
 
 export interface MigrationCandidate {
     id: string;
@@ -43,6 +49,8 @@ export interface MigrationEditorPreferences {
     minimap?: boolean;
     formatOnSave?: boolean;
     recommendedExtensions?: string[];
+    keybindings?: MigrationKeybindingEntry[];
+    installedExtensions?: string[];
 }
 
 export interface MigrationApplyResult {
@@ -59,6 +67,9 @@ export interface MigrationImporterDeps {
     hooksManager: HooksManager;
     homeDir?: string;
     vscodeUserDir?: string;
+    antigravityUserDir?: string;
+    vscodeExtensionsDir?: string;
+    antigravityExtensionsDir?: string;
 }
 
 function stableCandidateId(source: MigrationSourceId, kind: MigrationItemKind, key: string): string {
@@ -117,6 +128,9 @@ export class MigrationImporter {
     private readonly hooksManager: HooksManager;
     private readonly homeDir: string;
     private readonly vscodeUserDir: string;
+    private readonly antigravityUserDir: string;
+    private readonly vscodeExtensionsDir: string;
+    private readonly antigravityExtensionsDir: string;
 
     constructor(deps: MigrationImporterDeps) {
         this.contextEngine = deps.contextEngine;
@@ -124,6 +138,20 @@ export class MigrationImporter {
         this.hooksManager = deps.hooksManager;
         this.homeDir = deps.homeDir || os.homedir();
         this.vscodeUserDir = deps.vscodeUserDir || defaultVscodeUserDir(this.homeDir);
+        this.antigravityUserDir =
+            deps.antigravityUserDir ||
+            path.join(
+                process.platform === 'win32'
+                    ? process.env.APPDATA || path.join(this.homeDir, 'AppData', 'Roaming')
+                    : process.platform === 'darwin'
+                        ? path.join(this.homeDir, 'Library', 'Application Support')
+                        : path.join(this.homeDir, '.config'),
+                'Antigravity',
+                'User'
+            );
+        this.vscodeExtensionsDir = deps.vscodeExtensionsDir || path.join(this.homeDir, '.vscode', 'extensions');
+        this.antigravityExtensionsDir =
+            deps.antigravityExtensionsDir || path.join(this.homeDir, '.antigravity', 'extensions');
     }
 
     scan(workspaceRoot?: string | null): MigrationScanResult {
@@ -234,6 +262,77 @@ export class MigrationImporter {
             });
         };
 
+        const pushKeybindingsFile = (source: 'vscode' | 'antigravity', filePath: string, labelPrefix: string) => {
+            try {
+                if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return;
+                const parsed = parseJsonc<any>(fs.readFileSync(filePath, 'utf-8'));
+                if (!Array.isArray(parsed) || parsed.length === 0) return;
+                const entries: MigrationKeybindingEntry[] = parsed
+                    .filter((e) => e && typeof e.key === 'string' && typeof e.command === 'string')
+                    .map((e) => ({
+                        key: String(e.key).trim(),
+                        command: String(e.command).trim(),
+                        ...(typeof e.when === 'string' && e.when.trim() ? { when: e.when.trim() } : {}),
+                    }));
+                if (entries.length === 0) return;
+                items.push({
+                    id: stableCandidateId(source, 'keybindings', filePath),
+                    source,
+                    kind: 'keybindings',
+                    name: `${labelPrefix} Keybindings`,
+                    description: `${entries.length} custom keybinding rule(s)`,
+                    sourcePath: filePath,
+                    scope: 'global',
+                    preview: entries
+                        .slice(0, 6)
+                        .map((e) => `${e.key} -> ${e.command}`)
+                        .join('\n'),
+                    alreadyImported: false,
+                    payload: { keybindings: entries },
+                });
+            } catch {
+                // ignore malformed keybindings
+            }
+        };
+
+        const pushExtensionsDir = (source: 'vscode' | 'antigravity', extDir: string, labelPrefix: string) => {
+            try {
+                if (!fs.existsSync(extDir) || !fs.statSync(extDir).isDirectory()) return;
+                const ids = new Set<string>();
+                for (const ent of fs.readdirSync(extDir)) {
+                    const full = path.join(extDir, ent);
+                    try {
+                        if (!fs.statSync(full).isDirectory()) continue;
+                        const pkg = readJsoncSafe(path.join(full, 'package.json'));
+                        if (pkg?.publisher && pkg?.name) {
+                            ids.add(`${String(pkg.publisher)}.${String(pkg.name)}`);
+                        } else {
+                            const m = /^([a-zA-Z0-9_-]+\.[a-zA-Z0-9_.-]+?)(?:-\d+\.\d+.*)?$/.exec(ent);
+                            if (m) ids.add(m[1]);
+                        }
+                    } catch {
+                        // ignore unreadable extension subdir
+                    }
+                }
+                const list = Array.from(ids).sort();
+                if (list.length === 0) return;
+                items.push({
+                    id: stableCandidateId(source, 'extensions', extDir),
+                    source,
+                    kind: 'extensions',
+                    name: `${labelPrefix} Installed Extensions`,
+                    description: `${list.length} extension ID(s) detected for Open VSX sync`,
+                    sourcePath: extDir,
+                    scope: 'global',
+                    preview: list.slice(0, 12).join('\n'),
+                    alreadyImported: false,
+                    payload: { installedExtensions: list },
+                });
+            } catch {
+                // ignore unreadable extensions dir
+            }
+        };
+
         // 1. VS Code sources
         const vscodeCandidates: Array<{ file: string; scope: ContextScope }> = [
             { file: path.join(this.vscodeUserDir, 'settings.json'), scope: 'global' },
@@ -302,6 +401,8 @@ export class MigrationImporter {
                 pushMcpObject('vscode', mf.file, mf.scope, serversObj);
             }
         }
+        pushKeybindingsFile('vscode', path.join(this.vscodeUserDir, 'keybindings.json'), 'VS Code');
+        pushExtensionsDir('vscode', this.vscodeExtensionsDir, 'VS Code');
 
         // 2. Cursor sources
         if (workspaceRoot) {
@@ -395,6 +496,13 @@ export class MigrationImporter {
 
         // 4. Antigravity / Gemini sources
         pushRuleFile('antigravity', path.join(this.homeDir, '.gemini', 'GEMINI.md'), 'global', 'antigravity-gemini-md');
+        pushKeybindingsFile('antigravity', path.join(this.antigravityUserDir, 'keybindings.json'), 'Antigravity');
+        pushKeybindingsFile(
+            'antigravity',
+            path.join(this.homeDir, '.gemini', 'antigravity', 'keybindings.json'),
+            'Antigravity'
+        );
+        pushExtensionsDir('antigravity', this.antigravityExtensionsDir, 'Antigravity');
         const agyMcp = readJsoncSafe(path.join(this.homeDir, '.gemini', 'antigravity', 'mcp_config.json'));
         if (agyMcp?.mcpServers && typeof agyMcp.mcpServers === 'object') {
             pushMcpObject(
@@ -524,6 +632,14 @@ export class MigrationImporter {
                     });
                 } else if (item.kind === 'editor_settings') {
                     Object.assign(editorPreferences, item.payload);
+                } else if (item.kind === 'keybindings') {
+                    const prev = Array.isArray(editorPreferences.keybindings) ? editorPreferences.keybindings : [];
+                    const added = Array.isArray(item.payload.keybindings) ? item.payload.keybindings : [];
+                    editorPreferences.keybindings = [...prev, ...added];
+                } else if (item.kind === 'extensions') {
+                    const prev = new Set(editorPreferences.installedExtensions || []);
+                    for (const ext of item.payload.installedExtensions || []) prev.add(String(ext));
+                    editorPreferences.installedExtensions = Array.from(prev);
                 }
                 appliedItems.push({ id: item.id, kind: item.kind, name: item.name });
             } catch (err: any) {

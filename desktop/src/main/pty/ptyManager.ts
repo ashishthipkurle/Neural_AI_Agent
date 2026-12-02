@@ -109,6 +109,8 @@ export class PtyManager {
             env: {
                 ...process.env,
                 TERM: 'xterm-256color',
+                TERM_PROGRAM: 'Shilpi',
+                SHILPI_SHELL_INTEGRATION: '1',
                 PYTHONUNBUFFERED: '1',
                 PYTHONIOENCODING: 'utf-8',
                 FORCE_COLOR: '1',

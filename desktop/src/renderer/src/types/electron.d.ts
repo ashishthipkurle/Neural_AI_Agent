@@ -747,7 +747,13 @@ export interface RemoteAPI {
 
 export type MigrationScope = 'global' | 'workspace';
 export type MigrationSourceId = 'vscode' | 'cursor' | 'claude' | 'antigravity';
-export type MigrationItemKind = 'rule' | 'skill' | 'mcp' | 'hook' | 'editor_settings';
+export type MigrationItemKind = 'rule' | 'skill' | 'mcp' | 'hook' | 'editor_settings' | 'keybindings' | 'extensions';
+
+export interface MigrationKeybindingEntry {
+    key: string;
+    command: string;
+    when?: string;
+}
 
 export interface MigrationCandidate {
     id: string;
@@ -781,6 +787,8 @@ export interface MigrationEditorPreferences {
     minimap?: boolean;
     formatOnSave?: boolean;
     recommendedExtensions?: string[];
+    keybindings?: MigrationKeybindingEntry[];
+    installedExtensions?: string[];
 }
 
 export interface MigrationApplyResult {
