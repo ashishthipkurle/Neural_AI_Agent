@@ -1233,11 +1233,54 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             const compactionMessageIds = new Set<string>()
             const textPartsById = new Map<string, { messageID: string; text: string }>()
             const touchedFiles = new Set<string>()
+            const lastEmittedContentByPath = new Map<string, string>()
             let assistantMessageID: string | undefined
             let sessionErrorMessage: string | null = null
             let accumulatedReasoning = ''
             let lastReasoningPartId: string | null = null
             let hasProducedActionOrText = false
+
+            const buildFileChangePayload = (absPath: string, precomputedDiff?: SnapshotFileDiff) => {
+                const beforeContent = preTurnSnapshots.has(absPath) ? preTurnSnapshots.get(absPath) ?? '' : ''
+                const existedBefore = preTurnSnapshots.has(absPath) ? preTurnSnapshots.get(absPath) !== null : true
+                const existsNow = fs.existsSync(absPath) && fs.statSync(absPath).isFile()
+                const afterContent = existsNow ? fs.readFileSync(absPath, 'utf8') : ''
+
+                if (existedBefore && existsNow && beforeContent === afterContent) return null
+
+                const virtualOrAbsPath = scratchVirtualMap.get(absPath) || absPath
+                const isNew = !existedBefore
+                const relPath = workspaceRoot
+                    ? normalizeSlashes(path.relative(workspaceRoot, absPath))
+                    : normalizeSlashes(virtualOrAbsPath)
+                const computed = computeUnifiedDiffAndStats(virtualOrAbsPath, beforeContent, afterContent)
+                return {
+                    file_path: virtualOrAbsPath,
+                    name: path.basename(virtualOrAbsPath),
+                    rel_path: relPath,
+                    is_new: isNew,
+                    original_content: beforeContent,
+                    new_content: afterContent,
+                    diff: precomputedDiff?.patch || computed.diff,
+                    added: precomputedDiff?.additions ?? computed.added,
+                    removed: precomputedDiff?.deletions ?? computed.removed,
+                    changed_lines: computed.changedLines,
+                }
+            }
+
+            const emitLiveFileChangeIfChanged = (absPath: string, precomputedDiff?: SnapshotFileDiff) => {
+                const payloadObj = buildFileChangePayload(absPath, precomputedDiff)
+                if (!payloadObj) return null
+                if (lastEmittedContentByPath.get(absPath) !== payloadObj.new_content) {
+                    lastEmittedContentByPath.set(absPath, payloadObj.new_content)
+                    emitEvent({
+                        runId,
+                        type: 'file_change',
+                        file: payloadObj,
+                    })
+                }
+                return payloadObj
+            }
 
             const sub = await client.event.subscribe({ directory }, { signal: runState.abortController.signal })
             let sseActive = true
@@ -1571,6 +1614,33 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             })
                                         }
                                     } else if (status === 'completed') {
+                                        const isEditTool = ['edit', 'write', 'apply_patch', 'multiedit', 'patch'].includes(lowerTool)
+                                        let liveAdded: number | undefined
+                                        let liveRemoved: number | undefined
+                                        if (isEditTool) {
+                                            const candidates = new Set<string>()
+                                            if (candPath) {
+                                                const abs = path.resolve(path.isAbsolute(candPath) ? candPath : path.resolve(directory, candPath))
+                                                touchedFiles.add(abs)
+                                                candidates.add(abs)
+                                            }
+                                            for (const tf of touchedFiles) candidates.add(tf)
+                                            let aggAdd = 0
+                                            let aggRem = 0
+                                            let anyChanged = false
+                                            for (const abs of candidates) {
+                                                const livePayload = emitLiveFileChangeIfChanged(abs)
+                                                if (livePayload) {
+                                                    aggAdd += livePayload.added
+                                                    aggRem += livePayload.removed
+                                                    anyChanged = true
+                                                }
+                                            }
+                                            if (anyChanged) {
+                                                liveAdded = aggAdd
+                                                liveRemoved = aggRem
+                                            }
+                                        }
                                         void getHooksManager().runEvent({
                                             event: 'PostToolUse',
                                             tool: part.tool,
@@ -1588,6 +1658,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             target: candPath,
                                             status: 'done',
                                             detail: (part.state as any).title || formatToolLabel(part.tool, input),
+                                            ...(typeof liveAdded === 'number' ? { added: liveAdded } : {}),
+                                            ...(typeof liveRemoved === 'number' ? { removed: liveRemoved } : {}),
                                         })
                                     } else if (status === 'error') {
                                         void getHooksManager().runEvent({
@@ -1622,8 +1694,9 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                         } else if (ev.type === 'session.diff') {
                             for (const d of ev.properties.diff || []) {
                                 if (d.file) {
-                                    const abs = path.isAbsolute(d.file) ? d.file : path.resolve(directory, d.file)
-                                    touchedFiles.add(path.resolve(abs))
+                                    const abs = path.resolve(path.isAbsolute(d.file) ? d.file : path.resolve(directory, d.file))
+                                    touchedFiles.add(abs)
+                                    emitLiveFileChangeIfChanged(abs, d)
                                 }
                             }
                         } else if (ev.type === 'session.error') {
@@ -1888,15 +1961,16 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 changed_lines: number[]
             }> = []
             for (const absPath of touchedFiles) {
-                const beforeContent = preTurnSnapshots.has(absPath) ? preTurnSnapshots.get(absPath) ?? '' : ''
-                const existedBefore = preTurnSnapshots.has(absPath) ? preTurnSnapshots.get(absPath) !== null : true
-                const existsNow = fs.existsSync(absPath) && fs.statSync(absPath).isFile()
-                const afterContent = existsNow ? fs.readFileSync(absPath, 'utf8') : ''
+                const matchingDiff = sessionDiffs.find((sd) => {
+                    if (!sd.file) return false
+                    const sdAbs = path.isAbsolute(sd.file) ? path.resolve(sd.file) : path.resolve(directory, sd.file)
+                    return sdAbs.toLowerCase() === absPath.toLowerCase()
+                })
+                const filePayload = buildFileChangePayload(absPath, matchingDiff)
+                if (!filePayload) continue
 
-                if (existedBefore && existsNow && beforeContent === afterContent) continue
-
-                const virtualOrAbsPath = scratchVirtualMap.get(absPath) || absPath
-                const isNew = !existedBefore
+                const beforeContent = filePayload.original_content
+                const existedBefore = !filePayload.is_new
 
                 // In Review mode (askBeforeEditing), restore disk immediately so changes wait in Monaco staging!
                 if (payload.askBeforeEditing && workspaceRoot) {
@@ -1912,34 +1986,14 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     }
                 }
 
-                const matchingDiff = sessionDiffs.find((sd) => {
-                    if (!sd.file) return false
-                    const sdAbs = path.isAbsolute(sd.file) ? path.resolve(sd.file) : path.resolve(directory, sd.file)
-                    return sdAbs.toLowerCase() === absPath.toLowerCase()
-                })
-
-                const relPath = workspaceRoot
-                    ? normalizeSlashes(path.relative(workspaceRoot, absPath))
-                    : normalizeSlashes(virtualOrAbsPath)
-                const computed = computeUnifiedDiffAndStats(virtualOrAbsPath, beforeContent, afterContent)
-                const filePayload = {
-                    file_path: virtualOrAbsPath,
-                    name: path.basename(virtualOrAbsPath),
-                    rel_path: relPath,
-                    is_new: isNew,
-                    original_content: beforeContent,
-                    new_content: afterContent,
-                    diff: matchingDiff?.patch || computed.diff,
-                    added: matchingDiff?.additions ?? computed.added,
-                    removed: matchingDiff?.deletions ?? computed.removed,
-                    changed_lines: computed.changedLines,
+                if (lastEmittedContentByPath.get(absPath) !== filePayload.new_content) {
+                    lastEmittedContentByPath.set(absPath, filePayload.new_content)
+                    emitEvent({
+                        runId,
+                        type: 'file_change',
+                        file: filePayload,
+                    })
                 }
-
-                emitEvent({
-                    runId,
-                    type: 'file_change',
-                    file: filePayload,
-                })
                 changedFileRecords.push(filePayload)
             }
 

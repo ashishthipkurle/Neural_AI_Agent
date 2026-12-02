@@ -76,8 +76,6 @@ import { registerLanguageCompletions } from './languages/registerLanguageComplet
 import { registerLspBridge, lspDidOpen, lspDidChange, lspDidClose } from './languages/registerLspBridge';
 
 import { InlineEditWidget, type InlineEditStatus } from './InlineEditWidget';
-import { NextEditPanel } from './NextEditPanel';
-import { computeNextEditSuggestions, NextEditNavigator, type NextEditSuggestion, type DiagnosticInfo } from './nextEditSuggestions';
 import { resolveComposerPrompt, getAllSlashCommands, loadSavedPrompts, parseMentionTokens } from './mentionSlashTypes';
 import type { Checkpoint } from './CheckpointUI';
 
@@ -1065,13 +1063,6 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
     const handleInlineEditOpenRef = useRef<((initialInstruction?: string) => void) | null>(null);
     const [composerDraftRequest, setComposerDraftRequest] = useState<{ nonce: number; text: string } | null>(null);
     const handleSelectionCodeActionRef = useRef<((mode: 'add' | 'explain' | 'fix') => void) | null>(null);
-
-    // ─── Phase B: Next-Edit Suggestions ──────────────────────────────
-    const [nextEditSuggestions, setNextEditSuggestions] = useState<NextEditSuggestion[]>([]);
-    const [nextEditActiveIndex, setNextEditActiveIndex] = useState<number>(-1);
-    const [showNextEditPanel, setShowNextEditPanel] = useState(false);
-    const nextEditNavRef = useRef(new NextEditNavigator());
-    const lastSuggestedTurnIdRef = useRef<string | null>(null);
 
     // ─── Phase B: Workspace files & context (for @mentions) ─────────
     const [workspaceFileList, setWorkspaceFileList] = useState<string[]>([]);
@@ -4524,53 +4515,8 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                     : entry
             )
         );
-        setNextEditSuggestions([]);
-        setNextEditActiveIndex(-1);
-        setShowNextEditPanel(false);
-        nextEditNavRef.current.clear();
         void refreshGitStatus();
     };
-
-    // ─── Phase B: Auto-compute Next-Edit Suggestions on Turn Completion ──
-    useEffect(() => {
-        const completedTurns = timeline.filter((t) => t.role === 'turn' && !t.isWorking);
-        if (completedTurns.length === 0) return;
-        const latestTurn = completedTurns[completedTurns.length - 1];
-        if (latestTurn.id === lastSuggestedTurnIdRef.current) return;
-        lastSuggestedTurnIdRef.current = latestTurn.id;
-
-        const fileChanges = (latestTurn.fileChanges || []).filter((fc) => fc.status !== 'rejected');
-        if (fileChanges.length === 0) return;
-
-        const changedFiles = fileChanges.map((fc) => ({
-            filePath: fc.filePath,
-            content: fc.newContent,
-            changedLines: fc.changedLines || [],
-        }));
-        const allFileContents: Record<string, string> = {};
-        for (const of_ of openFiles) {
-            if (!of_.isDiff && !of_.isBinary) {
-                allFileContents[of_.path] = of_.content;
-            }
-        }
-        const diagnostics: DiagnosticInfo[] = problems.map((p) => ({
-            filePath: p.filePath,
-            line: p.startLineNumber,
-            message: p.message,
-            severity: p.severity === 'error' ? 'error' : p.severity === 'warning' ? 'warning' : 'info',
-        }));
-        const allFiles = Array.from(new Set([...openFiles.map((f) => f.path), ...workspaceFileList]));
-        const suggestions = computeNextEditSuggestions({
-            changedFiles,
-            allFiles,
-            allFileContents,
-            diagnostics,
-        });
-        setNextEditSuggestions(suggestions);
-        setNextEditActiveIndex(-1);
-        nextEditNavRef.current.update(suggestions);
-        setShowNextEditPanel(suggestions.length > 0);
-    }, [timeline, openFiles, workspaceFileList, problems]);
 
     // ─── Phase B: Workspace files & folders for @mentions ────────────
     useEffect(() => {
@@ -5408,25 +5354,11 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 category: 'AI',
                 shortcut: getEffectiveShortcut('agent:inlineEdit', kb),
                 action: () => handleInlineEditOpen(undefined, { allowEmptySelection: true })
-            },
-            {
-                id: 'ai.nextEdit',
-                title: 'Shilpi: Jump to Next Suggested Edit',
-                category: 'AI',
-                shortcut: getEffectiveShortcut('agent:nextEdit', kb),
-                action: () => {
-                    const s = nextEditNavRef.current.next();
-                    if (s) {
-                        const idx = nextEditSuggestions.findIndex((x) => x.id === s.id);
-                        setNextEditActiveIndex(idx);
-                        void onGoToFileRef.current?.(s.filePath, s.line, 1);
-                    }
-                }
             }
         );
 
         return baseCmds;
-    }, [rootPath, extraRoots, activeFile, openFiles, wordWrap, themeMode, installedExtensions, discoverTests, handleRunAllTests, handleStopTests, handleInlineEditOpen, nextEditSuggestions, profilesState, activeProfile, openSettingsTab]);
+    }, [rootPath, extraRoots, activeFile, openFiles, wordWrap, themeMode, installedExtensions, discoverTests, handleRunAllTests, handleStopTests, handleInlineEditOpen, profilesState, activeProfile, openSettingsTab]);
 
     // Global keyboard shortcuts (scoped strictly to when Shilpi IDE is the active view)
     useEffect(() => {
@@ -5505,25 +5437,6 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 setWordWrap(prev => (prev === 'on' ? 'off' : 'on'));
                 return;
             }
-            // Phase B: Alt+N / Alt+P for next-edit navigation
-            if (matchesShortcut(e, getEffectiveShortcut('agent:nextEdit', kb))) {
-                const suggestion = nextEditNavRef.current.next();
-                if (suggestion) {
-                    e.preventDefault();
-                    setNextEditActiveIndex(nextEditSuggestions.findIndex((x) => x.id === suggestion.id));
-                    void onGoToFileRef.current?.(suggestion.filePath, suggestion.line, 1);
-                }
-                return;
-            }
-            if (matchesShortcut(e, getEffectiveShortcut('agent:prevEdit', kb))) {
-                const suggestion = nextEditNavRef.current.previous();
-                if (suggestion) {
-                    e.preventDefault();
-                    setNextEditActiveIndex(nextEditSuggestions.findIndex((x) => x.id === suggestion.id));
-                    void onGoToFileRef.current?.(suggestion.filePath, suggestion.line, 1);
-                }
-                return;
-            }
             // Phase B: Escape to close inline edit
             if (e.key === 'Escape' && inlineEditVisible) {
                 handleInlineEditReject();
@@ -5533,7 +5446,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
 
         window.addEventListener('keydown', handleGlobalKeyDown);
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, [isActive, activeFile, openFiles, rootPath, handleSaveActiveFile, inlineEditVisible, editorSelectionText, handleInlineEditOpen, handleInlineEditReject, nextEditSuggestions, activeProfile, openSettingsTab]);
+    }, [isActive, activeFile, openFiles, rootPath, handleSaveActiveFile, inlineEditVisible, editorSelectionText, handleInlineEditOpen, handleInlineEditReject, activeProfile, openSettingsTab]);
 
     // Load children when folder is expanded
     const loadChildren = async (node: FileNode): Promise<FileNode[]> => {
@@ -10318,41 +10231,6 @@ USER REQUEST: ${originalMessage}`,
                             </div>
                         )}
                     </div>
-
-                    {/* Phase B: Next-Edit Suggestions Panel */}
-                    {showNextEditPanel && nextEditSuggestions.length > 0 && (
-                        <NextEditPanel
-                            suggestions={nextEditSuggestions}
-                            activeIndex={nextEditActiveIndex}
-                            onSelect={(suggestion) => {
-                                const idx = nextEditSuggestions.findIndex((s) => s.id === suggestion.id);
-                                setNextEditActiveIndex(idx);
-                                void handleOpenSearchMatch(suggestion.filePath, suggestion.line, 1);
-                            }}
-                            onDismiss={() => {
-                                setShowNextEditPanel(false);
-                                setNextEditSuggestions([]);
-                                setNextEditActiveIndex(-1);
-                                nextEditNavRef.current.clear();
-                            }}
-                            onProposeEdit={async (suggestion) => {
-                                const idx = nextEditSuggestions.findIndex((s) => s.id === suggestion.id);
-                                setNextEditActiveIndex(idx);
-                                await handleOpenSearchMatch(suggestion.filePath, suggestion.line, 1);
-                                setTimeout(() => {
-                                    const editor = editorRef.current;
-                                    if (!editor) return;
-                                    const model = editor.getModel();
-                                    if (model) {
-                                        const clampedLine = Math.min(Math.max(1, suggestion.line), model.getLineCount());
-                                        const maxCol = model.getLineMaxColumn(clampedLine);
-                                        editor.setSelection(new monaco.Range(clampedLine, 1, clampedLine, maxCol));
-                                    }
-                                    handleInlineEditOpen(suggestion.reason, { allowEmptySelection: true });
-                                }, 90);
-                            }}
-                        />
-                    )}
 
                     {/* Collapsible Terminal Panel with height transition */}
                     <div
