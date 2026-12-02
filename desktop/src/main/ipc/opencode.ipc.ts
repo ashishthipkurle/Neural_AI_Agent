@@ -18,11 +18,16 @@ import {
     buildShilpi2GroundedSummary,
     compactDiagnosticsForPrompt,
     detectReasoningLoop,
+    extractTerminalEventFromToolPart,
     getTightTpmOpencodeOverrides,
     isOpencodeCompactionText,
     isOpencodeOverflowOrRateError,
+    isRunProjectInstruction,
     isTightTpmProvider,
+    mapOpencodeTodosToTasks,
+    resolveProjectLaunchCommand,
     resolveShilpi2SessionKey,
+    type Shilpi2RanCommandRecord,
     type ShilpiTaskStep,
 } from './opencodeHelpers'
 
@@ -1204,7 +1209,35 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
         let loopAbortReason: string | null = null
         let emittedInitialTasks = false
         let modelControlsTodos = false
+        let modelTodoSteps: ShilpiTaskStep[] = []
+        let lastEmittedTodosJson = ''
+        let lastEmittedCompletedTodos = 0
+        let bashApprovedInTurn = Boolean(runState.sessionAllowAllBash)
+        const ranCommands: Shilpi2RanCommandRecord[] = []
+        const emittedTerminalCallIds = new Set<string>()
         let defaultTasks: ShilpiTaskStep[] = buildShilpi2DefaultTasks(payload.instruction, payload.activeFile)
+
+        const emitModelTodoUpdate = (rawTodos: unknown) => {
+            const mappedTodos = mapOpencodeTodosToTasks(rawTodos)
+            if (mappedTodos.length === 0) return
+            const serialized = JSON.stringify(mappedTodos)
+            if (serialized === lastEmittedTodosJson) return
+            lastEmittedTodosJson = serialized
+            modelControlsTodos = true
+            emittedInitialTasks = true
+            modelTodoSteps = mappedTodos
+            const completedTodos = mappedTodos.filter((td) => td.status === 'completed')
+            const shouldAttachNote = completedTodos.length > lastEmittedCompletedTodos
+            lastEmittedCompletedTodos = completedTodos.length
+            emitEvent({
+                runId,
+                type: 'task_update',
+                tasks: mappedTodos,
+                ...(shouldAttachNote && completedTodos.length > 0
+                    ? { note: `Completed: ${completedTodos[completedTodos.length - 1].title}` }
+                    : {}),
+            })
+        }
         try {
             emitEvent({ runId, type: 'status', phase: 'initializing', text: 'Working' })
             const { client: makeClient } = await ensureOpencodeServer(extraOllama, payload.workspaceRoot, modelRef)
@@ -1375,7 +1408,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                             decision: 'allow',
                             detail: policyEval.reason,
                         })
-                        emitEvent({ runId, type: 'terminal_cmd', command: cmd })
+                        bashApprovedInTurn = true
                         await client.permission.reply({ requestID, directory, reply: 'always' }).catch(() => undefined)
                         return
                     }
@@ -1405,10 +1438,10 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                     })
                     if (decision === 'auto_approve') {
                         runState.sessionAllowAllBash = true
-                        emitEvent({ runId, type: 'terminal_cmd', command: cmd })
+                        bashApprovedInTurn = true
                         await client.permission.reply({ requestID, directory, reply: 'always' }).catch(() => undefined)
                     } else if (decision === 'approved') {
-                        emitEvent({ runId, type: 'terminal_cmd', command: cmd })
+                        bashApprovedInTurn = true
                         await client.permission.reply({ requestID, directory, reply: 'once' }).catch(() => undefined)
                     } else {
                         await client.permission.reply({ requestID, directory, reply: 'reject' }).catch(() => undefined)
@@ -1545,7 +1578,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             snapshotFileIfMissing(preTurnSnapshots, abs)
                                             touchedFiles.add(path.resolve(abs))
                                         }
-                                        if (!modelControlsTodos && lowerTool !== 'todowrite') {
+                                        // Only fall back to heuristic tasks if an edit or command actually begins without model todowrite
+                                        if (!modelControlsTodos && lowerTool !== 'todowrite' && (isEditTool || isVerifyTool)) {
                                             if (!emittedInitialTasks) {
                                                 emittedInitialTasks = true
                                                 emitEvent({ runId, type: 'task_update', tasks: defaultTasks })
@@ -1571,7 +1605,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                                         runId,
                                                         type: 'task_update',
                                                         tasks: defaultTasks,
-                                                        note: 'Code updated; verifying changes.',
+                                                        note: 'Executing command in terminal.',
                                                     })
                                                 }
                                             }
@@ -1590,30 +1624,37 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             label: formatToolLabel(part.tool, input),
                                             target: candPath,
                                         })
-                                        if (lowerTool === 'todowrite' && Array.isArray(input?.todos)) {
-                                            modelControlsTodos = true
-                                            emittedInitialTasks = true
-                                            const mappedTodos = input.todos.map((td: any, idx: number) => ({
-                                                id: String(td?.id || idx + 1),
-                                                title: String(td?.content || td?.title || 'Task'),
-                                                status:
-                                                    td?.status === 'completed'
-                                                        ? 'completed'
-                                                        : td?.status === 'in_progress'
-                                                            ? 'in_progress'
-                                                            : 'pending',
-                                            }))
-                                            const completedTodos = mappedTodos.filter((td: any) => td.status === 'completed')
-                                            emitEvent({
-                                                runId,
-                                                type: 'task_update',
-                                                tasks: mappedTodos,
-                                                ...(completedTodos.length > 0
-                                                    ? { note: `Completed: ${completedTodos[completedTodos.length - 1].title}` }
-                                                    : {}),
-                                            })
+                                        if (lowerTool === 'todowrite') {
+                                            emitModelTodoUpdate(input?.todos ?? (part.state as any).metadata?.todos)
                                         }
                                     } else if (status === 'completed') {
+                                        if (lowerTool === 'todowrite') {
+                                            emitModelTodoUpdate(input?.todos ?? (part.state as any).metadata?.todos)
+                                        }
+                                        const termEv = extractTerminalEventFromToolPart(
+                                            part.tool,
+                                            status,
+                                            input,
+                                            part.state as any,
+                                            directory
+                                        )
+                                        if (termEv && !emittedTerminalCallIds.has(callId)) {
+                                            emittedTerminalCallIds.add(callId)
+                                            bashApprovedInTurn = true
+                                            ranCommands.push({
+                                                command: termEv.command,
+                                                output: termEv.output,
+                                                exitCode: termEv.exit_code,
+                                            })
+                                            emitEvent({
+                                                runId,
+                                                type: 'terminal_cmd',
+                                                command: termEv.command,
+                                                cwd: termEv.cwd,
+                                                output: termEv.output,
+                                                exit_code: termEv.exit_code,
+                                            })
+                                        }
                                         const isEditTool = ['edit', 'write', 'apply_patch', 'multiedit', 'patch'].includes(lowerTool)
                                         let liveAdded: number | undefined
                                         let liveRemoved: number | undefined
@@ -1657,11 +1698,37 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                             label: formatToolLabel(part.tool, input),
                                             target: candPath,
                                             status: 'done',
-                                            detail: (part.state as any).title || formatToolLabel(part.tool, input),
+                                            detail: termEv
+                                                ? `exit=${termEv.exit_code}${termEv.output ? `\n${termEv.output.slice(0, 600)}` : ''}`
+                                                : ((part.state as any).title || formatToolLabel(part.tool, input)),
                                             ...(typeof liveAdded === 'number' ? { added: liveAdded } : {}),
                                             ...(typeof liveRemoved === 'number' ? { removed: liveRemoved } : {}),
                                         })
                                     } else if (status === 'error') {
+                                        const termEv = extractTerminalEventFromToolPart(
+                                            part.tool,
+                                            status,
+                                            input,
+                                            part.state as any,
+                                            directory
+                                        )
+                                        if (termEv && !emittedTerminalCallIds.has(callId)) {
+                                            emittedTerminalCallIds.add(callId)
+                                            bashApprovedInTurn = true
+                                            ranCommands.push({
+                                                command: termEv.command,
+                                                output: termEv.output,
+                                                exitCode: termEv.exit_code,
+                                            })
+                                            emitEvent({
+                                                runId,
+                                                type: 'terminal_cmd',
+                                                command: termEv.command,
+                                                cwd: termEv.cwd,
+                                                output: termEv.output,
+                                                exit_code: termEv.exit_code,
+                                            })
+                                        }
                                         void getHooksManager().runEvent({
                                             event: 'OnError',
                                             tool: part.tool,
@@ -1683,6 +1750,8 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                                     }
                                 }
                             }
+                        } else if (ev.type === 'todo.updated') {
+                            emitModelTodoUpdate((ev as any).properties?.todos)
                         } else if (ev.type === 'permission.asked') {
                             const props = ev.properties
                             void handlePermission(props.id, props.permission, props.patterns, props.metadata, false)
@@ -1817,9 +1886,14 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             }
 
             const baseSystem = isTightTpm
-                ? 'Fix root causes cleanly (never put unescaped backticks ` or ${...} inside JS template literal <script> blocks) and explain why, how fixed, and checks concisely.'
-                : 'You are Shilpi 2 integrated inside Sutra Code IDE. ' +
-                  'Follow all coding standards strictly, use complete provided file contents directly instead of redundant reads, and verify syntax cleanly (avoid unescaped backticks ` or ${...} inside JS template literal <script> blocks). ' +
+                ? 'You are Shilpi 2 inside Sutra Code IDE with full bash/terminal and file tools. ' +
+                  'For multi-step tasks, call todowrite early with 2-5 short, specific steps tailored to this request (never generic filler) and update each step in_progress -> completed as you work. ' +
+                  'When asked to run/start/execute code or a project: inspect first, run/verify in bash (stop any temporary test child server before finishing so the port stays free), only edit files if an actual blocker prevents running, and report real output. ' +
+                  'When fixing bugs, avoid unescaped backticks ` or ${...} inside JS template literal <script> blocks and explain why, how fixed, and checks concisely.'
+                : 'You are Shilpi 2 integrated inside Sutra Code IDE with full bash/terminal and file tools. ' +
+                  'For multi-step tasks, call todowrite early with 2-5 short, specific, actionable steps tailored directly to the user request (never generic boilerplate) and update step statuses live as you complete them. ' +
+                  'When asked to run, start, launch, or test a project/file: check the entry file/config first, run and verify it via bash (do not make unrequested rewrites if it already runs, and stop any temporary background test process started inside bash before finishing so the port stays free). ' +
+                  'Follow coding standards strictly, use complete provided file contents directly instead of redundant reads, and verify syntax cleanly (avoid unescaped backticks ` or ${...} inside JS template literal <script> blocks). ' +
                   'When solving bugs or making edits, always explain concisely in your final reply: (1) why the issue was happening, (2) how you fixed or implemented it, and (3) what checks passed.'
             const fullSystemPrompt =
                 contextLines.length > 0 ? `${baseSystem}\n\n${contextLines.join('\n\n')}` : baseSystem
@@ -1905,7 +1979,12 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 if (shouldFallback) {
                     return { ok: false, fallbackToClassic: true, error: errStr }
                 }
-                if (!modelControlsTodos && emittedInitialTasks) {
+                if (modelControlsTodos && modelTodoSteps.length > 0) {
+                    const failedTodos = modelTodoSteps.map((td) =>
+                        td.status === 'in_progress' ? { ...td, status: 'failed' as const } : td
+                    )
+                    emitEvent({ runId, type: 'task_update', tasks: failedTodos })
+                } else if (emittedInitialTasks) {
                     emitEvent({ runId, type: 'task_update', tasks: advanceShilpi2Tasks(defaultTasks, 'failed') })
                 }
                 const errCode = /more system memory|insufficient memory/i.test(errStr)
@@ -2008,7 +2087,61 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             const rawResponseText =
                 finalTextChunks.join('\n').trim() ||
                 Array.from(textPartsById.values()).map((v) => v.text).join('\n').trim()
-            const responseText = buildShilpi2GroundedSummary(
+            const isRunIntent = isRunProjectInstruction(payload.instruction)
+            const hasUnacceptedEdits = Boolean(payload.askBeforeEditing && changedFileRecords.length > 0)
+            let launchedInTerminalCmd: string | null = null
+            const candidateLaunchCmd = resolveProjectLaunchCommand({
+                instruction: payload.instruction,
+                directory,
+                activeFile: payload.activeFile,
+                ranCommands,
+                hasUnacceptedEdits,
+            })
+            if (candidateLaunchCmd && workspaceRoot) {
+                const secMgr = getSecurityManager()
+                const policyEval = secMgr.evaluateTerminalCommand(candidateLaunchCmd, workspaceRoot)
+                let launchPermitted = false
+                if (policyEval.decision === 'allow' || (policyEval.decision !== 'deny' && (runState.sessionAllowAllBash || bashApprovedInTurn))) {
+                    launchPermitted = true
+                } else if (policyEval.decision === 'ask' && !runState.cancelled) {
+                    const reqId = `launch_${runId}`
+                    const decision = await new Promise<'approved' | 'denied' | 'auto_approve'>((resolve) => {
+                        pendingPermissions.set(reqId, {
+                            requestID: reqId,
+                            sessionID: sessionID || runId,
+                            directory,
+                            isV2: false,
+                            resolveDecision: resolve,
+                        })
+                        emitEvent({
+                            runId,
+                            type: 'command_approval',
+                            approval_id: reqId,
+                            command: candidateLaunchCmd,
+                            cwd: directory,
+                            reason: 'Run project command in the integrated IDE terminal.',
+                        })
+                    })
+                    if (decision === 'auto_approve') {
+                        runState.sessionAllowAllBash = true
+                        launchPermitted = true
+                    } else if (decision === 'approved') {
+                        launchPermitted = true
+                    }
+                }
+                if (launchPermitted) {
+                    launchedInTerminalCmd = candidateLaunchCmd
+                    emitEvent({
+                        runId,
+                        type: 'terminal_cmd',
+                        command: candidateLaunchCmd,
+                        cwd: workspaceRoot,
+                        execute_in_pty: true,
+                    })
+                }
+            }
+
+            let responseText = buildShilpi2GroundedSummary(
                 rawResponseText,
                 changedFileRecords.map((f) => ({
                     name: f.name,
@@ -2018,10 +2151,23 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 })),
                 Boolean(payload.askBeforeEditing)
             )
+            if (launchedInTerminalCmd) {
+                responseText = `${responseText}\n\nStarted \`${launchedInTerminalCmd}\` in the integrated **Terminal** below.`
+            } else if (isRunIntent && hasUnacceptedEdits) {
+                responseText = `${responseText}\n\n> **Review mode:** Updated code is staged for review and not saved to disk yet. Click **Accept all** below to save your changes (or switch **Review** to **Auto** so edits apply and run automatically).`
+            }
 
-            const shouldEmitFinalTasks = !modelControlsTodos && (emittedInitialTasks || changedFileRecords.length > 0)
-            if (shouldEmitFinalTasks) {
-                defaultTasks = advanceShilpi2Tasks(defaultTasks, 'completed')
+            const finalTasksToEmit = modelControlsTodos && modelTodoSteps.length > 0
+                ? modelTodoSteps.map((td) =>
+                    td.status === 'pending' || td.status === 'in_progress'
+                        ? { ...td, status: 'completed' as const }
+                        : td
+                )
+                : (!modelControlsTodos && (emittedInitialTasks || changedFileRecords.length > 0))
+                  ? advanceShilpi2Tasks(defaultTasks, 'completed')
+                  : null
+            if (!modelControlsTodos && finalTasksToEmit) {
+                defaultTasks = finalTasksToEmit
             }
 
             void getHooksManager().runEvent({
@@ -2036,7 +2182,7 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
                 runId,
                 type: 'final',
                 summary: responseText,
-                ...(shouldEmitFinalTasks ? { tasks: defaultTasks } : {}),
+                ...(finalTasksToEmit ? { tasks: finalTasksToEmit } : {}),
                 files_changed: changedFileRecords,
                 total_added: changedFileRecords.reduce((a, b) => a + b.added, 0),
                 total_removed: changedFileRecords.reduce((a, b) => a + b.removed, 0),
@@ -2059,7 +2205,12 @@ export function registerOpencodeHandlers(ipcMain: IpcMain, mainWindow: BrowserWi
             if (loopAbortReason && payload.autoFallback) {
                 return { ok: false, fallbackToClassic: true, error: message }
             }
-            if (!modelControlsTodos && emittedInitialTasks) {
+            if (modelControlsTodos && modelTodoSteps.length > 0) {
+                const failedTodos = modelTodoSteps.map((td) =>
+                    td.status === 'in_progress' ? { ...td, status: 'failed' as const } : td
+                )
+                emitEvent({ runId, type: 'task_update', tasks: failedTodos })
+            } else if (emittedInitialTasks) {
                 emitEvent({ runId, type: 'task_update', tasks: advanceShilpi2Tasks(defaultTasks, 'failed') })
             }
             void getHooksManager().runEvent({

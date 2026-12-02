@@ -572,6 +572,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const [newPromptDesc, setNewPromptDesc] = useState('')
     const [newPromptTemplate, setNewPromptTemplate] = useState('')
     const timelineEndRef = useRef<HTMLDivElement>(null)
+    const panelAsideRef = useRef<HTMLElement>(null)
+    const [panelWidth, setPanelWidth] = useState<number>(380)
+
+    useEffect(() => {
+        const el = panelAsideRef.current
+        if (!el || typeof ResizeObserver === 'undefined') return
+        const updateWidth = () => {
+            const w = Math.round(el.getBoundingClientRect().width)
+            if (w > 0) setPanelWidth(w)
+        }
+        updateWidth()
+        const ro = new ResizeObserver((entries) => {
+            const w = Math.round(entries[0]?.contentRect?.width || el.getBoundingClientRect().width || 0)
+            if (w > 0) setPanelWidth(w)
+        })
+        ro.observe(el)
+        return () => ro.disconnect()
+    }, [])
+
+    const isCompactPanel = panelWidth > 0 && panelWidth < 375
+    const isUltraNarrowPanel = panelWidth > 0 && panelWidth < 305
 
     const checkpoints = React.useMemo(() => buildCheckpoints(timeline), [timeline])
     const checkpointByTurnId = React.useMemo(() => {
@@ -1218,6 +1239,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
     return (
         <aside
+            ref={panelAsideRef}
             aria-label="Code Agent panel"
             data-shilpi-dropzone="true"
             onDragOver={(e) => {
@@ -1240,47 +1262,58 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             className="w-full h-full bg-[#fafbfe] dark:bg-[#141320] flex flex-col justify-between shrink-0 overflow-hidden"
         >
             {/* 1. Minimalist Header */}
-            <div className="h-11 px-3 border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-1.5 shrink-0">
-                <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="w-6 h-6 rounded-lg bg-[#5b46e8]/[0.11] dark:bg-[#7c5cff]/20 text-[#5b46e8] dark:text-[#9a82ff] flex items-center justify-center shrink-0">
-                        <Sparkles size={13} />
+            <div className={`relative h-11 ${isUltraNarrowPanel ? 'px-2' : 'px-3'} border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-1 shrink-0 min-w-0`}>
+                <div className="flex items-center gap-1.5 shrink-0 min-w-0">
+                    <span className={`${isUltraNarrowPanel ? 'w-5 h-5' : 'w-6 h-6'} rounded-lg bg-[#5b46e8]/[0.11] dark:bg-[#7c5cff]/20 text-[#5b46e8] dark:text-[#9a82ff] flex items-center justify-center shrink-0`}>
+                        <Sparkles size={isUltraNarrowPanel ? 11 : 13} />
                     </span>
-                    <span className="text-[12.5px] font-semibold text-[var(--ink)] dark:text-white tracking-tight shrink-0">
+                    <span className={`${isUltraNarrowPanel ? 'text-[12px]' : 'text-[12.5px]'} font-semibold text-[var(--ink)] dark:text-white tracking-tight shrink-0`}>
                         Shilpi
                     </span>
                     {isBusy ? (
-                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-[#5b46e8]/[0.10] text-[#5b46e8] dark:text-[#a792ff] flex items-center gap-1 shrink-0 whitespace-nowrap">
+                        <span
+                            title="Working"
+                            className={`${isUltraNarrowPanel ? 'px-1 py-0.5 text-[9.5px]' : 'px-1.5 py-0.5 text-[10px]'} rounded-full font-medium bg-[#5b46e8]/[0.10] text-[#5b46e8] dark:text-[#a792ff] flex items-center gap-1 shrink-0 whitespace-nowrap`}
+                        >
                             <span className="w-1.5 h-1.5 rounded-full bg-[#5b46e8] dark:bg-[#9a82ff] animate-pulse" />
-                            Working
+                            <span>Working</span>
                         </span>
                     ) : status === 'error' ? (
-                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center gap-1 shrink-0 whitespace-nowrap">
+                        <span
+                            title="Issue"
+                            className={`${isUltraNarrowPanel ? 'px-1 py-0.5 text-[9.5px]' : 'px-1.5 py-0.5 text-[10px]'} rounded-full font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center gap-1 shrink-0 whitespace-nowrap`}
+                        >
                             <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
-                            Issue
+                            <span>Issue</span>
                         </span>
                     ) : (
-                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 flex items-center gap-1 shrink-0 whitespace-nowrap">
+                        <span
+                            title="Ready"
+                            className={`${isUltraNarrowPanel ? 'px-1 py-0.5 text-[9.5px]' : 'px-1.5 py-0.5 text-[10px]'} rounded-full font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 flex items-center gap-1 shrink-0 whitespace-nowrap`}
+                        >
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                            Ready
+                            <span>Ready</span>
                         </span>
                     )}
                 </div>
 
-                <div className="flex items-center justify-end gap-0.5 min-w-0 flex-1">
+                <div className="flex items-center justify-end gap-0.5 min-w-0 flex-1 overflow-hidden">
                     {sessions && sessions.length > 0 && (
-                        <div className="relative min-w-0" ref={sessionDropdownRef}>
+                        <div className={isCompactPanel ? 'static min-w-0 shrink-0' : 'relative min-w-0'} ref={sessionDropdownRef}>
                             <button
                                 onClick={() => setShowSessionDropdown((prev) => !prev)}
-                                className="flex items-center gap-1 px-1.5 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.04] dark:hover:bg-white/[0.07] transition-colors max-w-[82px]"
+                                className={`flex items-center gap-1 ${isCompactPanel ? 'px-1 py-1' : 'px-1.5 py-1 max-w-[82px]'} rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.04] dark:hover:bg-white/[0.07] transition-colors`}
                                 title={activeSession?.title ? `Switch chat (${activeSession.title})` : 'Switch chat'}
                             >
                                 <MessageSquare size={11} className="text-[var(--ink-3)] shrink-0" />
-                                <span className="truncate">{activeSession?.title || 'Chat 1'}</span>
+                                {!isCompactPanel && (
+                                    <span className="truncate">{activeSession?.title || 'Chat 1'}</span>
+                                )}
                                 <ChevronDown size={10} className="text-[var(--ink-3)] shrink-0" />
                             </button>
 
                             {showSessionDropdown && (
-                                <div className="absolute right-0 top-full mt-1.5 w-64 rounded-xl bg-white dark:bg-[#1e2030] shadow-xl border border-black/[0.09] dark:border-white/10 p-1.5 z-50 text-xs">
+                                <div className={`absolute ${isCompactPanel ? 'left-2 right-2 top-full mt-1' : 'right-0 top-full mt-1.5 w-64'} rounded-xl bg-white dark:bg-[#1e2030] shadow-xl border border-black/[0.09] dark:border-white/10 p-1.5 z-50 text-xs`}>
                                     <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[var(--ink-3)] uppercase border-b border-black/[0.06] dark:border-white/10 flex items-center justify-between">
                                         <span>Chats ({sessions.length})</span>
                                         <button
@@ -1379,14 +1412,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             type="button"
                             onClick={onToggleBrowser}
                             title="Toggle Embedded Browser Subagent Pane"
-                            className={`px-1.5 py-1 rounded-lg text-[10.5px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
+                            className={`${isUltraNarrowPanel ? 'p-1' : 'px-1.5 py-1'} rounded-lg text-[10.5px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
                                 isBrowserOpen
                                     ? 'bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff]'
                                     : 'text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07]'
                             }`}
                         >
                             <Globe size={11} className={browserAgentActive ? 'text-amber-500 animate-pulse' : 'text-[#5b46e8] dark:text-[#a792ff]'} />
-                            <span>Browser</span>
+                            {!isCompactPanel && <span>Browser</span>}
                         </button>
                     )}
 
@@ -1394,14 +1427,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         <button
                             type="button"
                             onClick={onOpenManager}
-                            title="Open Multi-Agent Manager & Parallel Git Worktrees"
-                            className="px-1.5 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-1 shrink-0 transition-colors"
+                            title={managedAgentCount > 0 ? `Multi-Agent Manager (${managedAgentCount} active)` : 'Open Multi-Agent Manager & Parallel Git Worktrees'}
+                            className={`${isUltraNarrowPanel ? 'p-1' : 'px-1.5 py-1'} rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-0.5 shrink-0 transition-colors`}
                         >
                             <Users size={11} className={managedAgentNeedsApproval ? 'text-amber-500 animate-pulse' : 'text-[#5b46e8] dark:text-[#a792ff]'} />
-                            <span>Agents</span>
+                            {!isCompactPanel && <span>Agents</span>}
                             {managedAgentCount > 0 && (
                                 <span
-                                    className={`px-1 rounded text-[9.5px] font-mono ${
+                                    className={`px-1 rounded text-[9px] font-mono ${
                                         managedAgentNeedsApproval
                                             ? 'bg-amber-500 text-white'
                                             : 'bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff]'
@@ -1417,13 +1450,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         <button
                             type="button"
                             onClick={() => onOpenArtifacts()}
-                            title="View Artifacts, Plans, Walkthroughs & Inline Review History"
-                            className="px-1.5 py-1 rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-1 shrink-0 transition-colors"
+                            title={`View Artifacts, Plans & Inline Review History (${artifacts.length})`}
+                            className={`${isUltraNarrowPanel ? 'p-1' : 'px-1.5 py-1'} rounded-lg text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] flex items-center gap-0.5 shrink-0 transition-colors`}
                         >
                             <History size={11} className="text-[#5b46e8] dark:text-[#a792ff]" />
-                            <span>Artifacts</span>
+                            {!isCompactPanel && <span>Artifacts</span>}
                             {artifacts.length > 0 && (
-                                <span className="px-1 rounded bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff] text-[9.5px] font-mono">
+                                <span className="px-1 rounded bg-[#5b46e8]/15 text-[#5b46e8] dark:text-[#a792ff] text-[9px] font-mono">
                                     {artifacts.length}
                                 </span>
                             )}
@@ -1435,20 +1468,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         title="New Chat"
                         className="p-1 rounded-lg text-[var(--ink-2)] dark:text-slate-300 hover:text-[var(--ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.07] shrink-0 transition-colors"
                     >
-                        <Plus size={14} />
+                        <Plus size={13} />
                     </button>
                 </div>
             </div>
 
             {/* 2. Compact Minimalist Context & Mode Strip */}
-            <div className="px-3.5 py-1.5 border-b border-black/[0.05] dark:border-white/[0.07] bg-black/[0.012] dark:bg-white/[0.015] flex flex-col gap-1.5 shrink-0">
-                <div className="flex items-center justify-between gap-1 min-w-0">
-                    <div className="min-w-0 flex-1 flex items-center">
+            <div className={`relative ${isUltraNarrowPanel ? 'px-2.5' : 'px-3.5'} py-1.5 border-b border-black/[0.05] dark:border-white/[0.07] bg-black/[0.012] dark:bg-white/[0.015] flex flex-col gap-1.5 shrink-0`}>
+                <div className="flex items-center justify-between gap-1 min-w-0 flex-wrap gap-y-1">
+                    <div className="min-w-0 flex-1 flex items-center overflow-hidden">
                         {currentFilePath ? (
                             <button
                                 type="button"
                                 onClick={() => onOpenFile?.(currentFilePath)}
-                                className="px-2 py-0.5 rounded-lg bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] text-[var(--ink-2)] dark:text-slate-300 text-[10.5px] font-mono flex items-center gap-1 min-w-0 max-w-[155px] transition-colors"
+                                className="px-2 py-0.5 rounded-lg bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] text-[var(--ink-2)] dark:text-slate-300 text-[10.5px] font-mono flex items-center gap-1 min-w-0 max-w-full overflow-hidden transition-colors"
                                 title={currentFilePath}
                             >
                                 <FileText size={10} className="text-[#5b46e8] shrink-0" />
@@ -1462,7 +1495,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     </div>
 
                     {onChangeAgentEngine && (
-                        <div ref={engineDropdownRef} className="relative shrink-0">
+                        <div ref={engineDropdownRef} className={isCompactPanel ? 'static shrink-0' : 'relative shrink-0'}>
                             {(() => {
                                 const isAcp = agentEngine.startsWith('acp:')
                                 const enabledAcp = (acpAgents || []).filter((a) => a.enabled)
@@ -1498,12 +1531,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                             ) : (
                                                 <Cpu size={10} className="shrink-0" />
                                             )}
-                                            <span className="max-w-[92px] truncate">{label}</span>
+                                            <span className={`${isUltraNarrowPanel ? 'max-w-[66px]' : 'max-w-[92px]'} truncate`}>{label}</span>
                                             <ChevronDown size={9} className="shrink-0 opacity-70" />
                                         </button>
 
                                         {showEngineDropdown && (
-                                            <div className="absolute right-0 top-[calc(100%+4px)] w-56 rounded-xl border border-black/[0.10] dark:border-white/[0.12] bg-white dark:bg-[#191b27] shadow-xl z-50 py-1 text-[11px]">
+                                            <div className={`absolute ${isCompactPanel ? 'left-2 right-2 top-[calc(100%+4px)]' : 'right-0 top-[calc(100%+4px)] w-56'} rounded-xl border border-black/[0.10] dark:border-white/[0.12] bg-white dark:bg-[#191b27] shadow-xl z-50 py-1 text-[11px]`}>
                                                 <div className="px-2.5 py-1 text-[9.5px] font-semibold uppercase tracking-wider text-[var(--ink-3)]">
                                                     Built-in Engines
                                                 </div>
@@ -1615,7 +1648,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                         <button
                             type="button"
                             onClick={() => onTogglePlanningMode(planningMode === 'plan' ? 'fast' : 'plan')}
-                            className={`px-2 py-0.5 rounded-lg text-[10.5px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
+                            className={`${isUltraNarrowPanel ? 'px-1.5' : 'px-2'} py-0.5 rounded-lg text-[10.5px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
                                 planningMode === 'plan'
                                     ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
                                     : 'bg-black/[0.03] dark:bg-white/[0.05] text-[var(--ink-3)] dark:text-slate-400 hover:text-[var(--ink)]'
@@ -1634,7 +1667,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     <button
                         type="button"
                         onClick={() => onToggleAskBeforeEditing(!askBeforeEditing)}
-                        className={`px-2 py-0.5 rounded-lg text-[10.5px] font-medium shrink-0 transition-colors ${
+                        className={`${isUltraNarrowPanel ? 'px-1.5' : 'px-2'} py-0.5 rounded-lg text-[10.5px] font-medium shrink-0 transition-colors ${
                             askBeforeEditing
                                 ? 'bg-[#5b46e8]/12 text-[#5b46e8] dark:text-[#a792ff]'
                                 : 'bg-black/[0.03] dark:bg-white/[0.05] text-[var(--ink-3)] dark:text-slate-400 hover:text-[var(--ink)]'
@@ -1797,7 +1830,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                     : ''
                                             }`}
                                         >
-                                            <div className="flex items-center gap-1.5 min-w-0">
+                                            <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
                                                 {toolIcon(tool, entry.isWorking !== false)}
                                                 <span className="text-[var(--ink-3)] dark:text-slate-400 shrink-0">
                                                     {tool.label}
@@ -2447,12 +2480,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                     return (
                                         <div
                                             key={p.filePath}
-                                            className="group px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] hover:bg-black/[0.025] dark:hover:bg-white/[0.04]"
+                                            className={`group ${isCompactPanel ? 'px-2' : 'px-2.5'} py-1.5 flex items-center justify-between gap-1.5 text-[11px] hover:bg-black/[0.025] dark:hover:bg-white/[0.04] min-w-0`}
                                         >
                                             <button
                                                 type="button"
                                                 onClick={() => (onReviewChanges ? onReviewChanges(p.filePath) : onOpenFile?.(p.filePath))}
-                                                className="flex items-center gap-1.5 min-w-0 text-left flex-1"
+                                                className="flex items-center gap-1.5 min-w-0 text-left flex-1 overflow-hidden"
                                                 title={p.filePath}
                                             >
                                                 <span
@@ -2470,12 +2503,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                 <span className="font-mono text-rose-600 dark:text-rose-400 text-[10px] shrink-0">
                                                     -{stats.removed}
                                                 </span>
-                                                <span className="font-mono font-medium text-[var(--ink)] dark:text-slate-100 shrink-0">
+                                                <span className={`font-mono font-medium text-[var(--ink)] dark:text-slate-100 truncate min-w-0 ${isCompactPanel ? '' : 'shrink-0'}`}>
                                                     {name}
                                                 </span>
-                                                <span className="font-mono text-[10px] text-[var(--ink-3)] dark:text-slate-500 truncate">
-                                                    {compactPath}
-                                                </span>
+                                                {!isCompactPanel && (
+                                                    <span className="font-mono text-[10px] text-[var(--ink-3)] dark:text-slate-500 truncate min-w-0">
+                                                        {compactPath}
+                                                    </span>
+                                                )}
                                             </button>
 
                                             <div className="flex items-center gap-0.5 shrink-0">
@@ -2516,32 +2551,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             </div>
                         )}
 
-                        <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 bg-black/[0.02] dark:bg-white/[0.03]">
+                        <div className={`${isCompactPanel ? 'px-2' : 'px-2.5'} py-1.5 flex items-center justify-between gap-1.5 flex-wrap bg-black/[0.02] dark:bg-white/[0.03]`}>
                             <button
                                 type="button"
                                 onClick={() => setChangesTrayOpen((p) => !p)}
-                                className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink)] dark:text-white min-w-0"
+                                className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ink)] dark:text-white min-w-0"
                             >
                                 <FileText size={12} className="text-[#5b46e8] dark:text-[#9a82ff] shrink-0" />
                                 <span className="truncate">
-                                    {pendingPatches.length} File{pendingPatches.length === 1 ? '' : 's'} With Changes
+                                    {isCompactPanel
+                                        ? `${pendingPatches.length} File${pendingPatches.length === 1 ? '' : 's'}`
+                                        : `${pendingPatches.length} File${pendingPatches.length === 1 ? '' : 's'} With Changes`}
                                 </span>
-                                <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">+{trayTotals.added}</span>
-                                <span className="font-mono text-[10px] text-rose-600 dark:text-rose-400">-{trayTotals.removed}</span>
-                                {changesTrayOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+                                <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400 shrink-0">+{trayTotals.added}</span>
+                                <span className="font-mono text-[10px] text-rose-600 dark:text-rose-400 shrink-0">-{trayTotals.removed}</span>
+                                {changesTrayOpen ? <ChevronDown size={12} className="shrink-0" /> : <ChevronUp size={12} className="shrink-0" />}
                             </button>
-                            <div className="flex items-center gap-1.5 shrink-0">
+                            <div className="flex items-center gap-1 shrink-0 ml-auto">
                                 <button
                                     type="button"
                                     onClick={onUndoChanges}
-                                    className="px-2 py-1 rounded-md text-[10.5px] font-medium text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.06] dark:hover:bg-white/10 transition-colors"
+                                    className={`${isCompactPanel ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-1 text-[10.5px]'} rounded-md font-medium text-[var(--ink-2)] dark:text-slate-300 hover:bg-black/[0.06] dark:hover:bg-white/10 transition-colors`}
                                 >
                                     Reject all
                                 </button>
                                 <button
                                     type="button"
                                     onClick={onKeepChanges}
-                                    className="px-2.5 py-1 rounded-md bg-[#5b46e8] hover:bg-[#4c38d4] text-white text-[10.5px] font-semibold shadow-sm transition-colors"
+                                    className={`${isCompactPanel ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[10.5px]'} rounded-md bg-[#5b46e8] hover:bg-[#4c38d4] text-white font-semibold shadow-sm transition-colors`}
                                 >
                                     Accept all
                                 </button>
@@ -2687,7 +2724,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             <pre className="px-2.5 py-1.5 rounded-xl bg-[#151621] text-slate-100 text-[11px] font-mono overflow-x-auto border border-white/10">
                                 {pendingCommandApproval.command}
                             </pre>
-                            <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                            <div className="flex items-center justify-end gap-1.5 pt-0.5 flex-wrap">
                                 <button
                                     type="button"
                                     onClick={() => onCommandDecision(pendingCommandApproval.approvalId, 'reject')}
@@ -3157,7 +3194,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                                     className={activeModel.heavy ? 'text-amber-500 shrink-0' : 'text-emerald-500 shrink-0'}
                                                 />
                                             )}
-                                            <span className="font-semibold text-[var(--ink)] dark:text-white shrink-0">
+                                            <span className="font-semibold text-[var(--ink)] dark:text-white truncate min-w-0">
                                                 {activeMeta.displayName}
                                             </span>
                                             {activeTagLabel && (
@@ -3169,7 +3206,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                                         <ChevronDown size={10} className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[var(--ink-3)] pointer-events-none" />
 
                                         {showModelPicker && (
-                                            <div className="model-picker-popover absolute bottom-[calc(100%+8px)] left-[-44px] w-[310px] max-w-[calc(100vw-24px)] max-h-[420px] flex flex-col rounded-2xl border border-black/[0.1] dark:border-white/[0.12] bg-white/95 dark:bg-[#181a24]/95 shadow-2xl z-50 overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-150">
+                                            <div className={`model-picker-popover absolute bottom-[calc(100%+8px)] ${isCompactPanel ? 'left-[-54px] right-[-36px] w-auto' : 'left-[-44px] w-[310px] max-w-[calc(100vw-24px)]'} max-h-[420px] flex flex-col rounded-2xl border border-black/[0.1] dark:border-white/[0.12] bg-white/95 dark:bg-[#181a24]/95 shadow-2xl z-50 overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-150`}>
                                                 {/* Search + Cloud/Local Segmented Filter */}
                                                 <div className="p-2.5 pb-2 border-b border-black/[0.06] dark:border-white/[0.08] flex flex-col gap-2">
                                                     <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-black/[0.04] dark:bg-white/[0.06] border border-transparent focus-within:border-[#5b46e8]/45 transition-colors">

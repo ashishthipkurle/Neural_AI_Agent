@@ -256,6 +256,8 @@ export default function TerminalPanel({
     const [shellStatesByTab, setShellStatesByTab] = useState<Record<string, TerminalShellState>>({});
     const [showShellHistory, setShowShellHistory] = useState(false);
     const pendingAgentTermWritesByProjRef = useRef<Map<string, string[]>>(new Map());
+    const pendingPtyExecCommandsByProjRef = useRef<Map<string, string[]>>(new Map());
+    const aiPtyBusyTabsRef = useRef<Set<string>>(new Set());
     const allTabsRef = useRef<TerminalTab[]>(allTabs);
     allTabsRef.current = allTabs;
     const onOpenFileRef = useRef(onOpenFile);
@@ -899,13 +901,77 @@ export default function TerminalPanel({
         }
     }, [isOpen, activeView, projectKey, activeTabId, splitTabId, isMaximized]);
 
-    /* ================ SHILPI AGENT COMMAND OUTPUT BRIDGE ================ */
+    /* ================ SHILPI AGENT COMMAND OUTPUT & PTY EXECUTION BRIDGE ================ */
+    const sendCommandToPtyTab = useCallback(
+        (tabId: string, command: string, delayMs = 0) => {
+            const cleanCmd = String(command || "").trim();
+            if (!cleanCmd || !api?.terminal) return;
+            const tab = allTabsRef.current.find((t) => t.id === tabId);
+            if (tab && !tab.aiWritable) return;
+            aiPtyBusyTabsRef.current.add(tabId);
+            const runWrite = () => {
+                api.terminal.input({ id: tabId, data: `${cleanCmd}\r` });
+            };
+            if (delayMs > 0) {
+                window.setTimeout(runWrite, delayMs);
+            } else {
+                runWrite();
+            }
+        },
+        []
+    );
+
+    useEffect(() => {
+        if (!isOpen || !activeTabId) return;
+        const queued = pendingPtyExecCommandsByProjRef.current.get(projectKey);
+        if (!queued || queued.length === 0) return;
+        const tab = projectTabs.find((t) => t.id === activeTabId);
+        if (!tab || !tab.aiWritable) return;
+        const toRun = [...queued];
+        pendingPtyExecCommandsByProjRef.current.delete(projectKey);
+        toRun.forEach((cmd, idx) => {
+            sendCommandToPtyTab(activeTabId, cmd, 380 + idx * 200);
+        });
+    }, [isOpen, activeTabId, projectKey, projectTabs, sendCommandToPtyTab]);
+
     useEffect(() => {
         const onAgentRun = (ev: Event) => {
             const detail = (ev as CustomEvent)?.detail;
             if (!detail || !detail.command) return;
             const proj = activeProjectKeyRef.current;
             setActiveView("terminal");
+
+            if (detail.execute_in_pty || detail.executeInPty) {
+                const cmd = String(detail.command).trim();
+                if (!cmd) return;
+                const curProjTabs = allTabsRef.current.filter((t) => t.projectId === proj);
+                const targetId = activeTabId && curProjTabs.some((t) => t.id === activeTabId)
+                    ? activeTabId
+                    : curProjTabs[0]?.id;
+                const targetTab = curProjTabs.find((t) => t.id === targetId);
+                if (targetTab && !targetTab.aiWritable) return;
+
+                if (!targetId) {
+                    const arr = pendingPtyExecCommandsByProjRef.current.get(proj) || [];
+                    arr.push(cmd);
+                    pendingPtyExecCommandsByProjRef.current.set(proj, arr);
+                    return;
+                }
+
+                const shState = shellStatesByTab[targetId];
+                if (aiPtyBusyTabsRef.current.has(targetId)) {
+                    // Gracefully interrupt previous AI-started foreground process before restarting cleanly
+                    api.terminal.input({ id: targetId, data: "\x03" });
+                    sendCommandToPtyTab(targetId, cmd, 320);
+                } else if (shState?.phase === "executing") {
+                    const runTabId = createTab("powershell", "run", proj, detail.cwd || effectiveProjectCwd);
+                    sendCommandToPtyTab(runTabId, cmd, 420);
+                } else {
+                    sendCommandToPtyTab(targetId, cmd, termInstances.current.has(targetId) ? 0 : 350);
+                }
+                return;
+            }
+
             const cmdColor = themeRef.current ? "\x1b[36m" : "\x1b[35m";
             const cmdLine = `\r\n${cmdColor}[Shilpi]$ ${String(detail.command)}\x1b[0m\r\n`;
             const outStr = detail.output ? String(detail.output) : "";
@@ -938,7 +1004,7 @@ export default function TerminalPanel({
 
         window.addEventListener("shilpi:terminal-run", onAgentRun);
         return () => window.removeEventListener("shilpi:terminal-run", onAgentRun);
-    }, [activeTabId, scanTextForPorts]);
+    }, [activeTabId, scanTextForPorts, shellStatesByTab, createTab, effectiveProjectCwd, sendCommandToPtyTab, appendRecentTerminalText]);
 
     // Clean disposal on component unmount
     useEffect(() => {

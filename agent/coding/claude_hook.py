@@ -3062,6 +3062,7 @@ class ClaudeCodeHookEngine:
             tool_doc = (
                 "Available tools: `read_file`, `write_file`, `edit_file`, `patch_lines`, `list_dir`, "
                 "`grep_files`, `create_dir`, `run_command`, `todo_write`.\n"
+                "- For multi-step tasks, call `todo_write` early with 2-5 short, specific task items tailored to the user's exact request (never generic templates), mark the current item `in_progress`, and update statuses to `completed` as each step finishes.\n"
                 "- Prefer `edit_file` or `patch_lines` (1-based line range) for targeted changes to existing files, or `write_file` ONLY with COMPLETE file contents.\n"
                 "- Use `create_dir` / `write_file` with nested paths (e.g. `ui/styles.css`, `src/helpers.c`) whenever creating clean modular files/folders.\n"
                 "- When asked to run, compile, or test code, ALWAYS invoke `run_command` with the exact shell command.\n"
@@ -3532,7 +3533,11 @@ class ClaudeCodeHookEngine:
             inspect_target = ws_label
 
         await _emit({"type": "status", "phase": "thinking", "text": "Thinking"})
-        await _emit({"type": "task_update", "tasks": tasks})
+        model_controls_todos = False
+        emitted_tasks = False
+        if not model_meta.get("supports_native_tools"):
+            emitted_tasks = True
+            await _emit({"type": "task_update", "tasks": tasks})
 
         t_inspect = time.time()
         inspect_id = f"inspect_{int(t_inspect * 1000)}"
@@ -3864,8 +3869,8 @@ class ClaudeCodeHookEngine:
             staged_draft_info.clear()
             return any_staged_review, any_preserved_clean
 
-        # Mark step 1 done as planning/implementation begins
-        if tasks:
+        # Mark step 1 done as planning/implementation begins (fallback only when model didn't provide todo_write)
+        if tasks and emitted_tasks and not model_controls_todos:
             tasks[0]["status"] = "completed"
             if len(tasks) > 1:
                 tasks[1]["status"] = "in_progress"
@@ -3900,6 +3905,12 @@ class ClaudeCodeHookEngine:
                     allow_direct = decision != "reject"
 
                 if allow_direct:
+                    if not model_controls_todos and not emitted_tasks and tasks:
+                        emitted_tasks = True
+                        tasks[0]["status"] = "completed"
+                        if len(tasks) > 1:
+                            tasks[1]["status"] = "in_progress"
+                        await _emit({"type": "task_update", "tasks": tasks})
                     call_id = "fast_run_0"
                     t_cmd = time.time()
                     await _emit({"type": "status", "phase": "reading", "text": f"Shilpi is running `{direct_cmd[:48]}`..."})
@@ -4275,6 +4286,12 @@ class ClaudeCodeHookEngine:
                                 result_str = f"File: {resolved}\n{guarded_data}"
                                 tool_detail = f"Read {len(data.splitlines())} line(s)" + (" [injection guarded]" if inj_hit else "")
                     elif tname in ("write_file", "edit_file", "patch_lines"):
+                        if not model_controls_todos and not emitted_tasks and tasks:
+                            emitted_tasks = True
+                            tasks[0]["status"] = "completed"
+                            if len(tasks) > 1:
+                                tasks[1]["status"] = "in_progress"
+                            await _emit({"type": "task_update", "tasks": tasks})
                         round_attempted_edit = True
                         target_fp = str(targs.get("file_path") or "")
                         if (
@@ -4369,6 +4386,12 @@ class ClaudeCodeHookEngine:
                         result_str = workspace.grep_files(str(targs.get("pattern") or ""), targs.get("path"))
                         tool_detail = result_str.splitlines()[0][:160] if result_str else "No matches"
                     elif tname == "run_command":
+                        if not model_controls_todos and not emitted_tasks and tasks:
+                            emitted_tasks = True
+                            tasks[0]["status"] = "completed"
+                            if len(tasks) > 1:
+                                tasks[1]["status"] = "in_progress"
+                            await _emit({"type": "task_update", "tasks": tasks})
                         cmd, cmd_err = _normalize_shell_command(targs.get("command"), targs.get("args"))
                         if not cmd and is_run:
                             fallback_cmd = _build_default_run_command(target_hint, workspace)
@@ -4424,6 +4447,9 @@ class ClaudeCodeHookEngine:
                     elif tname == "todo_write":
                         raw_todos = targs.get("todos") or []
                         if isinstance(raw_todos, list) and raw_todos:
+                            model_controls_todos = True
+                            emitted_tasks = True
+                            prev_done = sum(1 for t in tasks if t.get("status") == "completed")
                             tasks = [
                                 {
                                     "id": i + 1,
@@ -4433,7 +4459,9 @@ class ClaudeCodeHookEngine:
                                 for i, t in enumerate(raw_todos)
                                 if isinstance(t, dict)
                             ]
-                            await _emit({"type": "task_update", "tasks": tasks})
+                            done_list = [t for t in tasks if t.get("status") == "completed"]
+                            note_kw = {"note": f"Completed: {done_list[-1]['title']}"} if len(done_list) > prev_done and done_list else {}
+                            await _emit({"type": "task_update", "tasks": tasks, **note_kw})
                         result_str = "Updated task list."
                     elif mcp_mgr and mcp_mgr.is_mcp_tool(tname):
                         try:
@@ -4867,7 +4895,7 @@ class ClaudeCodeHookEngine:
                         consecutive_integrity_rejections = 0
                         consecutive_syntax_errors = 0
                         consecutive_identical_syntax_errors = 0
-                        if len(tasks) >= 3 and tasks[1].get("status") == "in_progress":
+                        if not model_controls_todos and emitted_tasks and len(tasks) >= 3 and tasks[1].get("status") == "in_progress":
                             tasks[1]["status"] = "completed"
                             tasks[2]["status"] = "in_progress"
                             edited_names = ", ".join(r.get("name", "file") for r in applied_records[:3])
@@ -4981,17 +5009,18 @@ class ClaudeCodeHookEngine:
         edit_failed = is_edit and not files_changed
         run_failed = is_run and ran_command and last_run_rc not in (None, 0)
 
-        for t_idx, t in enumerate(tasks):
-            if t["status"] in ("pending", "in_progress"):
-                if edit_failed and t_idx >= 1:
-                    t["status"] = "failed"
-                elif run_failed and t_idx >= 1:
-                    t["status"] = "failed"
-                elif last_verif_failed and t_idx >= 2:
-                    t["status"] = "failed"
-                else:
-                    t["status"] = "completed"
-        await _emit({"type": "task_update", "tasks": tasks})
+        if emitted_tasks and tasks:
+            for t_idx, t in enumerate(tasks):
+                if t["status"] in ("pending", "in_progress"):
+                    if edit_failed and t_idx >= 1 and not model_controls_todos:
+                        t["status"] = "failed"
+                    elif run_failed and t_idx >= 1 and not model_controls_todos:
+                        t["status"] = "failed"
+                    elif last_verif_failed and t_idx >= 2 and not model_controls_todos:
+                        t["status"] = "failed"
+                    else:
+                        t["status"] = "completed"
+            await _emit({"type": "task_update", "tasks": tasks})
 
         if auto_learn_knowledge and final_prose:
             k_pattern = re.compile(r"<knowledge\s+([^>]*)>([\s\S]*?)</knowledge>", re.IGNORECASE)

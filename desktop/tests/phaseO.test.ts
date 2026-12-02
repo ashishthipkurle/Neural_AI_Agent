@@ -420,9 +420,100 @@ test('OpenCode Shilpi 2 guards filter compaction summaries, stop reasoning loops
         assert.equal(overrides.lsp, false);
         assert.equal(overrides.tools.read, true);
         assert.equal(overrides.tools.edit, true);
+        assert.equal(overrides.tools.todowrite, true);
+        assert.equal(overrides.tools.todoread, true);
         assert.equal(overrides.tools.webfetch, false);
         assert.equal(overrides.agent.title.disable, true);
         assert.equal(overrides.agent.compaction.disable, true);
+    });
+
+    unitTest('run-intent tasks, OpenCode todowrite mapping, and bash terminal event extraction work cleanly', async () => {
+        const fs = await import('node:fs');
+        const os = await import('node:os');
+        const path = await import('node:path');
+        const {
+            buildShilpi2DefaultTasks,
+            extractTerminalEventFromToolPart,
+            isRunProjectInstruction,
+            mapOpencodeTodosToTasks,
+            resolveProjectLaunchCommand,
+        } = await import('../src/main/ipc/opencodeHelpers');
+
+        assert.equal(isRunProjectInstruction('run the calculator project'), true);
+        assert.equal(isRunProjectInstruction('how to run calculator.js?'), false);
+
+        const runTasks = buildShilpi2DefaultTasks('run the calculator project', 'calculator.js');
+        assert.equal(runTasks.length, 3);
+        assert.match(runTasks[1].title, /Run calculator\.js in terminal/i);
+        assert.equal(/Implement changes/i.test(runTasks[1].title), false);
+
+        const todos = mapOpencodeTodosToTasks([
+            { id: '1', content: 'Inspect calculator server setup', status: 'completed', priority: 'high' },
+            { content: 'Launch server on port 3000', status: 'in_progress' },
+            { title: 'Verify HTTP 200 response', status: 'cancelled' },
+        ]);
+        assert.equal(todos.length, 3);
+        assert.equal(todos[0].status, 'completed');
+        assert.equal(todos[1].title, 'Launch server on port 3000');
+        assert.equal(todos[1].status, 'in_progress');
+        assert.equal(todos[2].status, 'failed');
+
+        const bashEv = extractTerminalEventFromToolPart(
+            'bash',
+            'completed',
+            { command: 'node --check calculator.js' },
+            { output: 'SYNTAX_OK', metadata: { exit: 0 } },
+            'D:\\All Projects\\Test_project_2'
+        );
+        assert.deepEqual(bashEv, {
+            command: 'node --check calculator.js',
+            cwd: 'D:\\All Projects\\Test_project_2',
+            output: 'SYNTAX_OK',
+            exit_code: 0,
+        });
+        assert.equal(
+            extractTerminalEventFromToolPart('read', 'completed', { filePath: 'calculator.js' }, { output: 'ok' }, '.'),
+            null
+        );
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shilpi-launch-'));
+        try {
+            const srvFile = path.join(tmpDir, 'calculator.js');
+            fs.writeFileSync(srvFile, 'const http = require("http"); http.createServer().listen(3000);', 'utf8');
+            assert.equal(
+                resolveProjectLaunchCommand({
+                    instruction: 'run the calculator project',
+                    directory: tmpDir,
+                    activeFile: srvFile,
+                    hasUnacceptedEdits: false,
+                }),
+                'node calculator.js'
+            );
+            assert.equal(
+                resolveProjectLaunchCommand({
+                    instruction: 'run the calculator project',
+                    directory: tmpDir,
+                    activeFile: srvFile,
+                    hasUnacceptedEdits: true,
+                }),
+                null
+            );
+
+            const cliFile = path.join(tmpDir, 'script.js');
+            fs.writeFileSync(cliFile, 'console.log(2 + 2);', 'utf8');
+            assert.equal(
+                resolveProjectLaunchCommand({
+                    instruction: 'run script.js',
+                    directory: tmpDir,
+                    activeFile: cliFile,
+                    ranCommands: [{ command: 'node script.js', output: '4', exitCode: 0 }],
+                    hasUnacceptedEdits: false,
+                }),
+                null
+            );
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 
     unitTest('isCasualChatPrompt prevents LSP diagnostics from hijacking greetings into fix tasks', async () => {

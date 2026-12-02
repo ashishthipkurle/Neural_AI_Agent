@@ -1,5 +1,8 @@
+import * as fs from 'fs';
+import * as path from 'path';
+
 export interface ShilpiTaskStep {
-    id: number;
+    id: number | string;
     title: string;
     status: 'pending' | 'in_progress' | 'completed' | 'failed';
 }
@@ -69,11 +72,228 @@ export function resolveShilpi2SessionKey(
     return `${workspaceKey}::${modelPart}::${chatPart}`;
 }
 
+export function isRunProjectInstruction(instruction: string): boolean {
+    const rawUserPart = (instruction || '').split(/\[Active Editor \/ LSP Problems\]/i)[0] || '';
+    const trimmed = rawUserPart.trim();
+    if (!trimmed) return false;
+    if (/\b(?:how\s+(?:to|do\s+i)|don'?t|do\s+not|without)\s+(?:run|start|launch|execute)\b/i.test(trimmed)) {
+        return false;
+    }
+    return /\b(?:run|execute|start|launch|serve|preview|boot)\b/i.test(trimmed);
+}
+
+export function mapOpencodeTodosToTasks(todos: unknown): ShilpiTaskStep[] {
+    if (!Array.isArray(todos)) return [];
+    const mapped: ShilpiTaskStep[] = [];
+    for (let idx = 0; idx < todos.length; idx++) {
+        const td = todos[idx];
+        if (!td || typeof td !== 'object') continue;
+        const obj = td as Record<string, unknown>;
+        const rawTitle = String(
+            obj.content ?? obj.title ?? obj.task ?? obj.activeForm ?? ''
+        ).trim();
+        if (!rawTitle) continue;
+        const rawStatus = String(obj.status ?? 'pending').trim().toLowerCase();
+        const status: ShilpiTaskStep['status'] =
+            rawStatus === 'completed' || rawStatus === 'done'
+                ? 'completed'
+                : rawStatus === 'in_progress' || rawStatus === 'running' || rawStatus === 'active'
+                  ? 'in_progress'
+                  : rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'cancelled' || rawStatus === 'canceled'
+                    ? 'failed'
+                    : 'pending';
+        mapped.push({
+            id: (typeof obj.id === 'string' || typeof obj.id === 'number') && String(obj.id).trim()
+                ? (obj.id as string | number)
+                : idx + 1,
+            title: rawTitle,
+            status,
+        });
+    }
+    return mapped;
+}
+
+export interface Shilpi2TerminalEventPayload {
+    command: string;
+    cwd: string;
+    output: string;
+    exit_code: number;
+}
+
+export function extractTerminalEventFromToolPart(
+    toolName: string,
+    status: string,
+    input: Record<string, unknown> | undefined,
+    state: Record<string, unknown> | undefined,
+    cwd: string
+): Shilpi2TerminalEventPayload | null {
+    const lowerTool = String(toolName || '').trim().toLowerCase();
+    if (!['bash', 'shell', 'exec', 'terminal'].includes(lowerTool)) return null;
+    if (status !== 'completed' && status !== 'error') return null;
+
+    const meta = (state?.metadata && typeof state.metadata === 'object'
+        ? state.metadata
+        : {}) as Record<string, unknown>;
+
+    const rawCmd =
+        (typeof input?.command === 'string' && input.command) ||
+        (typeof input?.cmd === 'string' && input.cmd) ||
+        (typeof meta.command === 'string' && meta.command) ||
+        '';
+    const command = rawCmd.trim();
+    if (!command) return null;
+
+    const rawOutput =
+        (typeof state?.output === 'string' && state.output) ||
+        (typeof state?.error === 'string' && state.error) ||
+        (typeof meta.output === 'string' && meta.output) ||
+        '';
+    const output = rawOutput.slice(0, 8000);
+
+    const exitCandidate =
+        typeof meta.exit === 'number'
+            ? meta.exit
+            : typeof meta.exitCode === 'number'
+              ? meta.exitCode
+              : typeof meta.code === 'number'
+                ? meta.code
+                : status === 'error'
+                  ? 1
+                  : 0;
+
+    return {
+        command,
+        cwd,
+        output,
+        exit_code: exitCandidate,
+    };
+}
+
+export interface Shilpi2RanCommandRecord {
+    command: string;
+    output: string;
+    exitCode: number;
+}
+
+const SERVER_FILE_CODE_RE = /\b(?:createServer|express\s*\(|fastify\s*\(|Flask\s*\(|FastAPI\s*\(|uvicorn\.run)\b|\.listen\s*\(/i;
+const SERVER_CMD_TEXT_RE = /\b(?:npm\s+(?:run\s+)?(?:dev|start)|vite|next\s+dev|nodemon|uvicorn|flask\s+run|http\.createServer|\.listen\(|Start-Process)\b|localhost:\d+/i;
+
+export function resolveProjectLaunchCommand(options: {
+    instruction: string;
+    directory: string;
+    activeFile?: string | null;
+    ranCommands?: Shilpi2RanCommandRecord[];
+    hasUnacceptedEdits?: boolean;
+}): string | null {
+    if (options.hasUnacceptedEdits) return null;
+    if (!isRunProjectInstruction(options.instruction)) return null;
+
+    const dir = (options.directory || '').trim();
+    if (!dir) return null;
+
+    const ran = options.ranCommands || [];
+    const ranEvidence = ran.map((r) => `${r.command}\n${r.output}`).join('\n');
+
+    const quoteTarget = (absTarget: string): string => {
+        const rel = path.relative(dir, absTarget);
+        const target = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : absTarget;
+        return target.includes(' ') ? `"${target}"` : target;
+    };
+
+    const rawActive = (options.activeFile || '').trim();
+    if (rawActive) {
+        const abs = path.isAbsolute(rawActive) ? rawActive : path.resolve(dir, rawActive);
+        try {
+            if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+                const ext = path.extname(abs).toLowerCase();
+                const content = fs.readFileSync(abs, 'utf8');
+                const isServerFile = SERVER_FILE_CODE_RE.test(content) || SERVER_CMD_TEXT_RE.test(ranEvidence);
+                const directRunnerAlreadyFinishedCleanly =
+                    !isServerFile &&
+                    ran.some(
+                        (r) =>
+                            r.exitCode === 0 &&
+                            !/--check\b/i.test(r.command) &&
+                            r.command.toLowerCase().includes(path.basename(abs).toLowerCase())
+                    );
+                if (directRunnerAlreadyFinishedCleanly) {
+                    return null;
+                }
+                const targetArg = quoteTarget(abs);
+                if (ext === '.js' || ext === '.cjs' || ext === '.mjs') {
+                    return `node ${targetArg}`;
+                }
+                if (ext === '.py') {
+                    return `python ${targetArg}`;
+                }
+            }
+        } catch {
+            // Fall through to package.json / directory detection
+        }
+    }
+
+    try {
+        const pkgPath = path.join(dir, 'package.json');
+        if (fs.existsSync(pkgPath) && fs.statSync(pkgPath).isFile()) {
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+            const scripts = (pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {}) as Record<string, string>;
+            if (scripts.dev) return 'npm run dev';
+            if (scripts.start) return 'npm start';
+        }
+    } catch {
+        // Ignore malformed package.json
+    }
+
+    return null;
+}
+
 export function buildShilpi2DefaultTasks(instruction: string, activeFile?: string | null): ShilpiTaskStep[] {
     const targetName = activeFile ? activeFile.split(/[\\/]/).pop() || activeFile : 'workspace context';
     const rawUserPart = (instruction || '').split(/\[Active Editor \/ LSP Problems\]/i)[0] || '';
     const low = rawUserPart.toLowerCase();
-    const isFix = /\b(error|fix|bug|solve|debug|issue|broken|syntax|lint|repair)\b/.test(low);
+    const isFix = /\b(error|errors|fix|bug|solve|debug|issue|broken|syntax|lint|repair|failing|crash)\b/.test(low);
+    const isRun = !isFix && isRunProjectInstruction(rawUserPart);
+    const isTest = !isFix && !isRun && /\b(test|tests|unit\s+test|spec|pytest|vitest|jest)\b/.test(low);
+
+    if (isRun) {
+        return [
+            {
+                id: 1,
+                title: `Inspect ${targetName} & start configuration`,
+                status: 'in_progress',
+            },
+            {
+                id: 2,
+                title: `Run ${targetName} in terminal`,
+                status: 'pending',
+            },
+            {
+                id: 3,
+                title: 'Verify runtime output & summarize status',
+                status: 'pending',
+            },
+        ];
+    }
+
+    if (isTest) {
+        return [
+            {
+                id: 1,
+                title: `Inspect ${targetName} & test configuration`,
+                status: 'in_progress',
+            },
+            {
+                id: 2,
+                title: 'Run tests in terminal',
+                status: 'pending',
+            },
+            {
+                id: 3,
+                title: 'Summarize test results',
+                status: 'pending',
+            },
+        ];
+    }
 
     return [
         {
@@ -227,8 +447,8 @@ export function getTightTpmOpencodeOverrides(): {
         webfetch: false,
         websearch: false,
         codesearch: false,
-        todowrite: false,
-        todoread: false,
+        todowrite: true,
+        todoread: true,
         task: false,
         question: false,
         skill: false,
@@ -237,7 +457,12 @@ export function getTightTpmOpencodeOverrides(): {
     return {
         agent: {
             build: {
-                prompt: 'You are Shilpi 2 inside Sutra Code IDE. Use provided complete file content directly instead of calling read unnecessarily. Fix all syntax errors cleanly (avoid unescaped backticks ` or ${...} inside nested JS template literals/script blocks), verify with node --check or syntax check if helpful, and briefly explain why the bug happened, how you fixed it, and verification results.',
+                prompt:
+                    'You are Shilpi 2 inside Sutra Code IDE with full bash/terminal and file tools. ' +
+                    'Use provided complete file content directly instead of redundant read calls. ' +
+                    'For multi-step tasks, call todowrite early with 2-5 short, concrete steps tailored specifically to the user request (not generic templates) and update each step in_progress -> completed as you work. ' +
+                    'When asked to run/start/execute code or a project: inspect first, run/verify via bash (if starting a server in bash, stop temporary test child before finishing), only edit files if a real error prevents running, and report actual output. ' +
+                    'When fixing bugs, avoid unescaped backticks ` or ${...} inside nested JS template literal <script> blocks, verify cleanly, and concisely explain why it happened, how you fixed it, and verification checks.',
                 tools: allowedTools,
             },
             title: { disable: true },
