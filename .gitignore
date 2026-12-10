@@ -12,12 +12,14 @@ env.bak/
 venv.bak/
 UserSpecific/
 
-# Node
+# Electron / Build / Mobile
 node_modules/
 npm-debug.log
 yarn-error.log
-
-# Electron / Build
+.gradle/
+**/.gradle/
+local.properties
+frontend/mobile/local.properties
 dist/
 out/
 build/
@@ -30,14 +32,17 @@ release/
 *.tar.gz
 *.asar
 
-# Models & Large Files
+# Models, Datasets & Large Binaries
 *.onnx
 *.pt
 *.bin
 model_store/
-piper/*.onnx
-voice_models/*.onnx
-voice_models/*.pt
+backend/models/yolov8*.pt
+backend/agent/trading/models/*.onnx
+backend/agent/trading/models/*.pt
+backend/data/
+frontend/mobile/app/src/main/assets/model-*/
+data/
 
 # OS
 .DS_Store
@@ -51,15 +56,30 @@ desktop.ini
 
 # Logs
 *.log
+*.log.*
+hs_err_pid*.log
+replay_pid*.log
 logs/
 
-# Project Specific
+# Project Runtime & Build Artifacts
 captures/
 temp/
 dbs/
 *.db
+*.db-shm
+*.db-wal
+*.corrupt
+*.sqlite
 *.tsbuildinfo
+.pytest_cache/
+frontend/desktop/.tmp-phase*.cjs
 desktop/.tmp-phase*.cjs
-agent/db/
-agent_data/
-agent/data/llm_settings.json
+backend/agent/db/
+backend/agent/data/llm_settings.json
+backend/agent/data/browser/debug/
+backend/agent/data/missions/
+backend/agent/data/outputs/
+backend/agent/data/screenshots/
+backend/libs/TradingAgents/
+frontend/desktop/resources/backend/shilpi-backend/
+*.spec

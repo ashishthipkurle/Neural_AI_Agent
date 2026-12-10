@@ -35,7 +35,7 @@ taskkill /F /IM "Ollama Helper.exe" >NUL 2>&1
 :stop_services
 echo [2/4] Stopping Shilpi Python API and Electron Desktop Processes...
 if "%DRY_RUN%"=="1" goto :wait_ports
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0desktop\scripts\stop-shilpi-services.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0frontend\desktop\scripts\stop-shilpi-services.ps1"
 
 :wait_ports
 echo [3/4] Waiting 2 seconds for ports to release...

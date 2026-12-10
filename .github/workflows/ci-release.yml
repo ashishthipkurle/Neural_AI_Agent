@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: desktop/package-lock.json
+          cache-dependency-path: frontend/desktop/package-lock.json
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -36,19 +36,19 @@ jobs:
         run: bash scripts/bootstrap.sh --check
 
       - name: Install desktop dependencies
-        run: npm --prefix desktop ci
+        run: npm --prefix frontend/desktop ci
 
       - name: TypeScript typecheck
-        run: npm --prefix desktop run typecheck
+        run: npm --prefix frontend/desktop run typecheck
 
-      - name: Run unit test suites (Phases A-K)
-        run: npm --prefix desktop test
+      - name: Run unit test suites (Phases A-P)
+        run: npm --prefix frontend/desktop test
 
       - name: Check auto-generated source inventories & parity matrix
-        run: node desktop/scripts/generate-inventories.mjs --verify
+        run: node frontend/desktop/scripts/generate-inventories.mjs --verify
 
       - name: Build Electron production bundle
-        run: npm --prefix desktop run build
+        run: npm --prefix frontend/desktop run build
 
   package-release:
     name: Package Installer (${{ matrix.label }})
@@ -74,18 +74,18 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: desktop/package-lock.json
-      - run: npm --prefix desktop ci
-      - run: npm --prefix desktop run build
+          cache-dependency-path: frontend/desktop/package-lock.json
+      - run: npm --prefix frontend/desktop ci
+      - run: npm --prefix frontend/desktop run build
       - name: Package with electron-builder
-        run: npx --prefix desktop electron-builder --projectDir desktop ${{ matrix.arch }} --publish never
+        run: npx --prefix frontend/desktop electron-builder --projectDir frontend/desktop ${{ matrix.arch }} --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: shilpi-installer-${{ matrix.label }}
           path: |
-            desktop/dist/*.exe
-            desktop/dist/*.dmg
-            desktop/dist/*.zip
-            desktop/dist/*.AppImage
-            desktop/dist/latest*.yml
+            frontend/desktop/dist/*.exe
+            frontend/desktop/dist/*.dmg
+            frontend/desktop/dist/*.zip
+            frontend/desktop/dist/*.AppImage
+            frontend/desktop/dist/latest*.yml
           if-no-files-found: warn

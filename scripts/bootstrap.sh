@@ -46,9 +46,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "Installing desktop dependencies..."
-npm --prefix desktop install
+npm --prefix frontend/desktop install
 
 echo "Running desktop typecheck..."
-npm --prefix desktop run typecheck
+npm --prefix frontend/desktop run typecheck
 
-echo "Bootstrap complete. Start services with: ./start-all.bat (Windows) or python -m agent.api_server"
+echo "Bootstrap complete. Start services with: ./start-all.bat (Windows) or cd backend && python -m agent.api_server"

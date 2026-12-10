@@ -1,0 +1,220 @@
+package com.neuralai.agent.core.skills.research
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Generates clean, multi-page A4 PDF documents from scraped webpages or summarized research
+ * using Android's native [PdfDocument] API in app cache shared via FileProvider.
+ */
+@Singleton
+class DocumentPdfSkill @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
+    fun createPdfReport(
+        title: String,
+        sourceUrl: String?,
+        bodyText: String
+    ): File? {
+        val cleanBody = bodyText.trim()
+        if (cleanBody.isBlank()) return null
+
+        val reportsDir = File(context.cacheDir, "sutra_reports").apply { mkdirs() }
+        val slug = title.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .take(36)
+            .ifBlank { "web_report" }
+        val outFile = File(reportsDir, "${slug}_${System.currentTimeMillis()}.pdf")
+
+        val pageWidth = 595
+        val pageHeight = 842
+        val marginX = 44f
+        val marginTop = 48f
+        val marginBottom = 46f
+        val contentWidth = pageWidth - marginX * 2f
+
+        val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(79, 70, 229)
+            textSize = 9.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(22, 21, 31)
+            textSize = 16.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(95, 92, 115)
+            textSize = 9.5f
+            typeface = Typeface.DEFAULT
+        }
+        val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(215, 217, 230)
+            strokeWidth = 1f
+        }
+        val headingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(30, 27, 46)
+            textSize = 12f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(42, 41, 56)
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT
+        }
+        val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(120, 118, 138)
+            textSize = 8.5f
+        }
+
+        fun wrapText(text: String, paint: Paint, maxWidth: Float): List<String> {
+            val out = mutableListOf<String>()
+            val paragraphs = text.replace("\r\n", "\n").split("\n")
+            for (para in paragraphs) {
+                val trimmed = para.trim()
+                if (trimmed.isEmpty()) {
+                    if (out.isNotEmpty() && out.last().isNotEmpty()) out.add("")
+                    continue
+                }
+                val words = trimmed.split(Regex("\\s+"))
+                val line = StringBuilder()
+                for (w in words) {
+                    val candidate = if (line.isEmpty()) w else "$line $w"
+                    if (paint.measureText(candidate) <= maxWidth) {
+                        line.setLength(0)
+                        line.append(candidate)
+                    } else {
+                        if (line.isNotEmpty()) {
+                            out.add(line.toString())
+                            line.setLength(0)
+                        }
+                        if (paint.measureText(w) <= maxWidth) {
+                            line.append(w)
+                        } else {
+                            // Hard-break long tokens (URLs etc.)
+                            var idx = 0
+                            while (idx < w.length) {
+                                val count = paint.breakText(w, idx, w.length, true, maxWidth, null)
+                                val take = count.coerceAtLeast(1)
+                                out.add(w.substring(idx, idx + take))
+                                idx += take
+                            }
+                        }
+                    }
+                }
+                if (line.isNotEmpty()) out.add(line.toString())
+            }
+            return out
+        }
+
+        val doc = PdfDocument()
+        try {
+            var pageNum = 1
+            var pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create()
+            var page = doc.startPage(pageInfo)
+            var canvas = page.canvas
+            var y = marginTop
+
+            fun drawFooter() {
+                canvas.drawText(
+                    "Generated by Sutra AI  •  Page $pageNum",
+                    marginX,
+                    pageHeight - 24f,
+                    footerPaint
+                )
+            }
+
+            fun newPage() {
+                drawFooter()
+                doc.finishPage(page)
+                pageNum++
+                pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create()
+                page = doc.startPage(pageInfo)
+                canvas = page.canvas
+                y = marginTop
+            }
+
+            // Document Header
+            canvas.drawText("SUTRA WEB EXTRACT & REPORT", marginX, y, badgePaint)
+            y += 20f
+
+            for (tLine in wrapText(title.ifBlank { "Web Report" }, titlePaint, contentWidth)) {
+                canvas.drawText(tLine, marginX, y, titlePaint)
+                y += 21f
+            }
+
+            val stamp = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date())
+            canvas.drawText("Captured: $stamp", marginX, y, metaPaint)
+            y += 14f
+
+            if (!sourceUrl.isNullOrBlank()) {
+                for (uLine in wrapText("Source: $sourceUrl", metaPaint, contentWidth).take(2)) {
+                    canvas.drawText(uLine, marginX, y, metaPaint)
+                    y += 13f
+                }
+            }
+
+            y += 6f
+            canvas.drawLine(marginX, y, pageWidth - marginX, y, dividerPaint)
+            y += 20f
+
+            // Paginated Body Lines
+            val rawLines = cleanBody.replace("\r\n", "\n").split("\n")
+            for (rawPara in rawLines) {
+                val p = rawPara.trim()
+                if (p.isEmpty()) {
+                    y += 8f
+                    if (y > pageHeight - marginBottom) newPage()
+                    continue
+                }
+                val isHeading = p.startsWith("## ") || (p.length <= 72 && p.endsWith(":"))
+                val cleanPara = p.removePrefix("## ").removePrefix("# ").trim()
+                val activePaint = if (isHeading) headingPaint else bodyPaint
+                val lineStep = if (isHeading) 17f else 15f
+                if (isHeading) y += 4f
+
+                val wrapped = wrapText(cleanPara, activePaint, contentWidth)
+                for (wLine in wrapped) {
+                    if (y > pageHeight - marginBottom) {
+                        newPage()
+                    }
+                    if (wLine.isEmpty()) {
+                        y += 7f
+                    } else {
+                        canvas.drawText(wLine, marginX, y, activePaint)
+                        y += lineStep
+                    }
+                }
+                y += 4f
+            }
+
+            drawFooter()
+            doc.finishPage(page)
+
+            FileOutputStream(outFile).use { fos ->
+                doc.writeTo(fos)
+                fos.flush()
+            }
+            return outFile.takeIf { it.exists() && it.length() > 0L }
+        } catch (_: Exception) {
+            return null
+        } finally {
+            try {
+                doc.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}

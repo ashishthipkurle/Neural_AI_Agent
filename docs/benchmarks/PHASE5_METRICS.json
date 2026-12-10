@@ -1,0 +1,873 @@
+{
+  "phase": "phase5_tests_and_eval_comparison",
+  "generated_at_utc": "2026-12-03T08:01:10.215941+00:00",
+  "git_commit": "f02937e3",
+  "provider_pricing_verified_on": "2026-12-03",
+  "verified_provider_pricing": {
+    "ollama/qwen2.5:1.5b": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 0.0,
+      "output_per_1m": 0.0,
+      "cache_write_5m_per_1m": 0.0,
+      "cache_read_per_1m": 0.0,
+      "min_cache_tokens": 0,
+      "caching_mode": "implicit_kv_prefix"
+    },
+    "anthropic/claude-sonnet-4-5": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cache_write_5m_per_1m": 3.75,
+      "cache_write_1h_per_1m": 6.0,
+      "cache_read_per_1m": 0.3,
+      "min_cache_tokens": 1024,
+      "caching_mode": "explicit_or_automatic_breakpoint"
+    },
+    "openai/gpt-4.1": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 2.0,
+      "output_per_1m": 8.0,
+      "cache_write_5m_per_1m": 2.0,
+      "cache_read_per_1m": 0.5,
+      "min_cache_tokens": 1024,
+      "caching_mode": "implicit_prefix_128_step"
+    },
+    "gemini/gemini-3.8-flash": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 0.75,
+      "output_per_1m": 3.75,
+      "cache_write_5m_per_1m": 0.75,
+      "cache_read_per_1m": 0.075,
+      "min_cache_tokens": 4096,
+      "caching_mode": "implicit_prefix"
+    },
+    "groq/openai/gpt-oss-120b": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "cache_write_5m_per_1m": 0.15,
+      "cache_read_per_1m": 0.075,
+      "min_cache_tokens": 1024,
+      "caching_mode": "implicit_volatile_memory"
+    }
+  },
+  "structural_prefix_audit": {
+    "claude_hook_coding": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 8072,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 9453,
+          "lcp_chars": 8072,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 8072
+        },
+        {
+          "turn": 3,
+          "chars": 10888,
+          "lcp_chars": 9453,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 9453
+        },
+        {
+          "turn": 4,
+          "chars": 12377,
+          "lcp_chars": 10888,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 10888
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 1.0,
+      "primary_cache_breaker": "none (Phase 1 static prefix + sorted tools + append-only history)"
+    },
+    "langgraph_coder_node": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 52234,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 52557,
+          "lcp_chars": 52234,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 52234
+        },
+        {
+          "turn": 3,
+          "chars": 52886,
+          "lcp_chars": 52557,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 52557
+        },
+        {
+          "turn": 4,
+          "chars": 53221,
+          "lcp_chars": 52886,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 52886
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 1.0,
+      "primary_cache_breaker": "none (Phase 1 CODER_PROMPT_STATIC + sorted CODER_TOOLS + <turn_context>)"
+    },
+    "neural_agent_chat": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 1815,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 1995,
+          "lcp_chars": 1815,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 1815
+        },
+        {
+          "turn": 3,
+          "chars": 2175,
+          "lcp_chars": 1995,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 1995
+        },
+        {
+          "turn": 4,
+          "chars": 2355,
+          "lcp_chars": 2175,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 2175
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 1.0,
+      "primary_cache_breaker": "none (Phase 1 static persona in system; time/tps/memory in <turn_context>)"
+    },
+    "jarvis_chat_brain": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 12985,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 13161,
+          "lcp_chars": 12985,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 12985
+        },
+        {
+          "turn": 3,
+          "chars": 13337,
+          "lcp_chars": 13161,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 13161
+        },
+        {
+          "turn": 4,
+          "chars": 13513,
+          "lcp_chars": 13337,
+          "prefix_match_rate": 1.0,
+          "first_diff_offset": 13337
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 1.0,
+      "primary_cache_breaker": "none (Phase 1 removed {CURRENT_TIME}/{LOADED_MEMORY} from jarvis/system_prompt.txt)"
+    },
+    "langgraph_planner_node": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 1546,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 1557,
+          "lcp_chars": 1399,
+          "prefix_match_rate": 0.9049,
+          "first_diff_offset": 1399
+        },
+        {
+          "turn": 3,
+          "chars": 1568,
+          "lcp_chars": 1399,
+          "prefix_match_rate": 0.8985,
+          "first_diff_offset": 1399
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 0.9017,
+      "primary_cache_breaker": "new_turn user_input (100% of PLANNER_SYSTEM_STATIC matches across independent subagents)"
+    }
+  },
+  "live_eval": {
+    "tasks": [
+      {
+        "task_id": "multi_turn_code_gen",
+        "description": "3-turn Python utility generation via ClaudeCodeHookEngine prompt",
+        "model": "qwen2.5:1.5b",
+        "turns": 3,
+        "input_tokens": 2995,
+        "output_tokens": 67,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "prefix_byte_match_rate_turn2plus": 1.0,
+        "latency_ms": 6438.19,
+        "prompt_eval_ms": 2779.07,
+        "cost_usd": 0.0,
+        "counterfactual_uncached_cost_usd": {
+          "anthropic/claude-sonnet-4-5": 0.00999,
+          "openai/gpt-4.1": 0.006526,
+          "gemini/gemini-3.8-flash": 0.0024975,
+          "groq/openai/gpt-oss-120b": 0.00048945
+        },
+        "passed": true,
+        "pass_rate": 1.0,
+        "check_detail": "outputs=3",
+        "per_turn": [
+          {
+            "turn": 1,
+            "input_tokens": 796,
+            "output_tokens": 17,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.0,
+            "latency_ms": 3255.54,
+            "prompt_eval_ms": 1512.44
+          },
+          {
+            "turn": 2,
+            "input_tokens": 991,
+            "output_tokens": 32,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 1.0,
+            "latency_ms": 1750.69,
+            "prompt_eval_ms": 615.67
+          },
+          {
+            "turn": 3,
+            "input_tokens": 1208,
+            "output_tokens": 18,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 1.0,
+            "latency_ms": 1431.96,
+            "prompt_eval_ms": 650.96
+          }
+        ]
+      },
+      {
+        "task_id": "intent_classification_batch",
+        "description": "4-call JSON parse_intent batch via LLMInterface",
+        "model": "qwen2.5:1.5b",
+        "turns": 4,
+        "input_tokens": 781,
+        "output_tokens": 197,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "prefix_byte_match_rate_turn2plus": 0.9003,
+        "latency_ms": 20085.52,
+        "prompt_eval_ms": 687.28,
+        "cost_usd": 0.0,
+        "counterfactual_uncached_cost_usd": {
+          "anthropic/claude-sonnet-4-5": 0.005298,
+          "openai/gpt-4.1": 0.003138,
+          "gemini/gemini-3.8-flash": 0.0013245,
+          "groq/openai/gpt-oss-120b": 0.00023535
+        },
+        "passed": true,
+        "pass_rate": 1.0,
+        "check_detail": "valid_json=4/4",
+        "per_turn": [
+          {
+            "turn": 1,
+            "input_tokens": 198,
+            "output_tokens": 51,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.0,
+            "latency_ms": 5468.73,
+            "prompt_eval_ms": 383.19
+          },
+          {
+            "turn": 2,
+            "input_tokens": 194,
+            "output_tokens": 57,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.8999,
+            "latency_ms": 5703.11,
+            "prompt_eval_ms": 101.78
+          },
+          {
+            "turn": 3,
+            "input_tokens": 194,
+            "output_tokens": 47,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.9012,
+            "latency_ms": 4725.96,
+            "prompt_eval_ms": 98.07
+          },
+          {
+            "turn": 4,
+            "input_tokens": 195,
+            "output_tokens": 42,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.8999,
+            "latency_ms": 4187.72,
+            "prompt_eval_ms": 104.24
+          }
+        ]
+      },
+      {
+        "task_id": "multi_turn_bug_fix",
+        "description": "3-turn bug diagnosis using CODER_PROMPT_COMPACT",
+        "model": "qwen2.5:1.5b",
+        "turns": 3,
+        "input_tokens": 1805,
+        "output_tokens": 138,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "prefix_byte_match_rate_turn2plus": 1.0,
+        "latency_ms": 5679.67,
+        "prompt_eval_ms": 1434.9,
+        "cost_usd": 0.0,
+        "counterfactual_uncached_cost_usd": {
+          "anthropic/claude-sonnet-4-5": 0.007485,
+          "openai/gpt-4.1": 0.004714,
+          "gemini/gemini-3.8-flash": 0.00187125,
+          "groq/openai/gpt-oss-120b": 0.00035355
+        },
+        "passed": true,
+        "pass_rate": 1.0,
+        "check_detail": "turns_nonempty=3/3",
+        "per_turn": [
+          {
+            "turn": 1,
+            "input_tokens": 458,
+            "output_tokens": 45,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.0,
+            "latency_ms": 2187.7,
+            "prompt_eval_ms": 819.1
+          },
+          {
+            "turn": 2,
+            "input_tokens": 599,
+            "output_tokens": 53,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 1.0,
+            "latency_ms": 1877.55,
+            "prompt_eval_ms": 295.3
+          },
+          {
+            "turn": 3,
+            "input_tokens": 748,
+            "output_tokens": 40,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 1.0,
+            "latency_ms": 1614.42,
+            "prompt_eval_ms": 320.5
+          }
+        ]
+      },
+      {
+        "task_id": "planner_subagent_fanout",
+        "description": "3-task PLANNER_SYSTEM_PROMPT subagent fanout",
+        "model": "qwen2.5:1.5b",
+        "turns": 3,
+        "input_tokens": 1196,
+        "output_tokens": 311,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "prefix_byte_match_rate_turn2plus": 0.8729,
+        "latency_ms": 9820.72,
+        "prompt_eval_ms": 1169.62,
+        "cost_usd": 0.0,
+        "counterfactual_uncached_cost_usd": {
+          "anthropic/claude-sonnet-4-5": 0.008253,
+          "openai/gpt-4.1": 0.00488,
+          "gemini/gemini-3.8-flash": 0.00206325,
+          "groq/openai/gpt-oss-120b": 0.000366
+        },
+        "passed": true,
+        "pass_rate": 1.0,
+        "check_detail": "plans_generated=3/3",
+        "per_turn": [
+          {
+            "turn": 1,
+            "input_tokens": 400,
+            "output_tokens": 150,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.0,
+            "latency_ms": 4692.67,
+            "prompt_eval_ms": 710.31
+          },
+          {
+            "turn": 2,
+            "input_tokens": 398,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.8725,
+            "latency_ms": 2508.1,
+            "prompt_eval_ms": 224.65
+          },
+          {
+            "turn": 3,
+            "input_tokens": 398,
+            "output_tokens": 81,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.8733,
+            "latency_ms": 2619.95,
+            "prompt_eval_ms": 234.66
+          }
+        ]
+      }
+    ],
+    "summary": {
+      "total_tasks": 4,
+      "passed_tasks": 4,
+      "overall_pass_rate": 1.0,
+      "total_input_tokens": 6777,
+      "total_output_tokens": 713,
+      "total_cache_write_tokens": 0,
+      "total_cache_read_tokens": 0,
+      "overall_cache_hit_rate": 0.0,
+      "mean_turn2plus_prefix_match_rate": 0.9433,
+      "total_latency_ms": 42024.1,
+      "total_actual_cost_usd": 0.0,
+      "counterfactual_uncached_cost_usd": {
+        "anthropic/claude-sonnet-4-5": 0.031026,
+        "openai/gpt-4.1": 0.019258,
+        "gemini/gemini-3.8-flash": 0.0077565,
+        "groq/openai/gpt-oss-120b": 0.00144435
+      }
+    }
+  },
+  "phase2_adapter_projection": {
+    "anthropic": {
+      "model": "claude-sonnet-4-5",
+      "applied": true,
+      "strategy_name": "anthropic",
+      "effective_ttl": "5m",
+      "breakpoints_placed": 2,
+      "estimated_prefix_tokens": 3516,
+      "below_min_cache_tokens": false,
+      "diagnostics": [
+        "bp_system_end"
+      ],
+      "turn2_uncached_cost_usd": 0.015048,
+      "turn2_cached_cost_usd": 0.0061245
+    },
+    "openai": {
+      "model": "gpt-4.1",
+      "applied": true,
+      "strategy_name": "openai",
+      "effective_ttl": "5-10m_inactivity",
+      "breakpoints_placed": 0,
+      "estimated_prefix_tokens": 3516,
+      "below_min_cache_tokens": false,
+      "diagnostics": [
+        "openai_prompt_cache_key"
+      ],
+      "turn2_uncached_cost_usd": 0.009432,
+      "turn2_cached_cost_usd": 0.0044745
+    },
+    "gemini": {
+      "model": "gemini-3.8-flash",
+      "applied": true,
+      "strategy_name": "gemini",
+      "effective_ttl": "implicit",
+      "breakpoints_placed": 0,
+      "estimated_prefix_tokens": 3516,
+      "below_min_cache_tokens": true,
+      "diagnostics": [
+        "gemini_implicit_prefix",
+        "below_min_cache_tokens:3516<4096"
+      ],
+      "turn2_uncached_cost_usd": 0.003762,
+      "turn2_cached_cost_usd": 0.00153112
+    },
+    "groq": {
+      "model": "openai/gpt-oss-120b",
+      "applied": true,
+      "strategy_name": "groq",
+      "effective_ttl": "2h",
+      "breakpoints_placed": 0,
+      "estimated_prefix_tokens": 3516,
+      "below_min_cache_tokens": false,
+      "diagnostics": [
+        "implicit_prefix:groq"
+      ],
+      "turn2_uncached_cost_usd": 0.0007074,
+      "turn2_cached_cost_usd": 0.00045952
+    },
+    "deepseek": {
+      "model": "deepseek-chat",
+      "applied": true,
+      "strategy_name": "deepseek",
+      "effective_ttl": "disk_managed",
+      "breakpoints_placed": 0,
+      "estimated_prefix_tokens": 3516,
+      "below_min_cache_tokens": false,
+      "diagnostics": [
+        "implicit_prefix:deepseek"
+      ],
+      "turn2_uncached_cost_usd": 0.00127932,
+      "turn2_cached_cost_usd": 0.00061832
+    },
+    "openrouter": {
+      "model": "anthropic/claude-sonnet-4",
+      "applied": true,
+      "strategy_name": "openrouter",
+      "effective_ttl": "5m",
+      "breakpoints_placed": 2,
+      "estimated_prefix_tokens": 3516,
+      "below_min_cache_tokens": false,
+      "diagnostics": [
+        "bp_system_end",
+        "bp_explicit_tail",
+        "openrouter_anthropic_passthrough"
+      ],
+      "turn2_uncached_cost_usd": 0.015048,
+      "turn2_cached_cost_usd": 0.0061245
+    },
+    "ollama": {
+      "model": "qwen2.5:1.5b",
+      "applied": true,
+      "strategy_name": "ollama",
+      "effective_ttl": "5m",
+      "breakpoints_placed": 0,
+      "estimated_prefix_tokens": 3516,
+      "below_min_cache_tokens": false,
+      "diagnostics": [
+        "ollama_keep_alive=5m"
+      ],
+      "turn2_uncached_cost_usd": 0.0,
+      "turn2_cached_cost_usd": 0.0
+    }
+  },
+  "phase3_agent_loop_benchmark": {
+    "tool_result_summarization": {
+      "raw_chars": 14160,
+      "raw_est_tokens": 3540,
+      "summarized_chars": 2106,
+      "summarized_est_tokens": 526,
+      "prefix_bloat_reduction_pct": 85.14,
+      "secret_redacted": true,
+      "failure_signal_preserved": true
+    },
+    "rare_compaction": {
+      "rounds_simulated": 8,
+      "compaction_triggered_rounds": [],
+      "prefix_continuity_pct_phase3": 100.0,
+      "prefix_continuity_pct_phase0_interval8": 87.5
+    },
+    "deferred_tools_and_model_lock": {
+      "anthropic_deferred_active": true,
+      "deferred_tool_count": 16,
+      "mid_session_model_switch_blocked": true
+    },
+    "subagent_prewarm_and_fanout": {
+      "prewarm_executed": true,
+      "prewarm_latency_ms": 358.21,
+      "workers_run": 3,
+      "all_workers_nonempty": true,
+      "shared_prefix_hash": "74252a7ffc3f9aa2599804264e13fb6a3fd33700011d8e4ea74e7894c5a2c5bd:73249946f10cfb82cefa8c390ef817eb18d4b71347d852240dcf0551a530cd65",
+      "worker_calls_observed": 3,
+      "worker_prefix_match_rates": [
+        0.9687,
+        0.9186,
+        0.9241
+      ],
+      "mean_worker_prefix_match_rate": 0.9371,
+      "total_duration_ms": 6941.81
+    }
+  },
+  "phase4_observability_benchmark": {
+    "live_ollama_observability": {
+      "global_summary": {
+        "scope": "global",
+        "scope_id": "all",
+        "calls": 17,
+        "turn_count": 4,
+        "total_input_tokens": 8217,
+        "total_cache_write_tokens": 0,
+        "total_cache_read_tokens": 0,
+        "total_output_tokens": 939,
+        "total_latency_ms": 57505.83,
+        "cache_hit_rate": 0.0,
+        "cost_usd": 0.0,
+        "uncached_cost_usd": 0.0,
+        "cache_savings_usd": 0.0,
+        "savings_pct": 0.0,
+        "low_hit_rate_flagged": false,
+        "low_hit_rate_calls": 0,
+        "miss_count": 0,
+        "diverged_segment_counts": {}
+      },
+      "by_task": {
+        "multi_turn_code_gen": {
+          "scope": "task",
+          "scope_id": "multi_turn_code_gen",
+          "calls": 3,
+          "turn_count": 3,
+          "total_input_tokens": 2995,
+          "total_cache_write_tokens": 0,
+          "total_cache_read_tokens": 0,
+          "total_output_tokens": 67,
+          "total_latency_ms": 6439.05,
+          "cache_hit_rate": 0.0,
+          "cost_usd": 0.0,
+          "uncached_cost_usd": 0.0,
+          "cache_savings_usd": 0.0,
+          "savings_pct": 0.0,
+          "low_hit_rate_flagged": false,
+          "low_hit_rate_calls": 0,
+          "miss_count": 0,
+          "diverged_segment_counts": {}
+        },
+        "intent_classification_batch": {
+          "scope": "task",
+          "scope_id": "intent_classification_batch",
+          "calls": 4,
+          "turn_count": 4,
+          "total_input_tokens": 781,
+          "total_cache_write_tokens": 0,
+          "total_cache_read_tokens": 0,
+          "total_output_tokens": 197,
+          "total_latency_ms": 20086.07,
+          "cache_hit_rate": 0.0,
+          "cost_usd": 0.0,
+          "uncached_cost_usd": 0.0,
+          "cache_savings_usd": 0.0,
+          "savings_pct": 0.0,
+          "low_hit_rate_flagged": false,
+          "low_hit_rate_calls": 0,
+          "miss_count": 0,
+          "diverged_segment_counts": {}
+        },
+        "multi_turn_bug_fix": {
+          "scope": "task",
+          "scope_id": "multi_turn_bug_fix",
+          "calls": 3,
+          "turn_count": 3,
+          "total_input_tokens": 1805,
+          "total_cache_write_tokens": 0,
+          "total_cache_read_tokens": 0,
+          "total_output_tokens": 138,
+          "total_latency_ms": 5680.26,
+          "cache_hit_rate": 0.0,
+          "cost_usd": 0.0,
+          "uncached_cost_usd": 0.0,
+          "cache_savings_usd": 0.0,
+          "savings_pct": 0.0,
+          "low_hit_rate_flagged": false,
+          "low_hit_rate_calls": 0,
+          "miss_count": 0,
+          "diverged_segment_counts": {}
+        },
+        "planner_subagent_fanout": {
+          "scope": "task",
+          "scope_id": "planner_subagent_fanout",
+          "calls": 3,
+          "turn_count": 3,
+          "total_input_tokens": 1196,
+          "total_cache_write_tokens": 0,
+          "total_cache_read_tokens": 0,
+          "total_output_tokens": 311,
+          "total_latency_ms": 9821.18,
+          "cache_hit_rate": 0.0,
+          "cost_usd": 0.0,
+          "uncached_cost_usd": 0.0,
+          "cache_savings_usd": 0.0,
+          "savings_pct": 0.0,
+          "low_hit_rate_flagged": false,
+          "low_hit_rate_calls": 0,
+          "miss_count": 0,
+          "diverged_segment_counts": {}
+        }
+      }
+    },
+    "simulated_anthropic_miss_and_savings": {
+      "session_metrics": {
+        "scope": "session",
+        "scope_id": "sim-ant",
+        "calls": 3,
+        "turn_count": 3,
+        "total_input_tokens": 7765,
+        "total_cache_write_tokens": 5000,
+        "total_cache_read_tokens": 2500,
+        "total_output_tokens": 275,
+        "total_latency_ms": 1850.0,
+        "cache_hit_rate": 0.322,
+        "cost_usd": 0.02442,
+        "uncached_cost_usd": 0.02742,
+        "cache_savings_usd": 0.003,
+        "savings_pct": 10.94,
+        "low_hit_rate_flagged": true,
+        "low_hit_rate_calls": 1,
+        "miss_count": 1,
+        "diverged_segment_counts": {
+          "tools": 1
+        }
+      },
+      "task_hit_metrics": {
+        "scope": "task",
+        "scope_id": "sim-task-main",
+        "calls": 2,
+        "turn_count": 2,
+        "total_input_tokens": 5070,
+        "total_cache_write_tokens": 2400,
+        "total_cache_read_tokens": 2500,
+        "total_output_tokens": 200,
+        "total_latency_ms": 1060.0,
+        "cache_hit_rate": 0.4931,
+        "cost_usd": 0.01326,
+        "uncached_cost_usd": 0.01821,
+        "cache_savings_usd": 0.00495,
+        "savings_pct": 27.18,
+        "low_hit_rate_flagged": false,
+        "low_hit_rate_calls": 0,
+        "miss_count": 0,
+        "diverged_segment_counts": {}
+      },
+      "task_miss_metrics": {
+        "scope": "task",
+        "scope_id": "sim-task-miss",
+        "calls": 1,
+        "turn_count": 3,
+        "total_input_tokens": 2695,
+        "total_cache_write_tokens": 2600,
+        "total_cache_read_tokens": 0,
+        "total_output_tokens": 75,
+        "total_latency_ms": 790.0,
+        "cache_hit_rate": 0.0,
+        "cost_usd": 0.01116,
+        "uncached_cost_usd": 0.00921,
+        "cache_savings_usd": -0.00195,
+        "savings_pct": -21.17,
+        "low_hit_rate_flagged": true,
+        "low_hit_rate_calls": 1,
+        "miss_count": 1,
+        "diverged_segment_counts": {
+          "tools": 1
+        }
+      },
+      "deliberate_tool_mutation_diagnosis": {
+        "missed": true,
+        "diverged_segments": [
+          "tools"
+        ],
+        "low_hit_rate_flag": true,
+        "provider_diagnostics_tooling": "Claude Console Prompt Cache Diagnostics (https://platform.claude.com/usage/cache) + response.usage.cache_creation{ephemeral_5m_input_tokens,ephemeral_1h_input_tokens}"
+      }
+    }
+  },
+  "baseline_comparison": {
+    "baseline_file": "BASELINE.json",
+    "pass_rate": {
+      "baseline": 1.0,
+      "current": 1.0,
+      "non_regression": true
+    },
+    "mean_turn2plus_prefix_match_rate": {
+      "baseline": 0.5452,
+      "current": 0.9433,
+      "delta": 0.3981
+    },
+    "latency_ms": {
+      "baseline": 43095.55,
+      "current": 42024.1,
+      "delta_ms": -1071.45,
+      "reduction_pct": 2.49
+    },
+    "structural_prefix_deltas": {
+      "claude_hook_coding": {
+        "baseline": 0.2265,
+        "current": 1.0,
+        "delta": 0.7735
+      },
+      "langgraph_coder_node": {
+        "baseline": 0.9854,
+        "current": 1.0,
+        "delta": 0.0146
+      },
+      "neural_agent_chat": {
+        "baseline": 0.9447,
+        "current": 1.0,
+        "delta": 0.0553
+      },
+      "jarvis_chat_brain": {
+        "baseline": 0.0661,
+        "current": 1.0,
+        "delta": 0.9339
+      },
+      "langgraph_planner_node": {
+        "baseline": 0.9843,
+        "current": 0.9017,
+        "delta": -0.0826
+      }
+    },
+    "provider_turn2_cost_savings": {
+      "anthropic": {
+        "model": "claude-sonnet-4-5",
+        "turn2_uncached_cost_usd": 0.015048,
+        "turn2_cached_cost_usd": 0.0061245,
+        "savings_usd": 0.0089235,
+        "savings_pct": 59.3
+      },
+      "openai": {
+        "model": "gpt-4.1",
+        "turn2_uncached_cost_usd": 0.009432,
+        "turn2_cached_cost_usd": 0.0044745,
+        "savings_usd": 0.0049575,
+        "savings_pct": 52.56
+      },
+      "gemini": {
+        "model": "gemini-3.8-flash",
+        "turn2_uncached_cost_usd": 0.003762,
+        "turn2_cached_cost_usd": 0.00153112,
+        "savings_usd": 0.00223088,
+        "savings_pct": 59.3
+      },
+      "groq": {
+        "model": "openai/gpt-oss-120b",
+        "turn2_uncached_cost_usd": 0.0007074,
+        "turn2_cached_cost_usd": 0.00045952,
+        "savings_usd": 0.00024788,
+        "savings_pct": 35.04
+      },
+      "deepseek": {
+        "model": "deepseek-chat",
+        "turn2_uncached_cost_usd": 0.00127932,
+        "turn2_cached_cost_usd": 0.00061832,
+        "savings_usd": 0.000661,
+        "savings_pct": 51.67
+      },
+      "openrouter": {
+        "model": "anthropic/claude-sonnet-4",
+        "turn2_uncached_cost_usd": 0.015048,
+        "turn2_cached_cost_usd": 0.0061245,
+        "savings_usd": 0.0089235,
+        "savings_pct": 59.3
+      }
+    }
+  },
+  "existing_suites_baseline": {
+    "desktop_live_suites": "Phase A-O PASS (15/15 suites offline SUTRA_SKIP_LIVE=1, Phase A 4 pass / 3 skipped)",
+    "desktop_ui_smoke": "PASS (test:ui Chromium layout/terminal/split/errorCard smoke)",
+    "python_selected_unit_and_conformance": "46/47 passed on 9-file subset (1 skipped TestCommandRouter::test_route_command); 2 pre-existing failures in test_destructive_action.py"
+  }
+}

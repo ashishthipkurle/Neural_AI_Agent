@@ -18,7 +18,7 @@ async function main() {
     console.log('=== Shilpi Parity Demo & Smoke Check ===');
 
     // 1. Source Inventories
-    const invMod = await import(pathToFileURL(path.join(rootDir, 'desktop', 'scripts', 'generate-inventories.mjs')).href);
+    const invMod = await import(pathToFileURL(path.join(rootDir, 'frontend', 'desktop', 'scripts', 'generate-inventories.mjs')).href);
     const inv = invMod.generateAllInventories(rootDir, { verify: true });
     if (!inv.ok) {
         throw new Error(`Inventory drift detected: ${inv.drifted.join(', ')}`);
@@ -26,14 +26,14 @@ async function main() {
     console.log(`[1/4] Inventories verified: ${JSON.stringify(inv.counts)}`);
 
     // 2. Standalone CLI status check (gracefully works even if daemon is offline)
-    const cliOut = execFileSync(process.execPath, [path.join(rootDir, 'cli', 'shilpi.mjs'), '--help'], {
+    const cliOut = execFileSync(process.execPath, [path.join(rootDir, 'tools', 'cli', 'shilpi.mjs'), '--help'], {
         cwd: rootDir,
         encoding: 'utf-8',
     });
     if (!cliOut.includes('shilpi')) {
         throw new Error('CLI help output unexpected');
     }
-    console.log('[2/4] Standalone CLI (`cli/shilpi.mjs`) ready.');
+    console.log('[2/4] Standalone CLI (`tools/cli/shilpi.mjs`) ready.');
 
     // 3. Documentation & Open Alternatives Contract
     for (const relDoc of ['README.md', 'docs/PARITY.md', 'docs/DECISIONS.md', 'docs/CONTRIBUTIONS_INVENTORY.csv']) {

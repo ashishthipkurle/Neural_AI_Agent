@@ -14,7 +14,7 @@ if [[ "${1:-}" == "--check" ]]; then
   git status --short
   echo "Current branch: $(git rev-parse --abbrev-ref HEAD)"
   echo "HEAD commit:    $(git rev-parse --short HEAD)"
-  node desktop/scripts/generate-inventories.mjs --verify
+  node frontend/desktop/scripts/generate-inventories.mjs --verify
   echo "Maintenance check OK."
   exit 0
 fi
@@ -46,7 +46,7 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 git rebase "$TARGET_REF"
-node desktop/scripts/generate-inventories.mjs --verify
-npm --prefix desktop run typecheck
-npm --prefix desktop test
+node frontend/desktop/scripts/generate-inventories.mjs --verify
+npm --prefix frontend/desktop run typecheck
+npm --prefix frontend/desktop test
 echo "Rebase onto $TARGET_REF completed and verified."

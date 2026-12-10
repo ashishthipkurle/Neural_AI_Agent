@@ -30,14 +30,14 @@ timeout /t 2 /nobreak > nul
 
 :: Start Python API server in new window
 echo [3/3] Starting Python API server (Indra) on port 8000...
-start "Python API Server" /D "%~dp0." cmd /k "set OLLAMA_VULKAN=1 && python -m agent.api_server"
+start "Python API Server" /D "%~dp0backend" cmd /k "set OLLAMA_VULKAN=1 && python -m agent.api_server"
 
 :: Wait a moment for Python to start
 timeout /t 5 /nobreak > nul
 
-:: Start React frontend in new window
+:: Start React frontend in new window (Python backend is managed by the terminal above)
 echo Starting React frontend on port 5173...
-start "React Frontend" /D "%~dp0desktop" cmd /k "npm run dev"
+start "React Frontend" /D "%~dp0frontend\desktop" cmd /k "set SHILPI_NO_AUTO_BACKEND=1 && npm run dev"
 
 echo.
 echo ============================================

@@ -1,0 +1,7 @@
+{
+  "mode": "pyinstaller-onedir",
+  "executable": "resources/backend/shilpi-backend/shilpi-backend.exe",
+  "pythonVersion": "Python 3.13.5",
+  "pyinstallerVersion": "6.22.3",
+  "builtAt": "2026-12-04T15:05:38.982Z"
+}

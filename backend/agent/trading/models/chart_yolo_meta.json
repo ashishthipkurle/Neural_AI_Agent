@@ -1,0 +1,32 @@
+{
+  "model_weights": "yolov8s.pt",
+  "imgsz": 640,
+  "classes": [
+    "doji",
+    "hammer",
+    "inverted_hammer",
+    "shooting_star",
+    "bullish_engulfing",
+    "bearish_engulfing",
+    "morning_star",
+    "evening_star",
+    "bullish_momentum",
+    "bearish_momentum",
+    "support_zone",
+    "resistance_zone"
+  ],
+  "val_metrics": {
+    "map50": 0.4966,
+    "map50_95": 0.4244,
+    "precision": 0.5143,
+    "recall": 0.5555
+  },
+  "test_metrics": {
+    "map50": 0.4914,
+    "map50_95": 0.4231,
+    "precision": 0.4913,
+    "recall": 0.5402
+  },
+  "onnx_file": "chart_yolo_best.onnx",
+  "pt_file": "chart_yolo_best.pt"
+}

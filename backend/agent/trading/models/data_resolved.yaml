@@ -1,0 +1,18 @@
+path: /kaggle/input/datasets/ashishthipkurle/sutra-yolo-chart-dataset
+train: images/train
+val: images/val
+test: images/test
+nc: 12
+names:
+- doji
+- hammer
+- inverted_hammer
+- shooting_star
+- bullish_engulfing
+- bearish_engulfing
+- morning_star
+- evening_star
+- bullish_momentum
+- bearish_momentum
+- support_zone
+- resistance_zone

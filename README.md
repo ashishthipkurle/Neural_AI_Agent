@@ -1,35 +1,56 @@
-# Shilpi (Neural AI Agent)
+# Sutra (Multi-Agent AI Workbench & OS)
 
-Local-first AI-native desktop IDE, coding agent daemon, trading workbench, workflow studio, CLI, SDKs, and external editor ACP companion powered by Electron, React, Monaco, FastAPI, and Ollama / BYOK LLM providers.
+> **New to this project?** Check [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md) for a plain-English map that anyone can understand in 30 seconds!
 
-## Key Capabilities
-- **AI-Native Code IDE**: Monaco editor with TypeScript/stdio LSP intelligence, Node/Python DAP debugging, 3-way merge conflict resolution, multi-root `.code-workspace` & Dev Container / WSL / SSH workspace support, `.ipynb` interactive notebooks, OSC 633/133 terminal shell integration & task runner, customizable keybindings, IDE profiles, localization & accessibility toggles, `@`-mentions, `/slash` commands, turn checkpoints, inline `Ctrl+K` edits, debounced FIM autocomplete, chat search/fork, extension theme conversion, and Open VSX + `.vsix` sideloading.
-- **Autonomous Coding & Agent Orchestration**: Planning mode & artifacts with inline review comments, parallel Git worktree subagents with PR creation & OS notifications, token/cost telemetry, `.agents` rules/skills/knowledge engine, lifecycle hooks (`PreToolUse`, `PostToolUse`, `OnStop`, `OnError`), Ed25519-signed plugin registry, and cron scheduler.
-- **Embedded Browser Subagent & MCP/ACP**: Visible embedded Chromium/CDP guest view with domain allowlists, untrusted web content fencing, instant takeover/stop, stdio/SSE MCP client, and stdio ACP agent server (`python -m agent.acp_server`) + [vscode-shilpi-acp](extensions/vscode-shilpi-acp/README.md).
-- **Security & Enterprise Governance**: OS keyring secret vault, execution presets, Sandbox Network-Off mode, prompt-injection guard, tamper-evident SHA-256 audit log (JSON/NDJSON/CSV export), admin `managed-policy.json` locks, OIDC/SSO domain policy, and data retention sweeps.
-- **Standalone Interfaces**: Headless/REPL CLI (`cli/shilpi.mjs`, `agent/cli.py`), Python/TypeScript SDKs (`sdk/python/shilpi_sdk.py`, `sdk/typescript/shilpiSdk.ts`), and paired Remote Control web UI.
+Sutra is a local-first AI assistant, coding IDE (**Sutra Code**), trading workbench (**Kubera**), security console (**Vajra**), workflow studio (**Setu**), mobile companion (**Android**), and standalone CLI/SDK suite powered by Electron, React, Monaco, FastAPI, Jetpack Compose, and Ollama / BYOK LLM providers.
 
-## Environment Bootstrap & Running
-1. Verify prerequisites:
-   - Windows: `powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1`
-   - macOS / Linux: `bash scripts/bootstrap.sh`
-2. Start backend + desktop app (Windows):
-   - Fresh startup: `.\start-all.bat`
-   - Safe restart (keeps Ollama warm unless `/all` is passed): `.\force-restart.bat`
-3. Verify tests & inventories:
-   - `npm --prefix desktop run typecheck`
-   - `npm --prefix desktop test` (offline unit suites across Phases A–O)
-   - `npm --prefix desktop run test:live` (full live LSP/DAP + unit suites across Phases A–O)
-   - `node desktop/scripts/generate-inventories.mjs --verify`
-   - `node scripts/demo.mjs` (offline parity smoke demo; pass `--live` when backend `:8000` is running)
+---
 
-## Architecture & Parity Documentation
+## Clean Folder Map (Backend vs Frontend)
+
+Everything is organized into **6 simple folders**:
+
+| Folder | What Lives Here |
+| --- | --- |
+| **`backend/`** | **The Brain & Server (Python)** — FastAPI API server (`agent/`), AI voice/vision models (`models/`), runtime databases & datasets (`data/`, gitignored), external libs (`libs/`), and `requirements.txt`. |
+| **`frontend/`** | **All User Apps** — `frontend/desktop/` (Windows/macOS/Linux Electron + React app) and `frontend/mobile/` (Android Kotlin + Jetpack Compose app). |
+| **`tools/`** | **CLI, SDKs & Editor Plugins** — Terminal CLI (`cli/shilpi.mjs`), Python & TypeScript SDKs (`sdk/`), and VS Code ACP extension (`extensions/vscode-shilpi-acp/`). |
+| **`tests/`** | **Automated Python Tests** — Unit (`unit/`), integration (`integration/`), prompt-caching evals (`evals/`), and older manual test scripts (`legacy/`). |
+| **`docs/`** | **Guides & Inventories** — Architecture notes (`PARITY.md`, `DECISIONS.md`), CSV inventories, and LLM caching benchmarks (`benchmarks/`). |
+| **`scripts/`** | **Setup & Helper Scripts** — Environment checks (`bootstrap.*`), database helpers, and demo runner (`demo.mjs`). |
+
+---
+
+## Quick Start (Windows)
+
+1. **First-time setup / verify tools:**
+   - `.\setup.bat` or `powershell -ExecutionPolicy Bypass -File scripts/bootstrap.ps1`
+2. **Start Sutra (Python Backend + Desktop App):**
+   - `.\start-all.bat`
+   - Fast safe restart (keeps Ollama warm): `.\force-restart.bat`
+3. **Run manually:**
+   - Backend server: `cd backend && python -m agent.api_server`
+   - Desktop app: `npm --prefix frontend/desktop run dev`
+4. **Run checks & tests:**
+   - `npm --prefix frontend/desktop run typecheck`
+   - `npm --prefix frontend/desktop test` (offline unit suites across Phases A–P)
+   - `npm --prefix frontend/desktop run test:ui` (headless UI smoke checks)
+   - `node frontend/desktop/scripts/generate-inventories.mjs --verify`
+   - `node scripts/demo.mjs`
+   - `pytest tests/unit`
+
+---
+
+## Documentation
+- [Beginner Project Structure Guide](PROJECT_STRUCTURE.md)
 - [Parity Matrix & Live Source Inventories](docs/PARITY.md) ([IPC](docs/IPC_INVENTORY.csv), [Settings](docs/SETTINGS_INVENTORY.csv), [Commands](docs/COMMANDS_INVENTORY.csv), [Contributions](docs/CONTRIBUTIONS_INVENTORY.csv), [UI](docs/UI_INVENTORY.md))
 - [Feature & Subsystem Architecture](docs/PARITY_AND_ARCHITECTURE.md)
 - [Design Decisions & Open Alternatives](docs/DECISIONS.md)
+- [Prompt Caching Guide & Benchmarks](docs/benchmarks/CACHING.md)
+
+---
 
 ## Known Non-Goals
-Shilpi deliberately excludes closed proprietary services and trademarks in favor of open, local-first alternatives:
-- **No Microsoft Marketplace or MS-proprietary extensions** — uses **Open VSX** and local `.vsix` sideloading.
-- **No GitHub Copilot or Microsoft/Google cloud telemetry & Settings Sync backends** — uses **Ollama**, bring-your-own API keys, open **MCP/ACP** protocols, and local file-based config migration.
-- **No copying of proprietary code, prompts, assets, or branding** from VS Code / Copilot / Antigravity.
+
+- **Not a multi-tenant SaaS server:** Sutra runs local-first on your machine with BYOK cloud keys or local Ollama models rather than hosting shared multi-user sandboxes.
+- **No proprietary VS Code closed binaries:** **Sutra Code** uses Monaco, Open VSX extensions, and ACP bridges without bundling proprietary cloud telemetry.

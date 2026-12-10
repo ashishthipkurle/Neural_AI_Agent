@@ -2,8 +2,8 @@
 import sqlite3
 import os
 
-for db_path in ['agent_data/trading.db', 'agent/trading.db']:
-    full = os.path.join(r'D:\All Projects\My AI Agent', db_path)
+for db_path in ['backend/data/runtime/trading.db', 'backend/data/runtime/checkpoints.db']:
+    full = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), db_path)
     if not os.path.exists(full):
         print(f"\n--- {db_path}: NOT FOUND ---")
         continue

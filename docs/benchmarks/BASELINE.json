@@ -1,0 +1,463 @@
+{
+  "phase": "phase0_baseline",
+  "generated_at_utc": "2026-12-02T20:31:04.015287+00:00",
+  "git_commit": "f02937e3",
+  "provider_pricing_verified_on": "2026-12-03",
+  "verified_provider_pricing": {
+    "ollama/qwen2.5:1.5b": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 0.0,
+      "output_per_1m": 0.0,
+      "cache_write_5m_per_1m": 0.0,
+      "cache_read_per_1m": 0.0,
+      "min_cache_tokens": 0,
+      "caching_mode": "implicit_kv_prefix"
+    },
+    "anthropic/claude-sonnet-4-5": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cache_write_5m_per_1m": 3.75,
+      "cache_write_1h_per_1m": 6.0,
+      "cache_read_per_1m": 0.3,
+      "min_cache_tokens": 1024,
+      "caching_mode": "explicit_or_automatic_breakpoint"
+    },
+    "openai/gpt-4.1": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 2.0,
+      "output_per_1m": 8.0,
+      "cache_write_5m_per_1m": 2.0,
+      "cache_read_per_1m": 0.5,
+      "min_cache_tokens": 1024,
+      "caching_mode": "implicit_prefix_128_step"
+    },
+    "gemini/gemini-3.8-flash": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 0.75,
+      "output_per_1m": 3.75,
+      "cache_write_5m_per_1m": 0.75,
+      "cache_read_per_1m": 0.075,
+      "min_cache_tokens": 4096,
+      "caching_mode": "implicit_prefix"
+    },
+    "groq/openai/gpt-oss-120b": {
+      "verified_on": "2026-12-03",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "cache_write_5m_per_1m": 0.15,
+      "cache_read_per_1m": 0.075,
+      "min_cache_tokens": 1024,
+      "caching_mode": "implicit_volatile_memory"
+    }
+  },
+  "structural_prefix_audit": {
+    "claude_hook_coding": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 4710,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 4845,
+          "lcp_chars": 1097,
+          "prefix_match_rate": 0.2329,
+          "first_diff_offset": 1097
+        },
+        {
+          "turn": 3,
+          "chars": 4982,
+          "lcp_chars": 1097,
+          "prefix_match_rate": 0.2264,
+          "first_diff_offset": 1097
+        },
+        {
+          "turn": 4,
+          "chars": 5119,
+          "lcp_chars": 1097,
+          "prefix_match_rate": 0.2202,
+          "first_diff_offset": 1097
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 0.2265,
+      "primary_cache_breaker": "open_list + active_snippet placed at top of _build_system_prompt()"
+    },
+    "langgraph_coder_node": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 28869,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 28891,
+          "lcp_chars": 28785,
+          "prefix_match_rate": 0.9971,
+          "first_diff_offset": 28785
+        },
+        {
+          "turn": 3,
+          "chars": 28904,
+          "lcp_chars": 27824,
+          "prefix_match_rate": 0.9631,
+          "first_diff_offset": 27824
+        },
+        {
+          "turn": 4,
+          "chars": 28917,
+          "lcp_chars": 28789,
+          "prefix_match_rate": 0.996,
+          "first_diff_offset": 28789
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 0.9854,
+      "primary_cache_breaker": "date, git_status, directory_tree embedded inside CODER_PROMPT SystemMessage (+periodic _compact_context rewrite)"
+    },
+    "neural_agent_chat": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 1750,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 1814,
+          "lcp_chars": 1693,
+          "prefix_match_rate": 0.9674,
+          "first_diff_offset": 1693
+        },
+        {
+          "turn": 3,
+          "chars": 1814,
+          "lcp_chars": 1693,
+          "prefix_match_rate": 0.9333,
+          "first_diff_offset": 1693
+        },
+        {
+          "turn": 4,
+          "chars": 1814,
+          "lcp_chars": 1693,
+          "prefix_match_rate": 0.9333,
+          "first_diff_offset": 1693
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 0.9447,
+      "primary_cache_breaker": "{user_context} + Current time (minute precision) + last_tps appended to system_prompt; history omitted"
+    },
+    "jarvis_chat_brain": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 12822,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 12822,
+          "lcp_chars": 848,
+          "prefix_match_rate": 0.0661,
+          "first_diff_offset": 848
+        },
+        {
+          "turn": 3,
+          "chars": 12822,
+          "lcp_chars": 848,
+          "prefix_match_rate": 0.0661,
+          "first_diff_offset": 848
+        },
+        {
+          "turn": 4,
+          "chars": 12822,
+          "lcp_chars": 848,
+          "prefix_match_rate": 0.0661,
+          "first_diff_offset": 848
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 0.0661,
+      "primary_cache_breaker": "{CURRENT_TIME} + {LOADED_MEMORY} placed at lines 21-22 (~char 580) of 12.8KB system_prompt.txt"
+    },
+    "langgraph_planner_node": {
+      "turns": [
+        {
+          "turn": 1,
+          "chars": 1492,
+          "lcp_chars": 0,
+          "prefix_match_rate": 0.0
+        },
+        {
+          "turn": 2,
+          "chars": 1510,
+          "lcp_chars": 1459,
+          "prefix_match_rate": 0.9779,
+          "first_diff_offset": 1459
+        },
+        {
+          "turn": 3,
+          "chars": 1528,
+          "lcp_chars": 1496,
+          "prefix_match_rate": 0.9907,
+          "first_diff_offset": 1496
+        }
+      ],
+      "mean_turn2plus_prefix_match_rate": 0.9843,
+      "primary_cache_breaker": "{cwd}, {date}, {directory_tree} inside PLANNER_SYSTEM_PROMPT"
+    }
+  },
+  "live_eval": {
+    "tasks": [
+      {
+        "task_id": "multi_turn_code_gen",
+        "description": "3-turn Python utility generation via ClaudeCodeHookEngine prompt",
+        "model": "qwen2.5:1.5b",
+        "turns": 3,
+        "input_tokens": 2446,
+        "output_tokens": 74,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "prefix_byte_match_rate_turn2plus": 0.1089,
+        "latency_ms": 15068.56,
+        "prompt_eval_ms": 3021.42,
+        "cost_usd": 0.0,
+        "counterfactual_uncached_cost_usd": {
+          "anthropic/claude-sonnet-4-5": 0.008448,
+          "openai/gpt-4.1": 0.005484,
+          "gemini/gemini-3.8-flash": 0.002112,
+          "groq/openai/gpt-oss-120b": 0.0004113
+        },
+        "passed": true,
+        "pass_rate": 1.0,
+        "check_detail": "outputs=3",
+        "per_turn": [
+          {
+            "turn": 1,
+            "input_tokens": 737,
+            "output_tokens": 24,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.0,
+            "latency_ms": 11780.08,
+            "prompt_eval_ms": 1043.38
+          },
+          {
+            "turn": 2,
+            "input_tokens": 815,
+            "output_tokens": 32,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.1083,
+            "latency_ms": 1719.71,
+            "prompt_eval_ms": 942.37
+          },
+          {
+            "turn": 3,
+            "input_tokens": 894,
+            "output_tokens": 18,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.1094,
+            "latency_ms": 1568.77,
+            "prompt_eval_ms": 1035.67
+          }
+        ]
+      },
+      {
+        "task_id": "intent_classification_batch",
+        "description": "4-call JSON parse_intent batch via LLMInterface",
+        "model": "qwen2.5:1.5b",
+        "turns": 4,
+        "input_tokens": 737,
+        "output_tokens": 194,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "prefix_byte_match_rate_turn2plus": 0.2486,
+        "latency_ms": 18601.71,
+        "prompt_eval_ms": 812.14,
+        "cost_usd": 0.0,
+        "counterfactual_uncached_cost_usd": {
+          "anthropic/claude-sonnet-4-5": 0.005121,
+          "openai/gpt-4.1": 0.003026,
+          "gemini/gemini-3.8-flash": 0.00128025,
+          "groq/openai/gpt-oss-120b": 0.00022695
+        },
+        "passed": true,
+        "pass_rate": 1.0,
+        "check_detail": "valid_json=4/4",
+        "per_turn": [
+          {
+            "turn": 1,
+            "input_tokens": 187,
+            "output_tokens": 50,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.0,
+            "latency_ms": 4870.79,
+            "prompt_eval_ms": 209.34
+          },
+          {
+            "turn": 2,
+            "input_tokens": 183,
+            "output_tokens": 55,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.2486,
+            "latency_ms": 5262.33,
+            "prompt_eval_ms": 202.72
+          },
+          {
+            "turn": 3,
+            "input_tokens": 183,
+            "output_tokens": 47,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.2486,
+            "latency_ms": 4658.76,
+            "prompt_eval_ms": 200.28
+          },
+          {
+            "turn": 4,
+            "input_tokens": 184,
+            "output_tokens": 42,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.2486,
+            "latency_ms": 3809.83,
+            "prompt_eval_ms": 199.8
+          }
+        ]
+      },
+      {
+        "task_id": "multi_turn_bug_fix",
+        "description": "3-turn bug diagnosis using CODER_PROMPT_COMPACT",
+        "model": "qwen2.5:1.5b",
+        "turns": 3,
+        "input_tokens": 1550,
+        "output_tokens": 93,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "prefix_byte_match_rate_turn2plus": 0.8777,
+        "latency_ms": 2917.43,
+        "prompt_eval_ms": 970.08,
+        "cost_usd": 0.0,
+        "counterfactual_uncached_cost_usd": {
+          "anthropic/claude-sonnet-4-5": 0.006045,
+          "openai/gpt-4.1": 0.003844,
+          "gemini/gemini-3.8-flash": 0.00151125,
+          "groq/openai/gpt-oss-120b": 0.0002883
+        },
+        "passed": true,
+        "pass_rate": 1.0,
+        "check_detail": "turns_nonempty=3/3",
+        "per_turn": [
+          {
+            "turn": 1,
+            "input_tokens": 453,
+            "output_tokens": 23,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.0,
+            "latency_ms": 1028.92,
+            "prompt_eval_ms": 494.25
+          },
+          {
+            "turn": 2,
+            "input_tokens": 510,
+            "output_tokens": 47,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.9158,
+            "latency_ms": 1071.94,
+            "prompt_eval_ms": 196.32
+          },
+          {
+            "turn": 3,
+            "input_tokens": 587,
+            "output_tokens": 23,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.8396,
+            "latency_ms": 816.57,
+            "prompt_eval_ms": 279.51
+          }
+        ]
+      },
+      {
+        "task_id": "planner_subagent_fanout",
+        "description": "3-task PLANNER_SYSTEM_PROMPT subagent fanout",
+        "model": "qwen2.5:1.5b",
+        "turns": 3,
+        "input_tokens": 1172,
+        "output_tokens": 366,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "prefix_byte_match_rate_turn2plus": 0.9456,
+        "latency_ms": 6507.85,
+        "prompt_eval_ms": 594.95,
+        "cost_usd": 0.0,
+        "counterfactual_uncached_cost_usd": {
+          "anthropic/claude-sonnet-4-5": 0.009006,
+          "openai/gpt-4.1": 0.005272,
+          "gemini/gemini-3.8-flash": 0.0022515,
+          "groq/openai/gpt-oss-120b": 0.0003954
+        },
+        "passed": true,
+        "pass_rate": 1.0,
+        "check_detail": "plans_generated=3/3",
+        "per_turn": [
+          {
+            "turn": 1,
+            "input_tokens": 392,
+            "output_tokens": 160,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.0,
+            "latency_ms": 2956.54,
+            "prompt_eval_ms": 429.53
+          },
+          {
+            "turn": 2,
+            "input_tokens": 390,
+            "output_tokens": 145,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.9438,
+            "latency_ms": 2387.57,
+            "prompt_eval_ms": 84.46
+          },
+          {
+            "turn": 3,
+            "input_tokens": 390,
+            "output_tokens": 61,
+            "cache_read_tokens": 0,
+            "prefix_match_rate": 0.9474,
+            "latency_ms": 1163.74,
+            "prompt_eval_ms": 80.96
+          }
+        ]
+      }
+    ],
+    "summary": {
+      "total_tasks": 4,
+      "passed_tasks": 4,
+      "overall_pass_rate": 1.0,
+      "total_input_tokens": 5905,
+      "total_output_tokens": 727,
+      "total_cache_write_tokens": 0,
+      "total_cache_read_tokens": 0,
+      "overall_cache_hit_rate": 0.0,
+      "mean_turn2plus_prefix_match_rate": 0.5452,
+      "total_latency_ms": 43095.55,
+      "total_actual_cost_usd": 0.0,
+      "counterfactual_uncached_cost_usd": {
+        "anthropic/claude-sonnet-4-5": 0.02862,
+        "openai/gpt-4.1": 0.017626,
+        "gemini/gemini-3.8-flash": 0.007155,
+        "groq/openai/gpt-oss-120b": 0.00132195
+      }
+    }
+  },
+  "existing_suites_baseline": {
+    "desktop_live_suites": "Phase A-O PASS (15/15 suites, 73/73 subtests, 0 skipped, commit f02937e3)",
+    "desktop_ui_smoke": "PASS (test:ui Chromium layout/terminal/split/errorCard smoke)",
+    "python_selected_unit_and_conformance": "47/49 passed (1 skipped coroutine test; 2 pre-existing failures in test_architecture_conformance.py and test_code_executor.py)"
+  }
+}

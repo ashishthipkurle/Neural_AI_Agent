@@ -91,7 +91,7 @@ echo [Step 3/7] Installing Core Python Libraries...
 :: Install PyTorch (Universal - compatible with 3.11+)
 :: Using generic pip install, but forcing index-url if needed usually.
 :: For compatibility, we try standard install first.
-pip install -r requirements.txt
+pip install -r backend\requirements.txt
 
 :: -----------------------------------------------------------------------------
 :: 4. CHATTERBOX SPECIFIC SETUP
@@ -126,7 +126,7 @@ if %errorlevel% neq 0 (
 :: -----------------------------------------------------------------------------
 echo.
 echo [Step 5/6] Downloading AI Models (Vosk, YOLO, Embeddings)...
-python setup_models.py
+python backend\setup_models.py
 
 :: -----------------------------------------------------------------------------
 :: 6. OLLAMA SETUP
@@ -147,11 +147,11 @@ if %errorlevel% equ 0 (
 echo.
 echo [Step 7/7] Building Desktop Application...
 
-if exist "desktop\package.json" (
-    cd desktop
+if exist "frontend\desktop\package.json" (
+    cd frontend\desktop
     echo [INFO] Installing NPM packages...
     call npm install --silent
-    cd ..
+    cd ..\..
     echo [OK] Desktop App ready.
 )
 

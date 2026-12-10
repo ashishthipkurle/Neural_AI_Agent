@@ -32,8 +32,8 @@ if ($Check) {
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
-    npm --prefix desktop install
-    npm --prefix desktop run typecheck
+    npm --prefix frontend/desktop install
+    npm --prefix frontend/desktop run typecheck
     Write-Host 'Bootstrap complete. Launch Shilpi with .\start-all.bat or .\force-restart.bat'
 } finally {
     Pop-Location

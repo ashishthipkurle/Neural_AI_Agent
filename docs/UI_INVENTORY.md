@@ -1,22 +1,33 @@
 # Shilpi UI Component Inventory
 
-Auto-generated from `desktop/src/renderer/src/components/`. Do not hand-edit.
+Auto-generated from `frontend/desktop/src/renderer/src/components/`. Do not hand-edit.
 
-Total UI component/module files: **143** across **7** surface groups.
+Total UI component/module files: **172** across **7** surface groups.
 
-## CodeEditor (53)
+## CodeEditor (81)
 
 - `CodeEditor/ActivityRail.tsx`
+- `CodeEditor/AgentComposer.tsx`
 - `CodeEditor/AgentManagerModal.tsx`
+- `CodeEditor/AgentMarkdownAndIcons.tsx`
 - `CodeEditor/AgentPanel.tsx`
+- `CodeEditor/AgentPanelHeader.tsx`
+- `CodeEditor/AgentPendingPatchesTray.tsx`
+- `CodeEditor/AgentTurnList.tsx`
 - `CodeEditor/ArtifactViewerModal.tsx`
 - `CodeEditor/BrowserPane.tsx`
 - `CodeEditor/CheckpointUI.tsx`
+- `CodeEditor/CodeEditorModals.tsx`
 - `CodeEditor/CodeEditorView.tsx`
 - `CodeEditor/CopilotModeSelector.tsx`
 - `CodeEditor/CustomTitleBar.tsx`
 - `CodeEditor/DebugSidebar.tsx`
+- `CodeEditor/DetachedEditorWindow.tsx`
 - `CodeEditor/DiffPreview.tsx`
+- `CodeEditor/EditorBottomPanel.tsx`
+- `CodeEditor/EditorCenterColumn.tsx`
+- `CodeEditor/EditorSidebarPane.tsx`
+- `CodeEditor/ExtensionHostOverlay.tsx`
 - `CodeEditor/ExtensionsPanel.tsx`
 - `CodeEditor/FileExplorer.tsx`
 - `CodeEditor/GitGraphTab.tsx`
@@ -24,6 +35,7 @@ Total UI component/module files: **143** across **7** surface groups.
 - `CodeEditor/InlineEditWidget.tsx`
 - `CodeEditor/LanguageSelectorModal.tsx`
 - `CodeEditor/MentionSlashPopover.tsx`
+- `CodeEditor/ModelCompanyIcon.tsx`
 - `CodeEditor/NewFileModal.tsx`
 - `CodeEditor/NewProjectModal.tsx`
 - `CodeEditor/NextEditPanel.tsx`
@@ -34,6 +46,7 @@ Total UI component/module files: **143** across **7** surface groups.
 - `CodeEditor/SearchSidebar.tsx`
 - `CodeEditor/SettingsModal.tsx`
 - `CodeEditor/SourceControlSidebar.tsx`
+- `CodeEditor/SplitEditorGrid.tsx`
 - `CodeEditor/StatusBar.tsx`
 - `CodeEditor/TaskRunnerModal.tsx`
 - `CodeEditor/TerminalPanel.tsx`
@@ -51,12 +64,27 @@ Total UI component/module files: **143** across **7** surface groups.
 - `CodeEditor/inlineCompletionEngine.ts`
 - `CodeEditor/languages/registerLanguageCompletions.ts`
 - `CodeEditor/languages/registerLspBridge.ts`
+- `CodeEditor/languages/textmateToMonarch.ts`
 - `CodeEditor/mentionSlashTypes.ts`
 - `CodeEditor/nextEditSuggestions.ts`
 - `CodeEditor/notebookHelpers.ts`
+- `CodeEditor/sessionPersistence.ts`
 - `CodeEditor/tabManager.ts`
 - `CodeEditor/terminalShellIntegration.ts`
 - `CodeEditor/turnProgressHelpers.ts`
+- `CodeEditor/useAgentExecutionController.ts`
+- `CodeEditor/useChatSessionAndModelController.ts`
+- `CodeEditor/useCheckpointAndTabController.ts`
+- `CodeEditor/useDebugAndTestController.ts`
+- `CodeEditor/useDiffAndConflictController.ts`
+- `CodeEditor/useEditorTabsAndSplitController.ts`
+- `CodeEditor/useExtensionHost.ts`
+- `CodeEditor/useInlineEditController.ts`
+- `CodeEditor/usePlanAndPatchController.ts`
+- `CodeEditor/useProjectPagesController.ts`
+- `CodeEditor/useSourceControlAndTasksController.ts`
+- `CodeEditor/useWorkbenchCommands.ts`
+- `CodeEditor/useWorkspaceTreeController.ts`
 - `CodeEditor/workspaceDrag.ts`
 - `CodeEditor/workspaceTreeHelpers.ts`
 
@@ -127,7 +155,7 @@ Total UI component/module files: **143** across **7** surface groups.
 - `Dashboard/TradingTerminal.tsx`
 - `Dashboard/WorkflowBuilderView.tsx`
 
-## Root (12)
+## Root (13)
 
 - `AIGlobe.tsx`
 - `Composer.tsx`
@@ -138,6 +166,7 @@ Total UI component/module files: **143** across **7** surface groups.
 - `Sidebar.tsx`
 - `SidebarIcons.tsx`
 - `SuggestionChips.tsx`
+- `SutraLogo.tsx`
 - `TerminalPanel.tsx`
 - `TopBar.tsx`
 - `VoiceOverlay.tsx`
