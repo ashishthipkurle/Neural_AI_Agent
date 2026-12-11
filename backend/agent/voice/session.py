@@ -594,8 +594,12 @@ class VoiceSession:
     async def speak(self, text, emotion=None, wait=True, suppress_sync=False, preferred_lang=None):
         """Non-blocking TTS playback with real-time FFT spectrum broadcast and multilingual routing."""
         if not text or not str(text).strip() or self._speech_cancel or self._turn_cancelled:
+            if self.state == "SPEAKING":
+                self.set_state("IDLE", level=0.0)
             return
         my_turn_id = self._current_turn_id
+        speech_gen = getattr(self, "_speech_generation", 0) + 1
+        self._speech_generation = speech_gen
         clean_preview = " ".join(str(text).replace("*", "").replace("#", "").replace("`", "").split())[:220]
         self._last_reply_preview = clean_preview
         lang_hint = preferred_lang or detect_language_hint(text, preferred_lang=self._last_spoken_lang or self.language)[0]
@@ -609,7 +613,7 @@ class VoiceSession:
         )
         try:
             def _on_level(rms: float, spectrum: list):
-                if self.state == "SPEAKING" and self._current_turn_id == my_turn_id:
+                if self.state == "SPEAKING" and getattr(self, "_speech_generation", 0) == speech_gen:
                     self.events.publish(state="SPEAKING", level=rms, spectrum=spectrum)
 
             if emotion:
@@ -621,14 +625,20 @@ class VoiceSession:
                     self._emotion_controller = ec
                 em_str = ec.detect_emotion(text).value
             await asyncio.to_thread(self.tts.speak, text, em_str, True, _on_level, lang_hint)
+        except Exception as tts_err:
+            logger.warning(f"TTS playback failed cleanly: {tts_err}")
         finally:
             try:
                 self.audio.clear_buffer()
             except Exception:
                 pass
             self.last_interaction_time = time.time()
-            if self._current_turn_id == my_turn_id and self.state == "SPEAKING":
-                self.set_state("ACTING" if (self._keep_acting and not self._turn_cancelled) else "IDLE", level=0.0)
+            if self.state == "SPEAKING" and getattr(self, "_speech_generation", 0) == speech_gen:
+                same_turn = self._current_turn_id == my_turn_id
+                self.set_state(
+                    "ACTING" if (same_turn and self._keep_acting and not self._turn_cancelled) else "IDLE",
+                    level=0.0,
+                )
 
     async def _speech_worker(self):
         """Play queued real-time task cues sequentially without overlap."""

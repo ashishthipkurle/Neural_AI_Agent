@@ -1,9 +1,9 @@
 """
-Local ONNX Inference Wrapper for the Trained Candlestick & Signal Vision Model.
+Local ONNX Inference Wrapper for the Trained Drishti-Net Candlestick & Signal Vision Model.
 
-Loads `chart_vision_model.onnx` + `chart_vision_meta.json` (exported from Colab/Kaggle
-by `train_chart_vision.py`) using `onnxruntime` on CPU, and gracefully reports
-unavailable when weights have not been placed in `agent/trading/models/` yet.
+Loads `drishti_net.onnx` + `drishti_net_meta.json` (exported from Colab/Kaggle
+by `train_chart_vision.py`, with fallback to legacy `chart_vision_model.onnx`) using
+`onnxruntime` on CPU, and gracefully reports unavailable when weights are missing.
 """
 
 from __future__ import annotations
@@ -52,11 +52,15 @@ class ChartVisionClassifier:
 
     @property
     def onnx_path(self) -> Path:
-        return self.model_dir / "chart_vision_model.onnx"
+        primary = self.model_dir / "drishti_net.onnx"
+        legacy = self.model_dir / "chart_vision_model.onnx"
+        return primary if (primary.exists() or not legacy.exists()) else legacy
 
     @property
     def meta_path(self) -> Path:
-        return self.model_dir / "chart_vision_meta.json"
+        primary = self.model_dir / "drishti_net_meta.json"
+        legacy = self.model_dir / "chart_vision_meta.json"
+        return primary if (primary.exists() or not legacy.exists()) else legacy
 
     def _ensure_loaded(self) -> bool:
         if not ORT_AVAILABLE or ort is None:
@@ -99,6 +103,7 @@ class ChartVisionClassifier:
         loaded = self._ensure_loaded()
         return {
             "available": loaded,
+            "model_name": self._meta.get("model_name", "Drishti-Net"),
             "onnxruntime_installed": ORT_AVAILABLE,
             "model_path": str(self.onnx_path),
             "meta_path": str(self.meta_path),
@@ -140,6 +145,7 @@ class ChartVisionClassifier:
 
             return {
                 "available": True,
+                "model_name": self._meta.get("model_name", "Drishti-Net"),
                 "backbone": self._meta.get("backbone", "unknown"),
                 "pattern_label": pat_classes[pat_idx] if pat_idx < len(pat_classes) else "unknown",
                 "pattern_confidence": round(float(pat_probs[pat_idx]), 4),

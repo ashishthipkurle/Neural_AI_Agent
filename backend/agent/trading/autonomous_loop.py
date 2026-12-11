@@ -42,6 +42,7 @@ class AutonomousTradingLoop:
         "max_portfolio_exposure": 0.25,
         "initial_capital": 10000,
         "strategies_enabled": ["trend_following", "mean_reversion", "breakout", "faiss_pattern"],
+        "min_setup_grade": "A",  # Multi-Confluence A+ gate minimum ('A+', 'A', or 'B')
         "demo_mode": False,  # Fast loop for live demos only (separate from paper mode)
     }
 
@@ -584,14 +585,33 @@ class AutonomousTradingLoop:
                 except Exception:
                     pass
 
-                # Evaluate trained Chart Vision (EfficientNet-B0 + YOLOv8s) on live bars
+                # Evaluate ML Predictor once per symbol so Chart Vision + OMS share it
+                ml_prediction = None
+                if self.ml_predictor and len(ohlcv.get("closes") or []) >= 100:
+                    try:
+                        ml_prediction = self.ml_predictor.predict(
+                            ohlcv["closes"],
+                            ohlcv["highs"],
+                            ohlcv["lows"],
+                            ohlcv.get("volumes", []),
+                            ohlcv.get("opens", ohlcv["closes"]),
+                        )
+                    except Exception as ml_err:
+                        self.logger.debug(f"ML prediction skipped for {symbol}: {ml_err}")
+
+                # Evaluate trained Chart Vision (EfficientNet-B0 + YOLOv8s + Confluence)
                 chart_vision = None
                 try:
                     from agent.trading.chart_vision_bridge import evaluate_ohlcv_chart_vision
 
                     ts_list = [int(b.get("timestamp", 0)) for b in bars]
                     chart_vision = evaluate_ohlcv_chart_vision(
-                        ohlcv, symbol=symbol, timeframe="15m", timestamps=ts_list
+                        ohlcv,
+                        symbol=symbol,
+                        timeframe="15m",
+                        timestamps=ts_list,
+                        ml_prediction=ml_prediction,
+                        regime=regime,
                     )
                     if chart_vision and chart_vision.get("available"):
                         self._latest_vision_by_symbol[symbol] = chart_vision
@@ -609,8 +629,15 @@ class AutonomousTradingLoop:
 
                 # Process signals through 16-gate OMS
                 for signal in signals:
-                    # Enrich signal with multi-source data including Chart Vision
-                    signal = self._enrich_signal(signal, symbol, regime, chart_vision=chart_vision)
+                    # Enrich signal with multi-source data including Chart Vision & A+ Confluence
+                    signal = self._enrich_signal(
+                        signal,
+                        symbol,
+                        regime,
+                        chart_vision=chart_vision,
+                        ohlcv=ohlcv,
+                        ml_prediction=ml_prediction,
+                    )
 
                     result = self.order_manager.process_signal(signal)
                     if result.get("status") == "EXECUTED":
@@ -779,19 +806,22 @@ class AutonomousTradingLoop:
         symbol: str,
         regime: str,
         chart_vision: Optional[Dict[str, Any]] = None,
+        ohlcv: Optional[Dict[str, Any]] = None,
+        ml_prediction: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Enrich a raw strategy signal with:
         1. TradingAgents conviction score
         2. Learning Engine historical win rate
         3. Trained Chart Vision (YOLOv8s + EfficientNet-B0) confirmation
-        4. LLM Pre-Trade Reviewer advisory
+        4. Multi-Confluence A+ Setup gating (trend, S/R, momentum, volume, ML, R:R)
+        5. LLM Pre-Trade Reviewer advisory
         """
         direction = signal.get("direction", "LONG")
         strategy = signal.get("strategy_name", "")
 
         # 1. TradingAgents conviction
-        if self.ta_adapter and self.ta_adapter.is_available:
+        if getattr(self, "ta_adapter", None) and self.ta_adapter.is_available:
             try:
                 ta_result = self.ta_adapter.analyze(symbol)
                 signal["ta_conviction"] = ta_result.get("conviction", 0.5)
@@ -800,7 +830,7 @@ class AutonomousTradingLoop:
                 self.logger.debug(f"TA enrichment failed: {e}")
 
         # 2. Historical win rate from Learning Engine
-        if self.learning_engine:
+        if getattr(self, "learning_engine", None):
             try:
                 win_rate = self.learning_engine.get_historical_win_rate(strategy, regime)
                 signal["historical_win_rate"] = win_rate
@@ -825,8 +855,58 @@ class AutonomousTradingLoop:
             elif opposed:
                 signal["confidence"] = round(max(0.0, old_conf - 0.06 * cv_conf), 4)
 
-        # 4. LLM Pre-Trade Reviewer (advisory only)
-        if self.llm_reviewer:
+        # 4. Multi-Confluence A+ Setup Gate (when OHLCV context is supplied)
+        if ohlcv and len(ohlcv.get("closes") or []) >= 20:
+            try:
+                from agent.trading.confluence_engine import evaluate_trade_confluence, grade_meets_minimum
+
+                conf_res = evaluate_trade_confluence(
+                    ohlcv=ohlcv,
+                    direction=direction,
+                    chart_vision=chart_vision,
+                    ml_prediction=ml_prediction,
+                    ta_conviction=signal.get("ta_conviction"),
+                    regime=regime,
+                    entry_price=float(signal.get("entry_price") or 0.0),
+                    stop_price=float(signal.get("stop_price") or 0.0),
+                    target_price=float(signal.get("target_price") or 0.0),
+                )
+                if conf_res.get("available"):
+                    signal["confluence_score"] = conf_res["confluence_score"]
+                    signal["setup_grade"] = conf_res["setup_grade"]
+                    signal["confluence_checks"] = conf_res["checks"]
+                    signal["confluence_summary"] = conf_res["summary"]
+                    signal["rr_ratio"] = conf_res["rr_ratio"]
+                    if ml_prediction and ml_prediction.get("direction"):
+                        signal["ml_evaluated"] = True
+                        signal["ml_conflict"] = bool(conf_res.get("ml_conflict", False))
+                        signal["ml_agreed"] = not signal["ml_conflict"]
+
+                    base_conf = float(signal.get("confidence", 0.5))
+                    signal["confidence"] = round(
+                        max(0.0, min(1.0, base_conf * 0.40 + conf_res["confluence_score"] * 0.60)),
+                        4,
+                    )
+
+                    min_grade = str((getattr(self, "config", None) or {}).get("min_setup_grade", "A")).upper()
+                    if (
+                        conf_res.get("recommended_action") == "HOLD"
+                        or conf_res.get("pattern_conflict")
+                        or not grade_meets_minimum(conf_res["setup_grade"], min_grade)
+                    ):
+                        signal["confluence_blocked"] = True
+                        block_reasons = list(conf_res.get("blockers") or [])
+                        signal["confluence_block_reason"] = (
+                            f"Setup {conf_res['setup_grade']} below {min_grade} gate: "
+                            + (block_reasons[0] if block_reasons else conf_res["summary"])
+                        )
+                    else:
+                        signal["confluence_blocked"] = False
+            except Exception as conf_err:
+                self.logger.debug(f"Confluence gate skipped for {symbol}: {conf_err}")
+
+        # 5. LLM Pre-Trade Reviewer (advisory only)
+        if getattr(self, "llm_reviewer", None):
             try:
                 review = self.llm_reviewer.review(
                     signal,

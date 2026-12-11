@@ -4,14 +4,16 @@ import { useTradingStore } from '../../../store/tradingStore';
 import { getBackendBaseUrl } from '../../../lib/backendUrl';
 
 const SOURCE_LABELS: Record<string, string> = {
+  confluence: 'A+ Confluence gate',
   technical: 'Technical signal',
   ta_conviction: 'TradingAgents AI',
-  ml_model: 'ML predictor',
-  chart_vision: 'Chart Vision (YOLO + CNN)',
+  ml_model: 'Kubera ML predictor',
+  chart_vision: 'Kubera Vision (Drishti + Rekha)',
   historical: 'Historical win rate',
 };
 
 const SOURCE_COLORS: Record<string, string> = {
+  confluence: '#10b981',
   technical: '#0f9d74',
   ta_conviction: '#0369a1',
   ml_model: '#7c4dff',
@@ -62,13 +64,15 @@ export default function IntelligencePanel() {
   };
 
   const weights = symbolIntelligence?.weights || {
-    technical: 0.30,
-    ta_conviction: 0.25,
-    ml_model: 0.20,
+    confluence: 0.25,
+    technical: 0.20,
+    ta_conviction: 0.20,
+    ml_model: 0.12,
     chart_vision: 0.15,
-    historical: 0.10,
+    historical: 0.08,
   };
   const scores = symbolIntelligence?.scores || {
+    confluence: 0,
     technical: 0,
     ta_conviction: 0,
     ml_model: 0,
@@ -77,6 +81,7 @@ export default function IntelligencePanel() {
   };
   const debate = symbolIntelligence?.debate;
   const chartVision = symbolIntelligence?.chart_vision;
+  const confluence = symbolIntelligence?.confluence || chartVision?.confluence;
 
   return (
     <div className="flex flex-col gap-3 select-none">
@@ -174,12 +179,69 @@ export default function IntelligencePanel() {
         )}
       </div>
 
-      {/* 2b. Trained Chart Vision (YOLOv8s + EfficientNet-B0) */}
+      {/* 2b. Setup Confluence Checklist (A+ Gate) */}
+      {confluence && confluence.available && (
+        <div className="glass-surface rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass p-3.5">
+          <div className="flex items-center justify-between pb-2 mb-2 border-b border-[rgba(22,21,40,0.06)]">
+            <span className="text-xs font-sans font-semibold text-[#16151f]">
+              Confluence Gate ({confluence.passed_count}/{confluence.total_checks})
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                confluence.setup_grade === 'A+'
+                  ? 'bg-emerald-100 text-[#047857]'
+                  : confluence.setup_grade === 'A'
+                  ? 'bg-teal-50 text-[#0f9d74]'
+                  : confluence.setup_grade === 'B'
+                  ? 'bg-amber-50 text-[#b45309]'
+                  : 'bg-slate-100 text-[#6d6b80]'
+              }`}
+            >
+              {confluence.setup_grade} · {confluence.recommended_action} ({(confluence.confluence_score * 100).toFixed(0)}%)
+            </span>
+          </div>
+
+          <div className="space-y-1.5 mb-2">
+            {(confluence.checks || []).map((c) => (
+              <div
+                key={c.key}
+                className="flex items-center justify-between text-[11px] font-sans gap-2"
+                title={c.detail}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      c.status === 'pass'
+                        ? 'bg-[#0f9d74]'
+                        : c.status === 'fail'
+                        ? 'bg-[#e5484d]'
+                        : 'bg-[#d97706]'
+                    }`}
+                  />
+                  <span className="text-[#16151f] truncate">{c.label}</span>
+                </div>
+                <span className="text-[10px] font-mono text-[#6d6b80] shrink-0">
+                  {c.status.toUpperCase()}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-between text-[10px] font-mono text-[#6d6b80] pt-1.5 border-t border-[rgba(22,21,40,0.06)]">
+            <span>R:R {Number(confluence.rr_ratio || 0).toFixed(2)}:1</span>
+            <span className="truncate max-w-[160px]" title={confluence.summary}>
+              {confluence.blockers?.[0] || 'Multi-factor checks aligned'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* 2c. Trained Chart Vision (YOLOv8s + EfficientNet-B0) */}
       {chartVision && chartVision.available && (
         <div className="glass-surface rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass p-3.5">
           <div className="flex items-center justify-between pb-2 mb-2 border-b border-[rgba(22,21,40,0.06)]">
             <span className="text-xs font-sans font-semibold text-[#16151f]">
-              Trained Chart Vision
+              Drishti-Net + Rekha-Scan
             </span>
             <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-sky-50 text-[#0369a1]">
               {chartVision.dominant_signal} ({((chartVision.confidence || 0) * 100).toFixed(0)}%)

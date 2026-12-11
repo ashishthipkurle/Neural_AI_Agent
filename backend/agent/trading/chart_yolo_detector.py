@@ -1,10 +1,10 @@
 """
-Local YOLOv8 Chart Pattern & Support/Resistance Detector + Y-Axis OCR Price Mapper.
+Local Rekha-Scan (YOLOv8) Chart Pattern & Support/Resistance Detector + Y-Axis OCR Price Mapper.
 
-Loads `chart_yolo_best.onnx` (or `chart_yolo_best.pt`) + `chart_yolo_meta.json` from
-`agent/trading/models/` using Ultralytics YOLO on CPU, runs detection on uploaded/captured
-chart screenshots, optionally reads right-side Y-axis price ticks via Windows WinRT OCR
-to map bounding-box vertical positions to real prices, and reports clean structural signals.
+Loads `rekha_scan_best.onnx` (or `.pt`) + `rekha_scan_meta.json` from
+`agent/trading/models/` (with fallback to legacy `chart_yolo_best.*` filenames), runs
+detection on uploaded/captured chart screenshots, optionally reads right-side Y-axis
+price ticks via Windows WinRT OCR, and reports clean structural signals.
 """
 
 from __future__ import annotations
@@ -237,15 +237,21 @@ class ChartYoloDetector:
 
     @property
     def onnx_path(self) -> Path:
-        return self.model_dir / "chart_yolo_best.onnx"
+        primary = self.model_dir / "rekha_scan_best.onnx"
+        legacy = self.model_dir / "chart_yolo_best.onnx"
+        return primary if (primary.exists() or not legacy.exists()) else legacy
 
     @property
     def pt_path(self) -> Path:
-        return self.model_dir / "chart_yolo_best.pt"
+        primary = self.model_dir / "rekha_scan_best.pt"
+        legacy = self.model_dir / "chart_yolo_best.pt"
+        return primary if (primary.exists() or not legacy.exists()) else legacy
 
     @property
     def meta_path(self) -> Path:
-        return self.model_dir / "chart_yolo_meta.json"
+        primary = self.model_dir / "rekha_scan_meta.json"
+        legacy = self.model_dir / "chart_yolo_meta.json"
+        return primary if (primary.exists() or not legacy.exists()) else legacy
 
     def _weights_file(self) -> Optional[Path]:
         if ORT_AVAILABLE and self.onnx_path.exists():
@@ -324,6 +330,7 @@ class ChartYoloDetector:
         wf = self._weights_file()
         return {
             "available": loaded,
+            "model_name": self._meta.get("model_name", "Rekha-Scan"),
             "backend": "onnxruntime" if (loaded and self._ort_session is not None) else ("ultralytics" if loaded else None),
             "onnxruntime_installed": ORT_AVAILABLE,
             "ultralytics_installed": ULTRALYTICS_AVAILABLE,
@@ -459,6 +466,7 @@ class ChartYoloDetector:
             detections.sort(key=lambda d: d["confidence"], reverse=True)
             return {
                 "available": True,
+                "model_name": self._meta.get("model_name", "Rekha-Scan"),
                 "imgsz": imgsz,
                 "chart_y_min": y_min_p,
                 "chart_y_max": y_max_p,

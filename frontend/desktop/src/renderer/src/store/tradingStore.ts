@@ -125,14 +125,47 @@ export interface ChartVisionYoloData {
     resistance_prices: number[];
 }
 
+export interface ConfluenceCheckItem {
+    key: string;
+    label: string;
+    status: 'pass' | 'fail' | 'neutral' | string;
+    score: number;
+    detail: string;
+}
+
+export interface ConfluenceSummary {
+    available: boolean;
+    setup_grade: 'A+' | 'A' | 'B' | 'C' | 'NONE' | string;
+    recommended_action: 'BUY' | 'SELL' | 'HOLD' | string;
+    direction?: 'LONG' | 'SHORT' | null;
+    candidate_direction?: 'LONG' | 'SHORT';
+    confluence_score: number;
+    edge_margin?: number;
+    passed_count: number;
+    total_checks: number;
+    rr_ratio: number;
+    entry_price?: number;
+    stop_price?: number;
+    target_price?: number;
+    pattern_conflict?: boolean;
+    ml_conflict?: boolean;
+    checks: ConfluenceCheckItem[];
+    blockers: string[];
+    summary: string;
+}
+
 export interface ChartVisionData {
     available: boolean;
     symbol?: string;
     timeframe?: string;
     classifier?: ChartVisionClassifierData | null;
     yolo?: ChartVisionYoloData | null;
+    raw_dominant_signal?: 'BUY' | 'HOLD' | 'SELL' | string;
+    raw_confidence?: number;
     dominant_signal: 'BUY' | 'HOLD' | 'SELL' | string;
     confidence: number;
+    setup_grade?: string;
+    confluence?: ConfluenceSummary | null;
     support_prices: number[];
     resistance_prices: number[];
     patterns: string[];
@@ -157,6 +190,7 @@ export interface IndicatorData {
         trained_on: number;
     } | null;
     chart_vision?: ChartVisionData | null;
+    confluence?: ConfluenceSummary | null;
 }
 
 export interface EquityPoint {
@@ -225,6 +259,7 @@ export interface SymbolIntelligence {
     composite_confidence: number;
     trade_count: number;
     chart_vision?: ChartVisionData | null;
+    confluence?: ConfluenceSummary | null;
     debate?: {
         symbol: string;
         conviction: number;

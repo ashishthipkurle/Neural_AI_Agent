@@ -40,6 +40,7 @@ from agent.trading.candlestick_patterns import (
     SIGNAL_CLASSES,
     TALIB_AVAILABLE,
     compute_forward_signal,
+    compute_triple_barrier_signal,
     detect_window_pattern,
 )
 
@@ -67,13 +68,14 @@ except ImportError:
 logger = logging.getLogger("ChartDatasetBuilder")
 
 DEFAULT_YFINANCE_SYMBOLS: List[str] = [
-    "SPY", "QQQ", "AAPL", "MSFT", "NVDA", "TSLA",
-    "^NSEI", "^NSEBANK", "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS",
+    "SPY", "QQQ", "IWM", "DIA",
+    "AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "META", "GOOGL", "AMD", "NFLX", "JPM",
+    "^NSEI", "^NSEBANK", "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS", "SBIN.NS",
     "BTC-USD", "ETH-USD",
 ]
 
 DEFAULT_BINANCE_SYMBOLS: List[str] = [
-    "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT",
+    "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT", "ADA/USDT",
 ]
 
 
@@ -177,6 +179,19 @@ def fetch_binance_ohlcv_ccxt(
 
 
 def _theme_config(theme: str) -> Dict[str, Any]:
+    if theme == "kubera_light":
+        # Exact Kubera Desktop Chart Canvas palette (CandleChart.tsx)
+        return {
+            "bg": "#ffffff",
+            "grid": "#eceef6",
+            "up": "#0f9d74",
+            "down": "#e5484d",
+            "ema": "#7c4dff",
+            "vol_up": "#99e2cb",
+            "vol_down": "#f6b4b7",
+            "mpf_style": "yahoo",
+            "prefer_mpf": False,
+        }
     if theme == "light":
         return {
             "bg": "#ffffff",
@@ -187,6 +202,7 @@ def _theme_config(theme: str) -> Dict[str, Any]:
             "vol_up": "#a5dcd3",
             "vol_down": "#f7b5bb",
             "mpf_style": "yahoo",
+            "prefer_mpf": True,
         }
     return {
         "bg": "#131722",
@@ -197,6 +213,7 @@ def _theme_config(theme: str) -> Dict[str, Any]:
         "vol_up": "#1c5a57",
         "vol_down": "#6e2e30",
         "mpf_style": "nightclouds",
+        "prefer_mpf": True,
     }
 
 
@@ -218,7 +235,7 @@ def render_candle_window(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cfg = _theme_config(theme)
 
-    if prefer_mplfinance and MPLFINANCE_AVAILABLE and mpf is not None:
+    if prefer_mplfinance and cfg.get("prefer_mpf", True) and MPLFINANCE_AVAILABLE and mpf is not None:
         try:
             mc = mpf.make_marketcolors(
                 up=cfg["up"],
@@ -327,19 +344,42 @@ def _sanitize_symbol_name(symbol: str) -> str:
     return "".join(ch if ch.isalnum() else "_" for ch in symbol).strip("_").lower()
 
 
+def _trailing_atr(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    end_idx: int,
+    period: int = 14,
+) -> float:
+    """Compute average true range over the trailing `period` bars ending at `end_idx - 1`."""
+    start = max(1, end_idx - period)
+    if end_idx <= start:
+        return 0.0
+    trs = np.maximum.reduce([
+        highs[start:end_idx] - lows[start:end_idx],
+        np.abs(highs[start:end_idx] - closes[start - 1 : end_idx - 1]),
+        np.abs(lows[start:end_idx] - closes[start - 1 : end_idx - 1]),
+    ])
+    return float(np.mean(trs)) if len(trs) > 0 else 0.0
+
+
 def extract_labeled_windows_from_df(
     df: pd.DataFrame,
     symbol: str,
     timeframe: str,
     source: str,
     window_size: int = 30,
-    forward_bars: int = 5,
+    forward_bars: int = 8,
     stride: int = 1,
     signal_threshold_pct: float = 0.008,
+    labeling_mode: str = "triple_barrier",
+    take_profit_r: float = 2.0,
+    stop_loss_r: float = 1.0,
 ) -> List[Dict[str, Any]]:
     """
     Create sliding-window metadata records (without rendering yet so split embargo &
     train class-balancing happen strictly before disk rendering).
+    Supports `labeling_mode='triple_barrier'` (+2R target before -1R stop) or `'forward_return'`.
     """
     if df is None or len(df) < window_size + forward_bars + 2:
         return []
@@ -359,11 +399,24 @@ def extract_labeled_windows_from_df(
             lows[start_idx:end_idx],
             closes[start_idx:end_idx],
         )
-        sig, fwd_ret = compute_forward_signal(
-            entry_close=float(closes[end_idx - 1]),
-            future_closes=closes[end_idx:end_idx + forward_bars],
-            threshold_pct=signal_threshold_pct,
-        )
+        if labeling_mode == "triple_barrier":
+            atr_val = _trailing_atr(highs, lows, closes, end_idx, period=14)
+            sig, fwd_ret = compute_triple_barrier_signal(
+                entry_close=float(closes[end_idx - 1]),
+                future_highs=highs[end_idx:end_idx + forward_bars],
+                future_lows=lows[end_idx:end_idx + forward_bars],
+                future_closes=closes[end_idx:end_idx + forward_bars],
+                atr=atr_val,
+                take_profit_r=take_profit_r,
+                stop_loss_r=stop_loss_r,
+                min_risk_pct=max(0.004, signal_threshold_pct * 0.65),
+            )
+        else:
+            sig, fwd_ret = compute_forward_signal(
+                entry_close=float(closes[end_idx - 1]),
+                future_closes=closes[end_idx:end_idx + forward_bars],
+                threshold_pct=signal_threshold_pct,
+            )
         end_ts = df.index[end_idx - 1]
         records.append({
             "symbol": symbol,
@@ -447,12 +500,15 @@ def build_dataset_from_frames(
     series_map: Dict[Tuple[str, str, str], pd.DataFrame],
     output_dir: Path | str,
     window_size: int = 30,
-    forward_bars: int = 5,
+    forward_bars: int = 8,
     stride: int = 1,
     image_size: int = 224,
     signal_threshold_pct: float = 0.008,
     max_none_train_ratio: float = 3.0,
     max_samples_per_split: Optional[int] = None,
+    labeling_mode: str = "triple_barrier",
+    take_profit_r: float = 2.0,
+    stop_loss_r: float = 1.0,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """
@@ -474,6 +530,9 @@ def build_dataset_from_frames(
             forward_bars=forward_bars,
             stride=stride,
             signal_threshold_pct=signal_threshold_pct,
+            labeling_mode=labeling_mode,
+            take_profit_r=take_profit_r,
+            stop_loss_r=stop_loss_r,
         )
         all_records.extend(recs)
 
@@ -515,6 +574,7 @@ def build_dataset_from_frames(
     split_counts: Dict[str, int] = {"train": 0, "val": 0, "test": 0}
     pattern_counts: Dict[str, int] = {lbl: 0 for lbl in PATTERN_CLASSES}
     signal_counts: Dict[str, int] = {lbl: 0 for lbl in SIGNAL_CLASSES}
+    theme_cycle = ("dark", "kubera_light", "dark", "kubera_light", "light")
 
     for idx, rec in enumerate(balanced_records):
         key = (rec["symbol"], rec["timeframe"], rec["source"])
@@ -527,8 +587,8 @@ def build_dataset_from_frames(
         rel_img = Path("images") / split / f"{safe_sym}_{rec['timeframe']}_{idx:06d}_{uid}.png"
         abs_img = out_root / rel_img
 
-        # Vary theme / volume / EMA across windows for real-life chart generalization
-        theme = "dark" if (idx % 5 != 0) else "light"
+        # Vary dark TradingView, Kubera UI light, and classic light themes + indicators
+        theme = theme_cycle[idx % len(theme_cycle)]
         show_vol = (idx % 4 != 3)
         show_ema = (idx % 3 == 0)
 
@@ -581,7 +641,11 @@ def build_dataset_from_frames(
         "window_size": window_size,
         "forward_bars": forward_bars,
         "image_size": max(128, int(image_size)),
+        "labeling_mode": labeling_mode,
+        "take_profit_r": take_profit_r,
+        "stop_loss_r": stop_loss_r,
         "signal_threshold_pct": signal_threshold_pct,
+        "themes": ["dark", "kubera_light", "light"],
         "talib_used": TALIB_AVAILABLE,
         "mplfinance_used": MPLFINANCE_AVAILABLE,
         "pattern_classes": PATTERN_CLASSES,
@@ -603,29 +667,35 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--yfinance-symbols", nargs="*", default=DEFAULT_YFINANCE_SYMBOLS)
     parser.add_argument("--binance-symbols", nargs="*", default=DEFAULT_BINANCE_SYMBOLS)
     parser.add_argument("--timeframe", default="1h")
+    parser.add_argument("--timeframes", nargs="*", default=None)
     parser.add_argument("--window-size", type=int, default=30)
-    parser.add_argument("--forward-bars", type=int, default=5)
-    parser.add_argument("--stride", type=int, default=2)
+    parser.add_argument("--forward-bars", type=int, default=8)
+    parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--image-size", type=int, default=224)
+    parser.add_argument("--labeling-mode", choices=["triple_barrier", "forward_return"], default="triple_barrier")
+    parser.add_argument("--take-profit-r", type=float, default=2.0)
+    parser.add_argument("--stop-loss-r", type=float, default=1.0)
     parser.add_argument("--signal-threshold-pct", type=float, default=0.008)
     parser.add_argument("--max-samples-per-split", type=int, default=None)
     parser.add_argument("--output-dir", default="data/chart_dataset")
     args = parser.parse_args(argv)
 
+    tfs = args.timeframes if args.timeframes else [args.timeframe]
     series_map: Dict[Tuple[str, str, str], pd.DataFrame] = {}
-    if args.source in ("both", "yfinance"):
-        for sym in args.yfinance_symbols:
-            df = fetch_yfinance_ohlcv(sym, interval=args.timeframe)
-            if not df.empty:
-                series_map[(sym, args.timeframe, "yfinance")] = df
-                logger.info(f"Fetched yfinance {sym} ({args.timeframe}): {len(df)} bars")
+    for tf in tfs:
+        if args.source in ("both", "yfinance"):
+            for sym in args.yfinance_symbols:
+                df = fetch_yfinance_ohlcv(sym, interval=tf)
+                if not df.empty:
+                    series_map[(sym, tf, "yfinance")] = df
+                    logger.info(f"Fetched yfinance {sym} ({tf}): {len(df)} bars")
 
-    if args.source in ("both", "ccxt"):
-        for sym in args.binance_symbols:
-            df = fetch_binance_ohlcv_ccxt(sym, timeframe=args.timeframe, total_bars=3000)
-            if not df.empty:
-                series_map[(sym, args.timeframe, "binance_ccxt")] = df
-                logger.info(f"Fetched Binance ccxt {sym} ({args.timeframe}): {len(df)} bars")
+        if args.source in ("both", "ccxt"):
+            for sym in args.binance_symbols:
+                df = fetch_binance_ohlcv_ccxt(sym, timeframe=tf, total_bars=4000)
+                if not df.empty:
+                    series_map[(sym, tf, "binance_ccxt")] = df
+                    logger.info(f"Fetched Binance ccxt {sym} ({tf}): {len(df)} bars")
 
     meta = build_dataset_from_frames(
         series_map=series_map,
@@ -636,6 +706,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         image_size=args.image_size,
         signal_threshold_pct=args.signal_threshold_pct,
         max_samples_per_split=args.max_samples_per_split,
+        labeling_mode=args.labeling_mode,
+        take_profit_r=args.take_profit_r,
+        stop_loss_r=args.stop_loss_r,
     )
     print(json.dumps(meta, indent=2))
 

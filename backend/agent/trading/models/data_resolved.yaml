@@ -1,4 +1,4 @@
-path: /kaggle/input/datasets/ashishthipkurle/sutra-yolo-chart-dataset
+path: /kaggle/working/yolo_chart_dataset
 train: images/train
 val: images/val
 test: images/test

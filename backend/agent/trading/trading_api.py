@@ -391,7 +391,7 @@ async def predict_chart_vision(req: ChartVisionPredictRequest):
     if not chart_vision_classifier.is_available:
         return {
             "available": False,
-            "detail": "Trained ONNX model not found at agent/trading/models/chart_vision_model.onnx",
+            "detail": "Trained Drishti-Net ONNX model not found at agent/trading/models/drishti_net.onnx",
             "status": chart_vision_classifier.status(),
         }
     pred = chart_vision_classifier.predict_base64(req.image)
@@ -408,7 +408,7 @@ async def detect_chart_vision(req: ChartVisionPredictRequest):
     if not chart_yolo_detector.is_available:
         return {
             "available": False,
-            "detail": "Trained YOLO weights not found at agent/trading/models/chart_yolo_best.onnx",
+            "detail": "Trained Rekha-Scan YOLO weights not found at agent/trading/models/rekha_scan_best.onnx",
             "status": chart_yolo_detector.status(),
         }
     det = chart_yolo_detector.detect_base64(req.image, conf=req.conf, map_prices=req.map_prices)
@@ -419,7 +419,7 @@ async def detect_chart_vision(req: ChartVisionPredictRequest):
 
 @router.get("/chart-vision/scan")
 async def scan_symbol_chart_vision(symbol: str = "AAPL", timeframe: str = "15m", conf: float = 0.28):
-    """Run trained EfficientNet-B0 + YOLOv8s models on live OHLCV bars for any Kubera symbol."""
+    """Run trained Drishti-Net + Rekha-Scan (Kubera Vision) models on live OHLCV bars."""
     import asyncio
     from agent.trading.chart_vision_bridge import evaluate_ohlcv_chart_vision
 

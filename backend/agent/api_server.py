@@ -37,6 +37,7 @@ import json
 import re
 import socket
 import tempfile
+import time
 
 
 def _get_runtime_ports_file_path() -> Path:
@@ -563,6 +564,7 @@ async def lifespan(app: FastAPI):
 
         # Speak formal startup greeting once services and TTS are online
         async def _deliver_startup_greeting():
+            voice_target = getattr(agent, "_voice_session", None) or getattr(agent, "_voice_manager", None)
             try:
                 await asyncio.sleep(1.5)
                 hour = datetime.now().hour
@@ -576,10 +578,24 @@ async def lifespan(app: FastAPI):
                     "How may I assist you?"
                 )
                 await broadcast_event("assistant", "assistant", greeting)
-                if agent and getattr(agent, "_voice_manager", None):
-                    await agent._voice_manager.speak(greeting, suppress_sync=True)
+                if voice_target and hasattr(voice_target, "speak"):
+                    await voice_target.speak(greeting, suppress_sync=True)
             except Exception as greet_err:
                 logger.warning(f"Startup greeting failed: {greet_err}")
+            finally:
+                try:
+                    cur_state = getattr(voice_target, "state", "IDLE") if voice_target else "IDLE"
+                    if cur_state == "SPEAKING" and voice_target and hasattr(voice_target, "set_state"):
+                        voice_target.set_state("IDLE", level=0.0)
+                    else:
+                        await manager.broadcast({
+                            "type": "voice_state",
+                            "state": "IDLE" if cur_state == "SPEAKING" else cur_state,
+                            "level": 0.0,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        })
+                except Exception:
+                    pass
 
         asyncio.create_task(_deliver_startup_greeting())
     except Exception as e:
@@ -647,6 +663,19 @@ app.add_middleware(
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     
+    # Push current voice session state snapshot so reconnecting UI never remains stuck on SPEAKING
+    try:
+        vs = getattr(agent, "_voice_session", None) if agent else None
+        await websocket.send_text(json.dumps({
+            "type": "voice_state",
+            "state": str(getattr(vs, "state", "IDLE") or "IDLE").upper(),
+            "level": 0.0,
+            "muted": bool(getattr(vs, "is_muted", False)) if vs else False,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }))
+    except Exception:
+        pass
+
     # Phase 4 Event-Driven Sync: Push state snapshot on connect
     try:
         engine = _get_trading_engine()
@@ -3006,6 +3035,44 @@ async def get_watchlist_quotes(timeframe: str = "15m"):
     return {"market": market, "quotes": quotes}
 
 
+_TRADING_BACKFILL_COOLDOWNS: Dict[str, float] = {}
+
+
+async def _fetch_bars_with_backfill(
+    loop: Any,
+    symbol: str,
+    timeframe: str,
+    limit: int = 200,
+    min_bars: int = 30,
+) -> List[Dict[str, Any]]:
+    """Fetch recent bars off the event loop, running cooldown-guarded backfill if sparse."""
+    bars = await asyncio.to_thread(loop.data_feed.get_latest_bars, symbol, timeframe, limit)
+    if not bars or len(bars) < min_bars:
+        key = f"{symbol.upper()}:{timeframe}"
+        now = time.time()
+        if now - _TRADING_BACKFILL_COOLDOWNS.get(key, 0.0) >= 60.0:
+            _TRADING_BACKFILL_COOLDOWNS[key] = now
+            try:
+                await asyncio.to_thread(loop.data_feed.backfill_historical, symbol, timeframe, 30)
+                bars = await asyncio.to_thread(loop.data_feed.get_latest_bars, symbol, timeframe, limit)
+            except Exception as e:
+                logger.warning(f"Backfill failed for {symbol}/{timeframe}: {e}")
+    return bars or []
+
+
+def _bars_to_ohlcv(bars: List[Dict[str, Any]]) -> Dict[str, List[float]]:
+    """Convert candle bar dicts to OHLCV arrays without re-hitting external data APIs."""
+    if not bars:
+        return {"opens": [], "highs": [], "lows": [], "closes": [], "volumes": []}
+    return {
+        "opens": [b["open"] for b in bars],
+        "highs": [b["high"] for b in bars],
+        "lows": [b["low"] for b in bars],
+        "closes": [b["close"] for b in bars],
+        "volumes": [b.get("volume", 0.0) for b in bars],
+    }
+
+
 @app.get("/api/trading/intelligence/{symbol}")
 async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
     """Live factor confidence breakdown + AI debate summary for symbol."""
@@ -3014,7 +3081,8 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
         raise HTTPException(status_code=503, detail="Trading engine not available")
 
     db = loop.database
-    ohlcv = loop.data_feed.get_ohlcv_arrays(symbol, timeframe, limit=120)
+    bars_int = await _fetch_bars_with_backfill(loop, symbol, timeframe, limit=200, min_bars=30)
+    ohlcv = _bars_to_ohlcv(bars_int)
     closes = ohlcv.get("closes", [])
     highs = ohlcv.get("highs", [])
     lows = ohlcv.get("lows", [])
@@ -3037,6 +3105,7 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
 
     # 2. ML predictor confidence
     ml_score = 0.5
+    pred = None
     if len(closes) >= 30:
         try:
             from agent.trading.ml_predictor import MLPredictor
@@ -3064,9 +3133,11 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
         cached_ta = None
     ta_score = round(float(cached_ta.get("conviction", 0.5)), 3) if cached_ta else 0.5
 
-    # 5. Trained Chart Vision (YOLOv8s + EfficientNet-B0)
+    # 5. Trained Chart Vision (YOLOv8s + EfficientNet-B0) + Multi-Confluence A+ Gate
     cv_res = None
     cv_score = 0.5
+    confluence_res = None
+    confluence_score = 0.5
     if len(closes) >= 20:
         try:
             from agent.trading.chart_vision_bridge import evaluate_ohlcv_chart_vision
@@ -3076,25 +3147,32 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
                 ohlcv,
                 symbol=symbol.upper(),
                 timeframe=timeframe,
+                ml_prediction=pred,
+                ta_conviction=ta_score if cached_ta else None,
             )
             if cv_res and cv_res.get("available"):
-                cv_sig = str(cv_res.get("dominant_signal") or "HOLD").upper()
-                cv_conf = float(cv_res.get("confidence", 0.5))
+                cv_sig = str(cv_res.get("raw_dominant_signal") or cv_res.get("dominant_signal") or "HOLD").upper()
+                cv_conf = float(cv_res.get("raw_confidence") or cv_res.get("confidence") or 0.5)
                 if cv_sig in ("BUY", "SELL"):
                     cv_score = round(max(0.25, min(0.95, 0.5 + (cv_conf - 0.33) * 0.85)), 3)
                 elif cv_res.get("patterns") or cv_res.get("support_prices") or cv_res.get("resistance_prices"):
                     cv_score = round(max(0.4, min(0.85, 0.52 + 0.04 * len(cv_res.get("patterns") or []))), 3)
+                confluence_res = cv_res.get("confluence")
+                if confluence_res and confluence_res.get("available"):
+                    confluence_score = round(float(confluence_res.get("confluence_score", 0.5)), 3)
         except Exception as cv_exc:
             logger.debug(f"Chart vision intelligence failed for {symbol}: {cv_exc}")
 
     weights = {
-        "technical": 0.30,
-        "ta_conviction": 0.25,
-        "ml_model": 0.20,
+        "confluence": 0.25,
+        "technical": 0.20,
+        "ta_conviction": 0.20,
+        "ml_model": 0.12,
         "chart_vision": 0.15,
-        "historical": 0.10,
+        "historical": 0.08,
     }
     scores = {
+        "confluence": confluence_score,
         "technical": tech_score,
         "ta_conviction": ta_score,
         "ml_model": ml_score,
@@ -3104,6 +3182,11 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
     composite = round(sum(scores[k] * weights[k] for k in weights), 3)
     cv_summary = (cv_res or {}).get("summary") or ""
     cv_note = f" Vision scan: {cv_summary}." if (cv_res and cv_res.get("available") and cv_summary) else ""
+    fallback_dir = (
+        confluence_res["recommended_action"]
+        if (confluence_res and confluence_res.get("available"))
+        else ("BULLISH" if tech_score >= 0.55 else "BEARISH" if tech_score <= 0.45 else "HOLD")
+    )
 
     return {
         "symbol": symbol.upper(),
@@ -3112,11 +3195,12 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
         "composite_confidence": composite,
         "trade_count": total_trades,
         "chart_vision": cv_res,
+        "confluence": confluence_res,
         "debate": {
             "symbol": symbol.upper(),
             "conviction": ta_score,
-            "direction": cached_ta.get("direction", "NEUTRAL" if tech_score == 0.5 else ("BULLISH" if tech_score >= 0.55 else "BEARISH")) if cached_ta else ("BULLISH" if tech_score >= 0.55 else "BEARISH" if tech_score <= 0.45 else "HOLD"),
-            "debate_summary": cached_ta.get("debate_summary", f"Live quantitative scan for {symbol.upper()}: RSI/Bollinger + ML predictor evaluated on {len(closes)} candles.{cv_note}") if cached_ta else f"Live quantitative scan for {symbol.upper()} ({len(closes)} candles loaded).{cv_note}",
+            "direction": cached_ta.get("direction", fallback_dir) if cached_ta else fallback_dir,
+            "debate_summary": cached_ta.get("debate_summary", f"Live quantitative scan for {symbol.upper()}: RSI/Bollinger + ML predictor + Confluence evaluated on {len(closes)} candles.{cv_note}") if cached_ta else f"Live quantitative scan for {symbol.upper()} ({len(closes)} candles loaded).{cv_note}",
             "risk_assessment": cached_ta.get("risk_assessment", f"Portfolio drawdown check passed; historical trades recorded: {total_trades}.") if cached_ta else f"Historical sample: {total_trades} closed trade(s).",
             "cached_at": cached_ta.get("cached_at") if cached_ta else None,
         },
@@ -3147,20 +3231,12 @@ async def get_candles(symbol: str = "AAPL", timeframe: str = "15m", limit: int =
     loop = _get_autonomous_loop()
     if not loop:
         return {"candles": [], "error": "Trading engine not available"}
-    
-    bars = loop.data_feed.get_latest_bars(symbol, timeframe, limit)
-    
-    # If no cached/db data, try a fresh backfill
-    if not bars or len(bars) < 10:
-        try:
-            loop.data_feed.backfill_historical(symbol, timeframe, days=30)
-            bars = loop.data_feed.get_latest_bars(symbol, timeframe, limit)
-        except Exception as e:
-            logger.warning(f"Backfill failed for {symbol}: {e}")
-    
+
+    bars = await _fetch_bars_with_backfill(loop, symbol, timeframe, limit=limit, min_bars=30)
+
     # Format for Lightweight Charts: {time (unix seconds), open, high, low, close}
     formatted = []
-    for b in (bars or []):
+    for b in bars:
         formatted.append({
             "time": int(b["timestamp"]),
             "open": round(float(b["open"]), 4),
@@ -3169,7 +3245,7 @@ async def get_candles(symbol: str = "AAPL", timeframe: str = "15m", limit: int =
             "close": round(float(b["close"]), 4),
             "volume": round(float(b.get("volume", 0)), 2),
         })
-    
+
     return {"symbol": symbol, "timeframe": timeframe, "candles": formatted}
 
 @app.get("/api/trading/indicators")
@@ -3178,23 +3254,13 @@ async def get_indicators(symbol: str = "AAPL", timeframe: str = "15m"):
     loop = _get_autonomous_loop()
     if not loop:
         return {"error": "Trading engine not available"}
-    
-    ohlcv = loop.data_feed.get_ohlcv_arrays(symbol, timeframe, limit=200)
+
+    bars_cached = await _fetch_bars_with_backfill(loop, symbol, timeframe, limit=200, min_bars=30)
+    ohlcv = _bars_to_ohlcv(bars_cached)
     closes = ohlcv.get("closes", [])
     highs = ohlcv.get("highs", [])
     lows = ohlcv.get("lows", [])
-    
-    # If insufficient data, try a fresh backfill (same as candles endpoint)
-    if len(closes) < 30:
-        try:
-            loop.data_feed.backfill_historical(symbol, timeframe, days=30)
-            ohlcv = loop.data_feed.get_ohlcv_arrays(symbol, timeframe, limit=200)
-            closes = ohlcv.get("closes", [])
-            highs = ohlcv.get("highs", [])
-            lows = ohlcv.get("lows", [])
-        except Exception as e:
-            logger.warning(f"Indicator backfill failed for {symbol}: {e}")
-    
+
     if len(closes) < 30:
         return {"error": f"Insufficient data for {symbol} ({len(closes)} bars)"}
     
@@ -3249,22 +3315,25 @@ async def get_indicators(symbol: str = "AAPL", timeframe: str = "15m"):
         logger.warning(f"ML prediction failed: {e}")
         result["ml_prediction"] = None
 
-    # ── Trained Chart Vision (YOLOv8s + EfficientNet-B0) ──
+    # ── Trained Chart Vision (YOLOv8 + EfficientNet) + Confluence ──
     try:
         from agent.trading.chart_vision_bridge import evaluate_ohlcv_chart_vision
 
-        bars_cached = loop.data_feed.get_latest_bars(symbol, timeframe, limit=200) or []
         ts_list = [int(b.get("timestamp", 0)) for b in bars_cached] if bars_cached else None
-        result["chart_vision"] = await asyncio.to_thread(
+        cv_eval = await asyncio.to_thread(
             evaluate_ohlcv_chart_vision,
             ohlcv,
             symbol=symbol.upper(),
             timeframe=timeframe,
             timestamps=ts_list,
+            ml_prediction=result.get("ml_prediction"),
         )
+        result["chart_vision"] = cv_eval
+        result["confluence"] = (cv_eval or {}).get("confluence")
     except Exception as cv_err:
         logger.debug(f"Chart vision evaluation skipped for {symbol}: {cv_err}")
         result["chart_vision"] = None
+        result["confluence"] = None
 
     return {"symbol": symbol, "timeframe": timeframe, "indicators": result}
 

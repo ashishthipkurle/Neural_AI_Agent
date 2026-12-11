@@ -256,14 +256,22 @@ def render_yolo_chart_and_labels(
     if not pat_boxes and not sr_boxes:
         return 0
 
-    if theme == "light":
+    if theme == "kubera_light":
+        # Exact Kubera Desktop Chart Canvas palette
+        bg, grid, fg = "#ffffff", "#eceef6", "#16151f"
+        up_col, dn_col = "#0f9d74", "#e5484d"
+        sup_col, res_col = "#0f9d74", "#d97706"
+        ema_col = "#7c4dff"
+    elif theme == "light":
         bg, grid, fg = "#ffffff", "#e5e9f0", "#2a2e39"
         up_col, dn_col = "#089981", "#f23645"
         sup_col, res_col = "#00897b", "#e53935"
+        ema_col = "#2962ff"
     else:
         bg, grid, fg = "#131722", "#1e222d", "#9db2bd"
         up_col, dn_col = "#26a69a", "#ef5350"
         sup_col, res_col = "#26a69a", "#ef5350"
+        ema_col = "#2962ff"
 
     dpi = 100
     inches = image_size / float(dpi)
@@ -305,7 +313,7 @@ def render_yolo_chart_and_labels(
 
     if show_ema and n >= 9:
         ema = pd.Series(closes).ewm(span=9, adjust=False).mean().to_numpy()
-        ax_price.plot(np.arange(n), ema, color="#2962ff", linewidth=1.2, alpha=0.85, zorder=4)
+        ax_price.plot(np.arange(n), ema, color=ema_col, linewidth=1.2, alpha=0.85, zorder=4)
 
     if draw_sr_guides:
         for zb in sr_boxes:
@@ -374,9 +382,9 @@ def build_yolo_dataset(
     series_map: Optional[Dict[Tuple[str, str, str], pd.DataFrame]] = None,
     roboflow_zips: Optional[Sequence[Path | str]] = None,
     window_size: int = 45,
-    stride: int = 8,
+    stride: int = 4,
     image_size: int = 640,
-    max_synth_per_split: int = 800,
+    max_synth_per_split: int = 3500,
     roboflow_train_repeat: int = 3,
     seed: int = 42,
 ) -> Dict[str, Any]:
@@ -441,6 +449,7 @@ def build_yolo_dataset(
                 ordered = with_pat + no_pat
                 if max_synth_per_split and len(ordered) > max_synth_per_split:
                     ordered = ordered[:max_synth_per_split]
+                theme_cycle = ("dark", "kubera_light", "dark", "kubera_light", "light")
                 for idx, rec in enumerate(ordered):
                     df = series_map[(rec["symbol"], rec["timeframe"], rec["source"])]
                     win_df = df.iloc[rec["start_idx"]:rec["end_idx"]]
@@ -454,7 +463,7 @@ def build_yolo_dataset(
                         out_image_path=img_p,
                         out_label_path=lbl_p,
                         image_size=image_size,
-                        theme="dark" if (idx % 4 != 0) else "light",
+                        theme=theme_cycle[idx % len(theme_cycle)],
                         show_volume=(idx % 3 != 2),
                         show_ema=(idx % 2 == 0),
                         show_yaxis=(idx % 2 == 0),
@@ -517,25 +526,28 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--output-dir", default="data/yolo_chart_dataset")
     parser.add_argument("--zip-out", default=None)
     parser.add_argument("--roboflow-zips", nargs="*", default=[])
-    parser.add_argument("--yfinance-symbols", nargs="*", default=DEFAULT_YFINANCE_SYMBOLS[:8])
+    parser.add_argument("--yfinance-symbols", nargs="*", default=DEFAULT_YFINANCE_SYMBOLS)
     parser.add_argument("--binance-symbols", nargs="*", default=[])
     parser.add_argument("--timeframe", default="1h")
+    parser.add_argument("--timeframes", nargs="*", default=None)
     parser.add_argument("--window-size", type=int, default=45)
-    parser.add_argument("--stride", type=int, default=8)
+    parser.add_argument("--stride", type=int, default=4)
     parser.add_argument("--image-size", type=int, default=640)
-    parser.add_argument("--max-synth-per-split", type=int, default=500)
+    parser.add_argument("--max-synth-per-split", type=int, default=3500)
     parser.add_argument("--roboflow-train-repeat", type=int, default=3)
     args = parser.parse_args(argv)
 
+    tfs = args.timeframes if args.timeframes else [args.timeframe]
     series_map: Dict[Tuple[str, str, str], pd.DataFrame] = {}
-    for sym in args.yfinance_symbols:
-        df = fetch_yfinance_ohlcv(sym, interval=args.timeframe)
-        if not df.empty:
-            series_map[(sym, args.timeframe, "yfinance")] = df
-    for sym in args.binance_symbols:
-        df = fetch_binance_ohlcv_ccxt(sym, timeframe=args.timeframe, total_bars=3000)
-        if not df.empty:
-            series_map[(sym, args.timeframe, "binance_ccxt")] = df
+    for tf in tfs:
+        for sym in args.yfinance_symbols:
+            df = fetch_yfinance_ohlcv(sym, interval=tf)
+            if not df.empty:
+                series_map[(sym, tf, "yfinance")] = df
+        for sym in args.binance_symbols:
+            df = fetch_binance_ohlcv_ccxt(sym, timeframe=tf, total_bars=4000)
+            if not df.empty:
+                series_map[(sym, tf, "binance_ccxt")] = df
 
     summary = build_yolo_dataset(
         output_dir=args.output_dir,

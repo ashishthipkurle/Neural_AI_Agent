@@ -63,38 +63,51 @@ export function useAiPrediction() {
   const indicators = useTradingStore((s) => s.indicators);
   const ml = indicators?.ml_prediction;
   const chartVision = indicators?.chart_vision ?? null;
+  const confluence = indicators?.confluence ?? chartVision?.confluence ?? null;
 
   return useMemo(() => {
     const hasVision = Boolean(chartVision?.available);
+    const hasConfluence = Boolean(confluence?.available);
     if (!ml) {
+      const actionable = Boolean(confluence?.available && confluence?.recommended_action !== 'HOLD');
       return {
         hasPrediction: false,
         hasVision,
+        hasConfluence,
         chartVision,
+        confluence,
         direction: 'UP' as const,
-        confidence: 0,
+        confidence: hasConfluence && confluence ? confluence.confluence_score : 0,
         accuracy: 0,
-        entryPrice: 0,
-        targetPrice: 0,
-        stopPrice: 0,
-        isBullish: true,
+        entryPrice: actionable ? (confluence?.entry_price || 0) : 0,
+        targetPrice: actionable ? (confluence?.target_price || 0) : 0,
+        stopPrice: actionable ? (confluence?.stop_price || 0) : 0,
+        isBullish: (confluence?.recommended_action || chartVision?.dominant_signal) === 'BUY',
       };
     }
+
+    const blendedConfidence = hasConfluence && confluence
+      ? Number(((ml.confidence * 0.35) + (confluence.confluence_score * 0.65)).toFixed(3))
+      : ml.confidence;
 
     return {
       hasPrediction: ml.confidence > 0.5,
       hasVision,
+      hasConfluence,
       chartVision,
+      confluence,
       direction: ml.direction,
-      confidence: ml.confidence,
+      confidence: blendedConfidence,
       accuracy: ml.model_accuracy || 0.68,
-      entryPrice: ml.entry_price || 0,
-      targetPrice: ml.target_price || 0,
-      stopPrice: ml.stop_price || 0,
-      isBullish: ml.direction === 'UP',
+      entryPrice: ml.entry_price || confluence?.entry_price || 0,
+      targetPrice: ml.target_price || confluence?.target_price || 0,
+      stopPrice: ml.stop_price || confluence?.stop_price || 0,
+      isBullish: hasConfluence && confluence
+        ? confluence.recommended_action === 'BUY'
+        : ml.direction === 'UP',
       topFeatures: ml.top_features || [],
     };
-  }, [ml, chartVision]);
+  }, [ml, chartVision, confluence]);
 }
 
 export function useRiskState() {

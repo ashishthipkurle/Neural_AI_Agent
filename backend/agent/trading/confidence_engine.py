@@ -147,6 +147,8 @@ class ConfidenceAggregatorV2:
 
     BLOCK_THRESHOLD = 0.30
     REDUCE_THRESHOLD = 0.45
+    CONFLUENCE_BLOCK_THRESHOLD = 0.55
+    CONFLUENCE_ALLOW_THRESHOLD = 0.70
 
     def __init__(self) -> None:
         self.logger = logging.getLogger("ConfidenceAggregatorV2")
@@ -158,22 +160,19 @@ class ConfidenceAggregatorV2:
         ml_agrees: bool = True,
         historical_win_rate: float = 0.5,
         direction: str = "LONG",
+        confluence_score: Optional[float] = None,
+        setup_grade: Optional[str] = None,
+        confluence_blocked: bool = False,
+        block_reason: str = "",
     ) -> Dict[str, Any]:
         """
-        Aggregate 4 independent confidence sources into a single score.
+        Aggregate independent confidence sources into a single score.
 
-        Args:
-            technical_confidence: 0-1 score from strategy signal
-            ta_conviction: 0-1 from TradingAgents (0=strong sell, 1=strong buy)
-            ml_agrees: True if ML predictor agrees with signal direction
-            historical_win_rate: 0-1 from Learning Engine
-            direction: LONG or SHORT (used to flip ta_conviction for shorts)
-
-        Returns:
-            dict with confidence, action, scores breakdown, weights
+        When `confluence_score` is provided, enforces strict multi-confluence A/B
+        gating so weak or conflicting setups are blocked before execution.
         """
         # For SHORT direction, invert TA conviction
-        # (high conviction = strong buy → bad for shorts)
+        # (high conviction = strong buy -> bad for shorts)
         ta_score = ta_conviction if direction == "LONG" else (1.0 - ta_conviction)
 
         scores = {
@@ -183,28 +182,56 @@ class ConfidenceAggregatorV2:
             "historical":    self._clamp(historical_win_rate),
         }
 
-        final = sum(scores[k] * self.WEIGHTS[k] for k in self.WEIGHTS)
-        final = self._clamp(final)
-
-        if final < self.BLOCK_THRESHOLD:
-            action = "BLOCK"
-        elif final < self.REDUCE_THRESHOLD:
-            action = "REDUCE"
+        if confluence_score is not None:
+            conf_val = self._clamp(float(confluence_score))
+            scores["confluence"] = conf_val
+            active_weights = {
+                "technical":     0.20,
+                "ta_conviction": 0.20,
+                "ml_model":      0.15,
+                "historical":    0.15,
+                "confluence":    0.30,
+            }
+            final = self._clamp(sum(scores[k] * active_weights[k] for k in active_weights))
+            if confluence_blocked or conf_val < self.CONFLUENCE_BLOCK_THRESHOLD or final < self.CONFLUENCE_BLOCK_THRESHOLD:
+                action = "BLOCK"
+                reason = block_reason or (
+                    f"Blocked by Multi-Confluence A+ Gate "
+                    f"(grade={setup_grade or 'C'}, confluence={conf_val:.2f}, final={final:.2f})"
+                )
+            elif final < self.CONFLUENCE_ALLOW_THRESHOLD:
+                action = "REDUCE"
+                reason = "Grade B moderate confluence — size reduced"
+            else:
+                action = "ALLOW"
+                reason = f"High-conviction confluence passed (grade={setup_grade or 'A'})"
         else:
-            action = "ALLOW"
+            active_weights = self.WEIGHTS
+            final = self._clamp(sum(scores[k] * active_weights[k] for k in active_weights))
+            reason = ""
+            if final < self.BLOCK_THRESHOLD:
+                action = "BLOCK"
+            elif final < self.REDUCE_THRESHOLD:
+                action = "REDUCE"
+            else:
+                action = "ALLOW"
 
         self.logger.debug(
             f"Confidence v2: {final:.3f} ({action}) | "
             f"tech={scores['technical']:.2f} ta={scores['ta_conviction']:.2f} "
             f"ml={scores['ml_model']:.2f} hist={scores['historical']:.2f}"
+            + (f" conf={scores['confluence']:.2f}" if "confluence" in scores else "")
         )
 
         return {
             "confidence": round(final, 4),
+            "confidence_score": round(final, 4),
             "action": action,
             "scores": {k: round(v, 4) for k, v in scores.items()},
-            "weights": self.WEIGHTS,
+            "weights": active_weights,
             "direction": direction,
+            "setup_grade": setup_grade,
+            "reason": reason,
         }
 
     @staticmethod
@@ -237,20 +264,35 @@ class ConfidenceEngine:
         If called with a signal dict containing 'ta_conviction', uses v2.
         If called with raw price arrays (v1 interface), uses v1.
         """
-        # v2 path: signal dict with multi-source data
+        # v2 path: signal dict with multi-source or confluence data
         if isinstance(signal_or_data, dict):
             signal = signal_or_data
-            # Check if we have v2 data available
+            if signal.get("confluence_blocked"):
+                score_val = float(signal.get("confluence_score") or signal.get("confidence", 0.0))
+                return {
+                    "confidence_score": round(score_val, 4),
+                    "action": "BLOCK",
+                    "factors": {},
+                    "setup_grade": signal.get("setup_grade"),
+                    "reason": signal.get("confluence_block_reason", "Blocked by Multi-Confluence A+ Gate"),
+                }
+
+            # Check if we have v2 or confluence data available
             has_ta = signal.get("ta_conviction") is not None
             has_hist = signal.get("historical_win_rate") is not None
+            has_conf = signal.get("confluence_score") is not None
 
-            if has_ta or has_hist:
+            if has_ta or has_hist or has_conf:
                 return self.v2.aggregate(
                     technical_confidence=signal.get("confidence", 0.5),
                     ta_conviction=signal.get("ta_conviction", 0.5),
                     ml_agrees=not signal.get("ml_conflict", False),
                     historical_win_rate=signal.get("historical_win_rate", 0.5),
                     direction=signal.get("direction", "LONG"),
+                    confluence_score=signal.get("confluence_score"),
+                    setup_grade=signal.get("setup_grade"),
+                    confluence_blocked=bool(signal.get("confluence_blocked", False)),
+                    block_reason=signal.get("confluence_block_reason", ""),
                 )
 
             # Fall back to simple threshold check for v1

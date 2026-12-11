@@ -9,6 +9,9 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
   const aiStateRef = useRef<AIState>("idle");
   const listeningLockUntilRef = useRef<number>(0);
   const pendingTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voiceSpeakingActiveRef = useRef<boolean>(false);
+  const lastVoiceSpeakingAtRef = useRef<number>(0);
+  const speakingEnteredAtRef = useRef<number>(0);
 
   const transitionState = useCallback((rawState: string, reason: string) => {
     const nextState = normalizeState(rawState);
@@ -36,6 +39,11 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
     }
 
     if (prev !== nextState) {
+      if (nextState === "speaking") {
+        speakingEnteredAtRef.current = Date.now();
+      } else {
+        voiceSpeakingActiveRef.current = false;
+      }
       console.debug("[ai-state]", prev, "->", nextState, reason, `(raw: "${rawState}")`);
       aiStateRef.current = nextState;
       setAiState(nextState);
@@ -233,28 +241,41 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
       return;
     }
     if (type === "tts.start" || type === "tts_start") {
+      voiceSpeakingActiveRef.current = true;
+      lastVoiceSpeakingAtRef.current = Date.now();
       transitionState("speaking", "tts.start event");
       setIsProcessing(false);
       return;
     }
     if (type === "tts.end" || type === "tts_end") {
+      voiceSpeakingActiveRef.current = false;
       transitionState("idle", "tts.end event");
       return;
+    }
+
+    if (type === "audio_levels" && aiStateRef.current === "speaking") {
+      lastVoiceSpeakingAtRef.current = Date.now();
     }
 
     // 2. Handle voice_state events from Python VoiceSession
     if (type === "voice_state") {
       const s = String(data.state).toUpperCase();
       if (s === "LISTENING") {
+        voiceSpeakingActiveRef.current = false;
         transitionState("listening", "Backend voice_state: LISTENING");
       } else if (s === "SPEAKING") {
+        voiceSpeakingActiveRef.current = true;
+        lastVoiceSpeakingAtRef.current = Date.now();
         transitionState("speaking", "Backend voice_state: SPEAKING");
         setIsProcessing(false);
       } else if (s === "THINKING" || s === "PROCESSING") {
+        voiceSpeakingActiveRef.current = false;
         transitionState("thinking", "Backend voice_state: THINKING");
       } else if (s === "ACTING") {
+        voiceSpeakingActiveRef.current = false;
         transitionState("working", "Backend voice_state: ACTING");
       } else if (s === "IDLE") {
+        voiceSpeakingActiveRef.current = false;
         transitionState("idle", "Backend voice_state: IDLE");
         setIsProcessing(false);
       }
@@ -264,7 +285,11 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
     if (type === "stt" || (type === "status" && lowerText.includes("listening"))) {
       transitionState("listening", "STT input active");
     } else if (type === "assistant") {
-      transitionState("speaking", "Assistant token stream / response");
+      if (metadata?.speak !== false) {
+        transitionState("speaking", "Assistant token stream / response");
+      } else if (aiStateRef.current === "thinking" || aiStateRef.current === "working") {
+        transitionState("idle", "Silent assistant message");
+      }
       setIsProcessing(false);
     } else if (type === "action" || type === "step" || lowerText.includes("tool") || lowerText.includes("browse")) {
       transitionState("working", "Action/step task in progress");
@@ -280,15 +305,20 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
       lowerText.includes("mission complete") ||
       lowerText.includes("mission failed")
     ) {
-      // Do not clobber active speaking animation when "Done" status arrives
       if (text === "Stopped") {
+        voiceSpeakingActiveRef.current = false;
         if (chatAbortRef.current) {
           chatAbortRef.current.abort();
           chatAbortRef.current = null;
         }
         transitionState("idle", "Stopped by user");
-      } else if (aiStateRef.current !== "speaking") {
-        transitionState("idle", "Done or completed");
+      } else {
+        const recentVoiceSpeech =
+          voiceSpeakingActiveRef.current && Date.now() - lastVoiceSpeakingAtRef.current < 1500;
+        if (aiStateRef.current !== "speaking" || !recentVoiceSpeech) {
+          voiceSpeakingActiveRef.current = false;
+          transitionState("idle", "Done or completed");
+        }
       }
       setIsProcessing(false);
     }
@@ -430,6 +460,18 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
         ws8000.onopen = () => {
           console.log("[ws-8000] Connected to Indra Neural Brain");
           window.dispatchEvent(new CustomEvent("sutra:backend-connected"));
+          if (!chatAbortRef.current) {
+            fetch(backendUrl("/api/voice/status"), { signal: AbortSignal.timeout(1500) })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((vs) => {
+                const st = String(vs?.state || "").toUpperCase();
+                if (st === "IDLE" && aiStateRef.current !== "idle") {
+                  voiceSpeakingActiveRef.current = false;
+                  transitionState("idle", "Reconciled IDLE on WS connect");
+                }
+              })
+              .catch(() => {});
+          }
         };
         ws8000.onmessage = (e) => {
           try {
@@ -465,6 +507,46 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
       if (reconnectTimer8000) clearTimeout(reconnectTimer8000);
     };
   }, [handleSyncEvent, transitionState]);
+
+  // Safety watchdog: prevent globe from getting stuck in "speaking" waveform when no TTS is active
+  useEffect(() => {
+    if (aiState !== "speaking") return;
+    let cancelled = false;
+
+    const timer = setInterval(async () => {
+      if (cancelled || aiStateRef.current !== "speaking") return;
+      const now = Date.now();
+      const sinceSpeechSignal = now - Math.max(speakingEnteredAtRef.current, lastVoiceSpeakingAtRef.current);
+      if (sinceSpeechSignal < 1800) return;
+
+      try {
+        const res = await fetch(backendUrl("/api/voice/status"), {
+          signal: AbortSignal.timeout(1200),
+        });
+        if (cancelled || aiStateRef.current !== "speaking") return;
+        if (res.ok) {
+          const vs = await res.json().catch(() => null);
+          const backendState = String(vs?.state || "").toUpperCase();
+          if (backendState && backendState !== "SPEAKING") {
+            voiceSpeakingActiveRef.current = false;
+            transitionState(backendState === "LISTENING" ? "listening" : "idle", `Speaking watchdog synced backend ${backendState}`);
+            return;
+          }
+        }
+      } catch {
+        // Offline / unreachable backend falls through to local silence timeout
+      }
+
+      if (!cancelled && aiStateRef.current === "speaking" && !voiceSpeakingActiveRef.current && Date.now() - speakingEnteredAtRef.current > 2400) {
+        transitionState("idle", "Speaking watchdog timed out without TTS");
+      }
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [aiState, transitionState]);
 
   // Send Command / Message
   const sendMessage = useCallback(
@@ -519,8 +601,10 @@ export function useAIState(onVoiceEvent?: (data: any) => void) {
           });
         }
 
-        if (!replyText) {
-          transitionState("idle", "Chat response empty");
+        const recentlyConfirmedSpeech =
+          voiceSpeakingActiveRef.current && Date.now() - lastVoiceSpeakingAtRef.current < 1200;
+        if (!replyText || !recentlyConfirmedSpeech) {
+          transitionState("idle", replyText ? "Chat response complete" : "Chat response empty");
         }
         setIsProcessing(false);
         chatAbortRef.current = null;

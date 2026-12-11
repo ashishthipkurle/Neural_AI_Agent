@@ -328,11 +328,11 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
 
           {/* Center Chart Panels */}
           <div className="flex-1 flex flex-col md:flex-row gap-3 min-w-0 min-h-[380px]">
-            {/* Chart 1: AI Machine Learning */}
+            {/* Chart 1: Kubera Vision (Drishti-Net + Rekha-Scan) */}
             <ChartPanel
               panelId="ML"
-              title="AI machine learning"
-              badge={`LSTM · ${selectedTimeframe}`}
+              title="Kubera Vision"
+              badge={`Drishti + Rekha · ${selectedTimeframe}`}
               mode="ML"
               candles={candles}
               indicators={indicators}

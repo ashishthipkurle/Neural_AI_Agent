@@ -664,12 +664,12 @@ export default function CandleChart({
         if (yoloData) {
           (yoloData.support_prices || []).slice(0, 2).forEach((p: number) => {
             if (p >= minPrice && p <= maxPrice) {
-              levelsToDraw.push({ name: 'YOLO Sup', price: p, color: '#0f9d74' });
+              levelsToDraw.push({ name: 'Rekha Sup', price: p, color: '#0f9d74' });
             }
           });
           (yoloData.resistance_prices || []).slice(0, 2).forEach((p: number) => {
             if (p >= minPrice && p <= maxPrice) {
-              levelsToDraw.push({ name: 'YOLO Res', price: p, color: '#d97706' });
+              levelsToDraw.push({ name: 'Rekha Res', price: p, color: '#d97706' });
             }
           });
         }
@@ -1215,11 +1215,14 @@ export default function CandleChart({
         ctx.lineTo(plotWidth, mouse.y + 0.5);
         ctx.stroke();
 
-        // Dark axis price tag
+        // Light axis price tag (white pill with black text to match Kubera light theme)
         const hoverPrice = yToPrice(mouse.y);
-        ctx.fillStyle = '#16151f';
-        ctx.fillRect(plotWidth, mouse.y - 9, priceAxisWidth - 2, 18);
         ctx.fillStyle = '#ffffff';
+        ctx.fillRect(plotWidth + 1, mouse.y - 9, priceAxisWidth - 4, 18);
+        ctx.strokeStyle = 'rgba(22, 21, 40, 0.22)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(plotWidth + 1.5, mouse.y - 8.5, priceAxisWidth - 5, 17);
+        ctx.fillStyle = '#16151f';
         ctx.font = '11px "Geist Mono", monospace';
         ctx.fillText(hoverPrice.toFixed(2), plotWidth + 6, mouse.y + 4);
         ctx.restore();
@@ -1616,14 +1619,14 @@ export default function CandleChart({
       className="relative w-full h-full select-none overflow-hidden bg-transparent"
       style={{ touchAction: 'none' }}
     >
-      {/* Dark Readout Pill on Top-Left with time, O, H, L, C */}
+      {/* Light Readout Pill on Top-Left with time, O, H, L, C */}
       {hoverData && (
-        <div className="absolute top-2 left-2 z-20 px-2.5 py-1 rounded-md bg-[#16151f]/90 text-white font-mono text-[11px] shadow-md flex items-center gap-3 backdrop-blur-xs pointer-events-none">
-          <span className="text-[#8a879c]">{hoverData.time}</span>
-          <span>O <strong className="font-semibold">{hoverData.open.toFixed(2)}</strong></span>
-          <span>H <strong className="font-semibold text-[#0f9d74]">{hoverData.high.toFixed(2)}</strong></span>
-          <span>L <strong className="font-semibold text-[#e5484d]">{hoverData.low.toFixed(2)}</strong></span>
-          <span>C <strong className="font-semibold">{hoverData.close.toFixed(2)}</strong></span>
+        <div className="absolute top-2 left-2 z-20 px-2.5 py-1 rounded-md bg-white/95 text-[#16151f] border border-[rgba(22,21,40,0.12)] font-mono text-[11px] shadow-sm flex items-center gap-3 backdrop-blur-xs pointer-events-none">
+          <span className="text-[#6d6b80]">{hoverData.time}</span>
+          <span>O <strong className="font-semibold text-[#16151f]">{hoverData.open.toFixed(2)}</strong></span>
+          <span>H <strong className="font-semibold text-[#16151f]">{hoverData.high.toFixed(2)}</strong></span>
+          <span>L <strong className="font-semibold text-[#16151f]">{hoverData.low.toFixed(2)}</strong></span>
+          <span>C <strong className="font-semibold text-[#16151f]">{hoverData.close.toFixed(2)}</strong></span>
         </div>
       )}
 

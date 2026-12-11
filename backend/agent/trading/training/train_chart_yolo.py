@@ -3,7 +3,7 @@ YOLOv8 Candlestick & Support/Resistance Detector Trainer + ONNX Exporter.
 
 Trains Ultralytics YOLOv8/YOLO11 (`yolov8s.pt` / `yolo11s.pt`) with chart-safe
 augmentations (`fliplr=0.0`, `flipud=0.0`, `degrees=0.0`), evaluates on `val`/`test`,
-and exports `chart_yolo_best.onnx` + `chart_yolo_meta.json`.
+and exports Rekha-Scan (`rekha_scan_best.onnx` + `rekha_scan_meta.json`).
 """
 
 from __future__ import annotations
@@ -44,11 +44,11 @@ def _prepare_resolved_yaml(dataset_dir: Path, work_dir: Path) -> Path:
 def train_yolo_chart_model(
     dataset_dir: Path | str,
     output_dir: Path | str,
-    model_weights: str = "yolov8s.pt",
-    epochs: int = 40,
+    model_weights: str = "yolov8m.pt",
+    epochs: int = 80,
     batch_size: int = 16,
     imgsz: int = 640,
-    patience: int = 12,
+    patience: int = 16,
     device: Optional[str] = None,
     workers: int = 2,
 ) -> Dict[str, Any]:
@@ -75,6 +75,8 @@ def train_yolo_chart_model(
         "name": "chart_detector",
         "exist_ok": True,
         "workers": int(workers),
+        "cos_lr": True,
+        "close_mosaic": 12,
         # CRITICAL for candlestick/trend direction integrity: NEVER flip or rotate charts
         "fliplr": 0.0,
         "flipud": 0.0,
@@ -124,14 +126,15 @@ def train_yolo_chart_model(
             logger.warning(f"Test evaluation warning: {exc}")
 
     exported_path = Path(best_model.export(format="onnx", imgsz=int(imgsz), opset=12))
-    out_onnx = out_root / "chart_yolo_best.onnx"
-    out_pt = out_root / "chart_yolo_best.pt"
+    out_onnx = out_root / "rekha_scan_best.onnx"
+    out_pt = out_root / "rekha_scan_best.pt"
     if exported_path.exists():
         shutil.copy2(exported_path, out_onnx)
     if best_pt.exists():
         shutil.copy2(best_pt, out_pt)
 
     meta = {
+        "model_name": "Rekha-Scan",
         "model_weights": model_weights,
         "imgsz": int(imgsz),
         "classes": class_names,
@@ -140,7 +143,7 @@ def train_yolo_chart_model(
         "onnx_file": out_onnx.name,
         "pt_file": out_pt.name if out_pt.exists() else None,
     }
-    (out_root / "chart_yolo_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    (out_root / "rekha_scan_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     logger.info(f"YOLO training finished: {out_onnx} | val={val_metrics} | test={test_metrics}")
     return meta
 
@@ -150,11 +153,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Train YOLOv8 chart pattern + S/R detector.")
     parser.add_argument("--dataset-dir", default="data/yolo_chart_dataset")
     parser.add_argument("--output-dir", default="agent/trading/models")
-    parser.add_argument("--model", default="yolov8s.pt")
-    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--model", default="yolov8m.pt")
+    parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--imgsz", type=int, default=640)
-    parser.add_argument("--patience", type=int, default=12)
+    parser.add_argument("--patience", type=int, default=16)
     parser.add_argument("--device", default=None)
     parser.add_argument("--workers", type=int, default=2)
     args = parser.parse_args(argv)

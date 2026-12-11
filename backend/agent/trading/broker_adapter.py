@@ -16,8 +16,10 @@ Environment variables required:
 No LLM. Fully deterministic.
 """
 import os
+import math
 import time
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
 
 try:
@@ -431,16 +433,67 @@ class BrokerAdapter:
     # HISTORICAL DATA
     # ══════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def _compute_bars_start(
+        timeframe: str, limit: int, days: Optional[int] = None
+    ) -> str:
+        """Compute an RFC3339 start timestamp covering `limit` bars (accounting for weekends/holidays)."""
+        bars_per_day_map = {
+            "1min": 390, "1m": 390,
+            "5min": 78, "5m": 78,
+            "15min": 26, "15m": 26,
+            "30min": 13, "30m": 13,
+            "1hour": 7, "1h": 7,
+            "1day": 1, "1d": 1,
+        }
+        bars_per_day = bars_per_day_map.get(str(timeframe).lower(), 26)
+        trading_days = max(1, math.ceil(max(1, int(limit or 200)) / bars_per_day))
+        if days is not None:
+            lookback_days = max(int(days), 7)
+        else:
+            # ~1.6x calendar expansion + 5-day buffer handles weekends/market holidays
+            lookback_days = max(14, int(math.ceil(trading_days * 1.6)) + 5)
+        lookback_days = min(lookback_days, 1825)
+        start_dt = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+        return start_dt.strftime("%Y-%m-%dT00:00:00Z")
+
     def get_bars(
-        self, symbol: str, timeframe: str = "15Min", limit: int = 200
+        self,
+        symbol: str,
+        timeframe: str = "15Min",
+        limit: int = 200,
+        days: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """Get historical bars from Alpaca."""
+        """Get most recent historical bars from Alpaca ordered oldest -> newest."""
         check = self._check_ready("get_bars")
         if check:
             return []
         try:
-            bars = self.api.get_bars(symbol, timeframe, limit=limit).df
+            start_iso = self._compute_bars_start(timeframe, limit, days=days)
+            sort_cls = getattr(getattr(tradeapi, "rest", None), "Sort", None) if tradeapi else None
+            sort_desc = getattr(sort_cls, "Desc", "desc")
+            try:
+                bars = self.api.get_bars(
+                    symbol, timeframe, start=start_iso, limit=limit, sort=sort_desc
+                ).df
+            except TypeError:
+                # Fallback for simplified SDKs/mocks that only accept limit
+                bars = self.api.get_bars(symbol, timeframe, limit=limit).df
+            except Exception:
+                # Fallback if sort param is unsupported on current plan/endpoint
+                bars = self.api.get_bars(
+                    symbol, timeframe, start=start_iso, limit=max(limit, 1000)
+                ).df
+
             self.circuit_breaker.record_success()
+            if bars is None or len(bars) == 0:
+                return []
+
+            if len(bars) > 1 and hasattr(bars, "sort_index"):
+                bars = bars.sort_index()
+            if limit and len(bars) > limit and hasattr(bars, "iloc"):
+                bars = bars.iloc[-limit:]
+
             result = []
             for idx, row in bars.iterrows():
                 result.append({

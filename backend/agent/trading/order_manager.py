@@ -166,25 +166,17 @@ class OrderManager:
             if not self.compliance.check_compliance(compliance_signal):
                 return self._reject(signal, "NON_COMPLIANT", "Compliance check failed")
 
-        # ── Gate 8: Confidence Threshold ─────────────────────────
-        if self.confidence_engine:
-            try:
-                conf_result = self.confidence_engine.compute_confidence(signal)
-                if isinstance(conf_result, dict) and conf_result.get("action") == "BLOCK":
-                    return self._reject(signal, "LOW_CONFIDENCE", "Confidence too low")
-            except Exception as e:
-                self.logger.warning(f"ConfidenceEngine error (continuing): {e}")
-
-        # ── Gate 8.5: ML Prediction Alignment ────────────────────
-        if self.ml_predictor:
+        # ── Gate 7.5: ML Prediction Alignment (runs BEFORE Confidence Gate) ──
+        if self.ml_predictor and not signal.get("ml_evaluated"):
             try:
                 ohlcv = self.data_feed.get_ohlcv_arrays(symbol, "15m", limit=200) if self.data_feed else None
                 if ohlcv and len(ohlcv.get("closes", [])) >= 100:
                     prediction = self.ml_predictor.predict(
                         ohlcv["closes"], ohlcv["highs"], ohlcv["lows"],
-                        ohlcv.get("volumes", [])
+                        ohlcv.get("volumes", []), ohlcv.get("opens", ohlcv["closes"])
                     )
                     if prediction and prediction.get("direction"):
+                        signal["ml_evaluated"] = True
                         expected_dir = "UP" if direction == "LONG" else "DOWN"
                         if prediction["direction"] != expected_dir:
                             signal["confidence"] *= 0.5
@@ -194,6 +186,19 @@ class OrderManager:
                             signal["ml_agreed"] = True
             except Exception as e:
                 self.logger.warning(f"ML gate error (continuing): {e}")
+
+        # ── Gate 8: Confidence & Multi-Confluence A+ Threshold ───
+        if self.confidence_engine:
+            try:
+                conf_result = self.confidence_engine.compute_confidence(signal)
+                if isinstance(conf_result, dict) and conf_result.get("action") == "BLOCK":
+                    return self._reject(
+                        signal,
+                        "LOW_CONFIDENCE",
+                        conf_result.get("reason") or "Confidence / Confluence too low",
+                    )
+            except Exception as e:
+                self.logger.warning(f"ConfidenceEngine error (continuing): {e}")
 
         # ── Gate 9: Exposure Limits ──────────────────────────────
         if self.exposure_engine:

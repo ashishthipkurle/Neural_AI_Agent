@@ -239,6 +239,80 @@ def compute_forward_signal(
     return "HOLD", float(ret)
 
 
+def compute_triple_barrier_signal(
+    entry_close: float,
+    future_highs: Sequence[float],
+    future_lows: Sequence[float],
+    future_closes: Sequence[float],
+    atr: Optional[float] = None,
+    take_profit_r: float = 2.0,
+    stop_loss_r: float = 1.0,
+    min_risk_pct: float = 0.005,
+) -> Tuple[str, float]:
+    """
+    Triple-barrier trading signal labeler:
+        - `BUY` only when `+take_profit_r * R` is touched strictly before `-stop_loss_r * R`.
+        - `SELL` only when `-take_profit_r * R` is touched strictly before `+stop_loss_r * R`.
+        - `HOLD` when neither direction achieves `take_profit_r:stop_loss_r` cleanly or on ambiguity.
+    Returns `(signal, signed_horizon_return)`.
+    """
+    entry = float(entry_close)
+    n = min(
+        len(future_highs) if future_highs is not None else 0,
+        len(future_lows) if future_lows is not None else 0,
+        len(future_closes) if future_closes is not None else 0,
+    )
+    if entry <= 0 or n == 0:
+        return "HOLD", 0.0
+
+    horizon_ret = (float(future_closes[n - 1]) - entry) / entry
+    atr_risk = float(atr) * float(stop_loss_r) if (atr is not None and atr > 0) else 0.0
+    risk = max(entry * float(min_risk_pct), atr_risk)
+    reward = risk * float(take_profit_r)
+
+    long_tp = entry + reward
+    long_sl = entry - risk
+    short_tp = entry - reward
+    short_sl = entry + risk
+
+    long_outcome: Optional[int] = None   # bar index of win, or -1 if stopped out first
+    short_outcome: Optional[int] = None
+
+    for idx in range(n):
+        hi = float(future_highs[idx])
+        lo = float(future_lows[idx])
+
+        if long_outcome is None:
+            hit_tp = hi >= long_tp
+            hit_sl = lo <= long_sl
+            if hit_sl:
+                long_outcome = -1  # Conservative: stop or ambiguous same-bar touch invalidates win
+            elif hit_tp:
+                long_outcome = idx
+
+        if short_outcome is None:
+            hit_tp = lo <= short_tp
+            hit_sl = hi >= short_sl
+            if hit_sl:
+                short_outcome = -1
+            elif hit_tp:
+                short_outcome = idx
+
+    long_won = long_outcome is not None and long_outcome >= 0
+    short_won = short_outcome is not None and short_outcome >= 0
+
+    if long_won and not short_won:
+        return "BUY", float(horizon_ret)
+    if short_won and not long_won:
+        return "SELL", float(horizon_ret)
+    if long_won and short_won:
+        if long_outcome < short_outcome:
+            return "BUY", float(horizon_ret)
+        if short_outcome < long_outcome:
+            return "SELL", float(horizon_ret)
+    return "HOLD", float(horizon_ret)
+
+
 YOLO_CHART_CLASSES: List[str] = [
     "doji",
     "hammer",

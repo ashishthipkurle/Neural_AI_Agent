@@ -150,22 +150,25 @@ class MarketDataFeed:
         instrument_id = self.database.get_or_create_instrument(symbol)
         candles = []
 
-        # ── Route based on market ──
+        # Route based on market
         if self._is_indian_symbol(symbol):
-            # Primary: Upstox API
             candles = self._fetch_upstox_historical(symbol, timeframe, days)
-            # Fallback: yfinance (use proper symbol mapping)
-            if not candles and YFINANCE_AVAILABLE:
-                self.logger.info(f"Upstox backfill failed for {symbol}, trying yfinance...")
+            if len(candles) < 30 and YFINANCE_AVAILABLE:
+                self.logger.info(
+                    f"Upstox returned {len(candles)} bars for {symbol}, supplementing via yfinance..."
+                )
                 yf_symbol = self._resolve_yf_symbol(symbol)
-                candles = self._fetch_yfinance_historical(yf_symbol, timeframe, days)
+                yf_candles = self._fetch_yfinance_historical(yf_symbol, timeframe, days)
+                candles = self._merge_candle_lists(yf_candles, candles)
         else:
-            # Primary: Alpaca (US market)
             candles = self._fetch_alpaca_historical(symbol, timeframe, days)
-            # Fallback: yfinance
-            if not candles and YFINANCE_AVAILABLE:
-                self.logger.info(f"Alpaca backfill failed for {symbol}, trying yfinance...")
-                candles = self._fetch_yfinance_historical(symbol, timeframe, days)
+            if len(candles) < 30 and YFINANCE_AVAILABLE:
+                self.logger.info(
+                    f"Alpaca returned {len(candles)} bars for {symbol}, supplementing via yfinance..."
+                )
+                yf_symbol = self._resolve_yf_symbol(symbol)
+                yf_candles = self._fetch_yfinance_historical(yf_symbol, timeframe, days)
+                candles = self._merge_candle_lists(yf_candles, candles)
 
         if not candles:
             self.logger.error(f"No historical data available for {symbol}")
@@ -189,8 +192,11 @@ class MarketDataFeed:
             return []
 
         try:
-            # Alpaca limits to 10000 bars per request
-            all_bars = self.broker.get_bars(symbol, alpaca_tf, limit=min(days * 26, 10000))
+            fetch_limit = min(days * 26, 10000)
+            try:
+                all_bars = self.broker.get_bars(symbol, alpaca_tf, limit=fetch_limit, days=days)
+            except TypeError:
+                all_bars = self.broker.get_bars(symbol, alpaca_tf, limit=fetch_limit)
             if all_bars:
                 self.logger.debug(f"Alpaca returned {len(all_bars)} bars for {symbol}")
             return all_bars
@@ -295,10 +301,7 @@ class MarketDataFeed:
         if is_indian and self.upstox and self.upstox.is_connected:
             bars = self.upstox.get_bars(symbol, timeframe, limit=limit)
             if bars:
-                self._update_cache(symbol, timeframe, bars)
-                instrument_id = self.database.get_or_create_instrument(symbol)
-                self.database.save_candles(instrument_id, timeframe, bars)
-                return bars
+                return self._merge_save_and_return(symbol, timeframe, bars, limit)
 
         # ── Route: US market via Alpaca (live) ──
         if not is_indian:
@@ -306,10 +309,13 @@ class MarketDataFeed:
             if alpaca_tf and self.broker.is_connected:
                 bars = self.broker.get_bars(symbol, alpaca_tf, limit=limit)
                 if bars:
-                    self._update_cache(symbol, timeframe, bars)
-                    instrument_id = self.database.get_or_create_instrument(symbol)
-                    self.database.save_candles(instrument_id, timeframe, bars)
-                    return bars
+                    merged = self._merge_save_and_return(symbol, timeframe, bars, limit)
+                    if len(merged) < min(30, limit) and YFINANCE_AVAILABLE:
+                        yf_candles = self._fetch_yfinance_if_cooled(symbol, timeframe, days=30)
+                        if yf_candles:
+                            combined = self._merge_candle_lists(yf_candles, bars)
+                            merged = self._merge_save_and_return(symbol, timeframe, combined, limit)
+                    return merged
 
         # ── Fallback: yfinance live refresh (when no primary broker) ──
         # Use a per-symbol cooldown to avoid hammering yfinance on every poll
@@ -324,21 +330,12 @@ class MarketDataFeed:
                 bars = self._fetch_yfinance_historical(yf_symbol, timeframe, days=7)
                 setattr(self, cooldown_key, time.time())
                 if bars:
-                    self._update_cache(symbol, timeframe, bars)
-                    instrument_id = self.database.get_or_create_instrument(symbol)
-                    self.database.save_candles(instrument_id, timeframe, bars)
-                    return bars[-limit:]
+                    return self._merge_save_and_return(symbol, timeframe, bars, limit)
 
-        # ── Use cache if available ──
+        # ── Use hydrated cache / database history ──
+        self._hydrate_cache_from_db(symbol, timeframe, min_bars=limit)
         if cache_key in self._cache and self._cache[cache_key]:
             return self._cache[cache_key][-limit:]
-
-        # ── Fall back to database ──
-        instrument_id = self.database.get_or_create_instrument(symbol)
-        db_candles = self.database.get_candles(instrument_id, timeframe, limit=limit)
-        if db_candles:
-            self._update_cache(symbol, timeframe, db_candles)
-            return db_candles
 
         # ── Last resort: force yfinance fetch ──
         if YFINANCE_AVAILABLE:
@@ -346,10 +343,7 @@ class MarketDataFeed:
             self.logger.info(f"Trying yfinance last-resort fetch: {symbol} → {yf_symbol}")
             bars = self._fetch_yfinance_historical(yf_symbol, timeframe, days=30)
             if bars:
-                self._update_cache(symbol, timeframe, bars)
-                instrument_id = self.database.get_or_create_instrument(symbol)
-                self.database.save_candles(instrument_id, timeframe, bars)
-                return bars[-limit:]
+                return self._merge_save_and_return(symbol, timeframe, bars, limit)
 
         return []
 
@@ -442,26 +436,72 @@ class MarketDataFeed:
     # CACHE MANAGEMENT
     # ══════════════════════════════════════════════════════════════
 
-    def _update_cache(
-        self, symbol: str, timeframe: str, candles: List[Dict[str, Any]]
+    @staticmethod
+    def _merge_candle_lists(
+        base_candles: List[Dict[str, Any]], override_candles: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Merge two candle lists by timestamp, letting `override_candles` win on overlaps."""
+        by_ts = {c["timestamp"]: c for c in (base_candles or [])}
+        for c in (override_candles or []):
+            by_ts[c["timestamp"]] = c
+        return sorted(by_ts.values(), key=lambda c: c["timestamp"])
+
+    def _hydrate_cache_from_db(
+        self, symbol: str, timeframe: str, min_bars: int = 200
     ) -> None:
-        """Update in-memory cache and staleness tracker."""
+        """Populate in-memory cache from persisted DB history on cold start."""
+        cache_key = (symbol, timeframe)
+        existing = self._cache.get(cache_key, [])
+        if len(existing) >= max(min_bars, 30):
+            return
+        instrument_id = self.database.get_or_create_instrument(symbol)
+        fetch_limit = max(min_bars, self._cache_max_size)
+        db_candles = self.database.get_candles(instrument_id, timeframe, limit=fetch_limit) or []
+        if db_candles:
+            merged = self._merge_candle_lists(db_candles, existing)
+            self._cache[cache_key] = merged[-fetch_limit:]
+            self._last_bar_timestamp[symbol] = self._cache[cache_key][-1]["timestamp"]
+
+    def _fetch_yfinance_if_cooled(
+        self, symbol: str, timeframe: str, days: int = 30
+    ) -> List[Dict[str, Any]]:
+        """Rate-limited yfinance historical supplement when live broker returns too few bars."""
+        cooldown_key = f"_yf_sup_fetch_{symbol}_{timeframe}"
+        last_fetch = getattr(self, cooldown_key, 0.0)
+        if time.time() - last_fetch < 60.0:
+            return []
+        setattr(self, cooldown_key, time.time())
+        yf_symbol = self._resolve_yf_symbol(symbol)
+        return self._fetch_yfinance_historical(yf_symbol, timeframe, days=days)
+
+    def _merge_save_and_return(
+        self, symbol: str, timeframe: str, bars: List[Dict[str, Any]], limit: int
+    ) -> List[Dict[str, Any]]:
+        """Hydrate DB history, merge/save new live bars, and return the merged trailing window."""
+        self._hydrate_cache_from_db(symbol, timeframe, min_bars=limit)
+        self._update_cache(symbol, timeframe, bars, max_keep=limit)
+        instrument_id = self.database.get_or_create_instrument(symbol)
+        self.database.save_candles(instrument_id, timeframe, bars)
+        return self._cache.get((symbol, timeframe), bars)[-limit:]
+
+    def _update_cache(
+        self,
+        symbol: str,
+        timeframe: str,
+        candles: List[Dict[str, Any]],
+        max_keep: Optional[int] = None,
+    ) -> None:
+        """Update in-memory cache (overwriting matching timestamps with newer bars) and staleness."""
         if not candles:
             return
 
         cache_key = (symbol, timeframe)
         existing = self._cache.get(cache_key, [])
+        merged = self._merge_candle_lists(existing, candles)
 
-        # Merge by timestamp (avoid duplicates)
-        existing_ts = {c["timestamp"] for c in existing}
-        new_candles = [c for c in candles if c["timestamp"] not in existing_ts]
-        merged = existing + new_candles
-        merged.sort(key=lambda c: c["timestamp"])
+        keep = max(self._cache_max_size, max_keep or 0)
+        self._cache[cache_key] = merged[-keep:]
 
-        # Trim to max size
-        self._cache[cache_key] = merged[-self._cache_max_size:]
-
-        # Update staleness tracker
         if merged:
             self._last_bar_timestamp[symbol] = merged[-1]["timestamp"]
 

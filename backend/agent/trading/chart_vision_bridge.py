@@ -26,11 +26,13 @@ from PIL import Image  # noqa: E402
 
 from agent.trading.chart_vision_model import chart_vision_classifier
 from agent.trading.chart_yolo_detector import chart_yolo_detector
+from agent.trading.confluence_engine import (
+    BEARISH_PATTERNS as BEARISH_YOLO_PATTERNS,
+    BULLISH_PATTERNS as BULLISH_YOLO_PATTERNS,
+    evaluate_trade_confluence,
+)
 
 logger = logging.getLogger("ChartVisionBridge")
-
-BULLISH_YOLO_PATTERNS = {"hammer", "inverted_hammer", "bullish_engulfing", "morning_star", "bullish_momentum"}
-BEARISH_YOLO_PATTERNS = {"shooting_star", "bearish_engulfing", "evening_star", "bearish_momentum"}
 
 _CACHE_LOCK = threading.Lock()
 _RESULT_CACHE: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
@@ -121,7 +123,7 @@ def _derive_combined_signal(
     clf_res: Optional[Dict[str, Any]],
     yolo_res: Optional[Dict[str, Any]],
 ) -> Tuple[str, float]:
-    """Blend EfficientNet signal probabilities with recent YOLO candlestick pattern polarity."""
+    """Blend EfficientNet probabilities with recent YOLO patterns, vetoing chop/conflicts."""
     probs = {"BUY": 0.33, "HOLD": 0.34, "SELL": 0.33}
     if clf_res and isinstance(clf_res.get("signal_probabilities"), dict):
         sp = clf_res["signal_probabilities"]
@@ -133,23 +135,45 @@ def _derive_combined_signal(
 
     buy_boost = 0.0
     sell_boost = 0.0
+    recent_bull_peak = 0.0
+    recent_bear_peak = 0.0
     if yolo_res:
         for d in yolo_res.get("detections", []):
-            lbl = d.get("label", "")
+            lbl = str(d.get("label", "")).lower()
             conf = float(d.get("confidence", 0.0))
-            recency = 1.0 if int(d.get("bar_offset_from_end", 99)) <= 12 else 0.55
+            if conf < 0.35:
+                continue
+            offset = int(d.get("bar_offset_from_end", 99))
+            if offset > 15:
+                continue
+            recency = 1.0 if offset <= 6 else 0.65
             if lbl in BULLISH_YOLO_PATTERNS:
                 buy_boost += conf * 0.28 * recency
+                if offset <= 12:
+                    recent_bull_peak = max(recent_bull_peak, conf)
             elif lbl in BEARISH_YOLO_PATTERNS:
                 sell_boost += conf * 0.28 * recency
+                if offset <= 12:
+                    recent_bear_peak = max(recent_bear_peak, conf)
+
+    # Conflict veto: strong opposing reversal patterns within recent bars -> HOLD
+    pattern_conflict = recent_bull_peak >= 0.55 and recent_bear_peak >= 0.55
+    hold_boost = 0.35 if pattern_conflict else 0.0
 
     adj_buy = probs["BUY"] + buy_boost
     adj_sell = probs["SELL"] + sell_boost
-    adj_hold = probs["HOLD"]
+    adj_hold = probs["HOLD"] + hold_boost
     total = max(1e-6, adj_buy + adj_sell + adj_hold)
     scores = {"BUY": adj_buy / total, "SELL": adj_sell / total, "HOLD": adj_hold / total}
-    best_lbl = max(scores, key=lambda k: scores[k])
-    return best_lbl, round(float(scores[best_lbl]), 4)
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    best_lbl, best_val = ranked[0]
+    runner_up_val = ranked[1][1]
+
+    if pattern_conflict or (best_lbl in ("BUY", "SELL") and ((best_val - runner_up_val) < 0.08 or best_val < 0.45)):
+        return "HOLD", round(float(scores["HOLD"] if pattern_conflict else max(scores["HOLD"], 0.45)), 4)
+
+    return best_lbl, round(float(best_val), 4)
 
 
 def evaluate_ohlcv_chart_vision(
@@ -158,9 +182,14 @@ def evaluate_ohlcv_chart_vision(
     timeframe: str = "15m",
     conf: float = 0.28,
     timestamps: Optional[Sequence[int]] = None,
+    ml_prediction: Optional[Dict[str, Any]] = None,
+    htf_ohlcv: Optional[Dict[str, Sequence[float]]] = None,
+    ta_conviction: Optional[float] = None,
+    regime: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate trained EfficientNet-B0 + YOLOv8s ONNX models on live OHLCV candle arrays.
+    Evaluate trained EfficientNet-B0 + YOLOv8s ONNX models on live OHLCV candle arrays
+    and apply Multi-Confluence A+ Setup gating.
     Uses exact Matplotlib axis calibration for prices & bar offsets (zero OCR overhead).
     """
     closes = list(ohlcv.get("closes") or [])
@@ -178,6 +207,8 @@ def evaluate_ohlcv_chart_vision(
             "yolo": None,
             "dominant_signal": "HOLD",
             "confidence": 0.5,
+            "setup_grade": "NONE",
+            "confluence": None,
             "support_prices": [],
             "resistance_prices": [],
             "patterns": [],
@@ -192,6 +223,11 @@ def evaluate_ohlcv_chart_vision(
         round(float(highs[-1]), 4),
         round(float(lows[-1]), 4),
         round(float(conf), 2),
+        str((ml_prediction or {}).get("direction") or ""),
+        round(float((ml_prediction or {}).get("confidence", 0.0)), 2),
+        len((htf_ohlcv or {}).get("closes") or []),
+        round(float(ta_conviction), 2) if ta_conviction is not None else None,
+        str(regime or ""),
     )
     with _CACHE_LOCK:
         cached = _RESULT_CACHE.get(cache_key)
@@ -275,11 +311,11 @@ def evaluate_ohlcv_chart_vision(
     parts: List[str] = []
     if clf_res:
         parts.append(
-            f"EfficientNet: {clf_res['pattern_label']} / {clf_res['signal_label']} ({clf_res['signal_confidence']*100:.0f}%)"
+            f"Drishti-Net: {clf_res['pattern_label']} / {clf_res['signal_label']} ({clf_res['signal_confidence']*100:.0f}%)"
         )
     if yolo_res:
         parts.append(
-            f"YOLOv8s: {len(yolo_res['detections'])} box(es)"
+            f"Rekha-Scan: {len(yolo_res['detections'])} box(es)"
             + (f" [{', '.join(p.replace('_', ' ') for p in pat_list[:3])}]" if pat_list else "")
             + (f" | Sup {', '.join(f'{p:.2f}' for p in sup_list[:2])}" if sup_list else "")
             + (f" | Res {', '.join(f'{p:.2f}' for p in res_list[:2])}" if res_list else "")
@@ -291,13 +327,34 @@ def evaluate_ohlcv_chart_vision(
         "timeframe": timeframe,
         "classifier": clf_res,
         "yolo": yolo_res,
+        "raw_dominant_signal": dominant_sig,
+        "raw_confidence": combined_conf,
         "dominant_signal": dominant_sig,
         "confidence": combined_conf,
+        "setup_grade": "NONE",
+        "confluence": None,
         "support_prices": sup_list,
         "resistance_prices": res_list,
         "patterns": pat_list,
         "summary": " · ".join(parts) if parts else "No chart vision signals detected.",
     }
+
+    if len(closes) >= 20:
+        conf_res = evaluate_trade_confluence(
+            ohlcv=ohlcv,
+            chart_vision=out,
+            ml_prediction=ml_prediction,
+            htf_ohlcv=htf_ohlcv,
+            ta_conviction=ta_conviction,
+            regime=regime,
+        )
+        if conf_res.get("available"):
+            out["confluence"] = conf_res
+            out["setup_grade"] = conf_res["setup_grade"]
+            out["dominant_signal"] = conf_res["recommended_action"]
+            out["confidence"] = conf_res["confluence_score"]
+            parts.append(conf_res["summary"])
+            out["summary"] = " · ".join(parts)
 
     with _CACHE_LOCK:
         stored = dict(out)
