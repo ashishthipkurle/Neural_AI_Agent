@@ -19,15 +19,19 @@ import {
   computeEMA,
   computeBollinger,
   computeVWAP,
+  reconcileViewportOnCandlesUpdate,
 } from './drawingMath';
 import FloatingStyleBar from './FloatingStyleBar';
+import { resolveChartProjection } from './hooks/useTradingHooks';
 
 export interface CandleChartProps {
   panelId: string;
+  seriesKey?: string;
   candles: CandleData[];
   indicators?: any;
   signals?: Signal[];
   mode: 'ML' | 'BB';
+  isActive?: boolean;
   activeTool: DrawingTool;
   setActiveTool: (tool: DrawingTool) => void;
   isMagnet: boolean;
@@ -44,10 +48,12 @@ export interface CandleChartProps {
 
 export default function CandleChart({
   panelId,
+  seriesKey,
   candles,
   indicators,
   signals = [],
   mode,
+  isActive = true,
   activeTool,
   setActiveTool,
   isMagnet,
@@ -70,26 +76,43 @@ export default function CandleChart({
     endIdx: Math.max(0, candles.length - 1),
   });
 
-  // Keep viewRange updated when candles change initially or grow
+  // Reconcile zoom/pan cleanly on new candles without losing manual zoom or historical scroll position
+  const prevCandlesSnapshotRef = useRef<CandleData[]>([]);
+  const prevSeriesKeyRef = useRef<string | undefined>(seriesKey);
   useEffect(() => {
-    if (candles.length > 0) {
-      setViewRange((prev) => {
-        // If initial mount or reset, take all candles
-        if (prev.endIdx === 0 && prev.startIdx === 0 && candles.length > 1) {
-          return { startIdx: 0, endIdx: candles.length - 1 };
-        }
-        // If candles appended at end, keep right edge anchored
-        if (prev.endIdx >= candles.length - 3) {
-          const count = prev.endIdx - prev.startIdx;
-          return {
-            startIdx: Math.max(0, candles.length - 1 - count),
-            endIdx: candles.length - 1,
-          };
-        }
-        return prev;
-      });
+    const seriesChanged =
+      seriesKey !== undefined &&
+      prevSeriesKeyRef.current !== undefined &&
+      prevSeriesKeyRef.current !== seriesKey;
+    prevSeriesKeyRef.current = seriesKey;
+
+    const prevSnap = prevCandlesSnapshotRef.current;
+    prevCandlesSnapshotRef.current = candles;
+
+    if (candles.length === 0) {
+      return;
     }
-  }, [candles.length]);
+
+    const { range, isNewSeries } = reconcileViewportOnCandlesUpdate(
+      viewRangeRef.current,
+      prevSnap,
+      candles,
+      seriesChanged
+    );
+
+    if (isNewSeries && prevSnap.length > 0) {
+      yPanRatioRef.current = 0;
+      yScaleRef.current = 1;
+      setHasManualY(false);
+    }
+
+    if (
+      range.startIdx !== viewRangeRef.current.startIdx ||
+      range.endIdx !== viewRangeRef.current.endIdx
+    ) {
+      setViewRange(range);
+    }
+  }, [candles, seriesKey]);
 
   // Selected drawing
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
@@ -99,6 +122,7 @@ export default function CandleChart({
 
   // Crosshair state
   const mousePosRef = useRef<{ x: number; y: number; active: boolean }>({ x: 0, y: 0, active: false });
+  const lastHoverKeyRef = useRef<string>('');
   const [hoverData, setHoverData] = useState<{
     time: string;
     open: number;
@@ -117,7 +141,24 @@ export default function CandleChart({
     origPts?: Pt[];
   } | null>(null);
 
-  const isPanningRef = useRef<{ startX: number; startIdx: number; endIdx: number } | null>(null);
+  const isPanningRef = useRef<{
+    startX: number;
+    startY: number;
+    startIdx: number;
+    endIdx: number;
+    startYPanRatio: number;
+    unlockedY: boolean;
+  } | null>(null);
+  const isScalingYRef = useRef<{ startY: number; startScale: number } | null>(null);
+  const yPanRatioRef = useRef<number>(0);
+  const yScaleRef = useRef<number>(1);
+  const plotMetricsRef = useRef<{ plotWidth: number; candleAreaHeight: number; autoSpan: number }>({
+    plotWidth: 500,
+    candleAreaHeight: 340,
+    autoSpan: 10,
+  });
+  const [hasManualY, setHasManualY] = useState(false);
+  const [hoverPriceAxis, setHoverPriceAxis] = useState(false);
 
   // Active drawing in progress
   const drawingInProgressRef = useRef<{
@@ -245,8 +286,9 @@ export default function CandleChart({
     }
   }, [textInput]);
 
-  // 60FPS RAF Canvas Render Loop
+  // 60FPS RAF Canvas Render Loop (paused when panel is hidden via CSS)
   useEffect(() => {
+    if (!isActive) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d', { alpha: true });
@@ -290,6 +332,7 @@ export default function CandleChart({
     const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     let rafId = 0;
+    let emptyDrawnKey = '';
 
     const render = (now: number) => {
       rafId = requestAnimationFrame(render);
@@ -300,6 +343,24 @@ export default function CandleChart({
       T += dt;
 
       const cData = candlesRef.current || [];
+      if (cData.length === 0) {
+        const nextEmptyKey = `${width}x${height}`;
+        if (emptyDrawnKey !== nextEmptyKey) {
+          emptyDrawnKey = nextEmptyKey;
+          ctx.clearRect(0, 0, width, height);
+          ctx.fillStyle = '#8a879c';
+          ctx.font = '12px Geist, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('Waiting for chart data…', width / 2, height / 2);
+        }
+        if (lastHoverKeyRef.current !== '') {
+          lastHoverKeyRef.current = '';
+          setHoverData(null);
+        }
+        return;
+      }
+      emptyDrawnKey = '';
+
       const ind = indicatorsRef.current;
       const sigs = signalsRef.current || [];
       const draws = drawingsRef.current || [];
@@ -310,14 +371,6 @@ export default function CandleChart({
       const vRange = viewRangeRef.current;
 
       ctx.clearRect(0, 0, width, height);
-
-      if (cData.length === 0) {
-        ctx.fillStyle = '#8a879c';
-        ctx.font = '12px Geist, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('Waiting for chart data…', width / 2, height / 2);
-        return;
-      }
 
       // Geometry layout
       const priceAxisWidth = 66;
@@ -367,16 +420,18 @@ export default function CandleChart({
         }
       }
 
-      // Account for AI Levels in autoscale if visible
-      const ml = ind?.ml_prediction;
-      if (cfg.aiLevels && ml) {
-        if (ml.target_price > 0) {
-          minPrice = Math.min(minPrice, ml.target_price);
-          maxPrice = Math.max(maxPrice, ml.target_price);
+      // Account for AI Levels & Forecast Cone in autoscale when active or projecting within sane ±25% range
+      const proj = resolveChartProjection(ind);
+      const refClose = cData.length > 0 ? cData[cData.length - 1].close : 0;
+      const inSaneRange = (p: number) => p > 0 && (refClose <= 0 || Math.abs(p - refClose) / refClose <= 0.25);
+      if ((cfg.aiLevels || cfg.forecast) && proj.entryPrice > 0) {
+        if (inSaneRange(proj.targetPrice)) {
+          minPrice = Math.min(minPrice, proj.targetPrice);
+          maxPrice = Math.max(maxPrice, proj.targetPrice);
         }
-        if (ml.stop_price > 0) {
-          minPrice = Math.min(minPrice, ml.stop_price);
-          maxPrice = Math.max(maxPrice, ml.stop_price);
+        if (inSaneRange(proj.stopPrice)) {
+          minPrice = Math.min(minPrice, proj.stopPrice);
+          maxPrice = Math.max(maxPrice, proj.stopPrice);
         }
       }
 
@@ -385,10 +440,17 @@ export default function CandleChart({
         maxPrice = 110;
       }
 
-      // 7% vertical padding
+      // 7% vertical padding + user vertical pan / Y-axis scale
       const padY = (maxPrice - minPrice) * 0.07 || 1;
       minPrice -= padY;
       maxPrice += padY;
+      const autoSpan = Math.max(maxPrice - minPrice, 1e-6);
+      const autoCenter = (minPrice + maxPrice) * 0.5;
+      const shiftedCenter = autoCenter + yPanRatioRef.current * autoSpan;
+      const scaledHalfSpan = (autoSpan * 0.5) * yScaleRef.current;
+      minPrice = shiftedCenter - scaledHalfSpan;
+      maxPrice = shiftedCenter + scaledHalfSpan;
+      plotMetricsRef.current = { plotWidth, candleAreaHeight, autoSpan };
 
       // Instantiate coordinate adapters
       const adapters = createCoordinateAdapters(
@@ -563,9 +625,13 @@ export default function CandleChart({
         ctx.stroke();
       }
 
-      // D) VWAP (teal #0d9488, dotted line)
+      // D) VWAP (teal #0d9488, dotted line — prefer backend exchange-session VWAP if available)
       if (cfg.vwap) {
-        const v = vwapRef.current;
+        const backendVwap = ind?.intraday?.vwap_series;
+        const v: (number | null)[] =
+          Array.isArray(backendVwap) && backendVwap.length === cData.length
+            ? backendVwap
+            : vwapRef.current;
         ctx.setLineDash([2, 3]);
         ctx.lineWidth = 1.5;
         ctx.strokeStyle = '#0d9488';
@@ -587,37 +653,98 @@ export default function CandleChart({
         ctx.setLineDash([]);
       }
 
-      // E) Forecast path (cone + marching ants dotted quadratic curve)
-      if (cfg.forecast && ml && ml.target_price > 0 && cData.length > 0) {
+      // E) Forecast path (future trend cone + marching-ants dotted trajectory + non-overlapping forecast pill)
+      if (cfg.forecast && proj.targetPrice > 0 && cData.length > 0) {
         const lastIndex = cData.length - 1;
+        const horizonBars = Math.min(11, Math.max(6, proj.lookforward || 10));
         const startX = candleIndexToX(lastIndex);
         const startY = priceToY(cData[lastIndex].close);
-        const targetX = candleIndexToX(lastIndex + 10);
-        const targetY = priceToY(ml.target_price);
+        const targetX = candleIndexToX(lastIndex + horizonBars);
+        const targetY = priceToY(proj.targetPrice);
 
-        // Translucent sky cone
-        const coneOffset = Math.abs(targetY - startY) * 0.45 + 16;
+        const bullColor = '#0ea5e9';
+        const bearColor = '#e5484d';
+        const strokeHex = proj.isBullish ? bullColor : bearColor;
+        const fillRgb = proj.isBullish ? '14, 165, 233' : '229, 72, 77';
+        const coneAlpha = proj.isActionable ? 0.13 : 0.08;
+        const edgeAlpha = proj.isActionable ? 0.45 : 0.30;
+
+        // Translucent forecast cone
+        const coneOffset = Math.max(14, Math.abs(targetY - startY) * 0.42 + 12);
         ctx.beginPath();
         ctx.moveTo(startX, startY);
         ctx.lineTo(targetX, targetY - coneOffset);
         ctx.lineTo(targetX, targetY + coneOffset);
         ctx.closePath();
-        ctx.fillStyle = 'rgba(14, 165, 233, 0.12)';
+        ctx.fillStyle = `rgba(${fillRgb}, ${coneAlpha})`;
         ctx.fill();
 
-        // Dotted curve with marching ants
+        // Fine dotted upper & lower uncertainty cone boundaries
+        ctx.save();
+        ctx.setLineDash([2, 4]);
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = `rgba(${fillRgb}, ${edgeAlpha})`;
+        ctx.beginPath();
+        ctx.moveTo(startX, startY);
+        ctx.lineTo(targetX, targetY - coneOffset);
+        ctx.moveTo(startX, startY);
+        ctx.lineTo(targetX, targetY + coneOffset);
+        ctx.stroke();
+
+        // Center future trend curve with marching-ants dotted line
         const cpX = (startX + targetX) * 0.5;
         const cpY = startY;
-
-        ctx.save();
         ctx.setLineDash([4, 4]);
         ctx.lineDashOffset = -T * 18;
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = '#0ea5e9';
+        ctx.lineWidth = proj.isActionable ? 2.2 : 1.75;
+        ctx.strokeStyle = strokeHex;
         ctx.beginPath();
         ctx.moveTo(startX, startY);
         ctx.quadraticCurveTo(cpX, cpY, targetX, targetY);
         ctx.stroke();
+
+        // Target anchor dot + arrow readout at future trend endpoint
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = strokeHex;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(targetX, targetY, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (cfg.forecast && proj.hasData && cData.length > 0) {
+        const rp = proj.rawProbabilities;
+        const lean = proj.leanAction || 'NEUTRAL';
+        const statusText = proj.isActionable
+          ? `Forecast ${proj.tradeAction} ${Math.round(proj.confidence * 100)}% → ${proj.targetPrice.toFixed(2)}`
+          : rp
+          ? `Forecast: HOLD · Lean ${lean} (B${Math.round((rp.BUY || 0) * 100)} H${Math.round((rp.HOLD || 0) * 100)} S${Math.round((rp.SELL || 0) * 100)})`
+          : `Forecast: HOLD · Lean ${lean}`;
+        const mPos = mousePosRef.current;
+        const hoverBannerVisible =
+          mPos.active && mPos.x >= 0 && mPos.x <= plotWidth && mPos.y >= topPadding && mPos.y <= topPadding + plotHeight;
+        ctx.save();
+        ctx.font = '600 10px "Geist Mono", monospace';
+        const tw = ctx.measureText(statusText).width;
+        const boxW = Math.min(Math.max(120, plotWidth - 115), tw + 16);
+        const bx = 10;
+        const by = hoverBannerVisible ? topPadding + 30 : topPadding + 2;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.strokeStyle = proj.isActionable
+          ? (proj.isBullish ? 'rgba(15, 157, 116, 0.45)' : 'rgba(229, 72, 77, 0.45)')
+          : 'rgba(124, 77, 255, 0.28)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, boxW, 20, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = proj.isActionable ? (proj.isBullish ? '#0f9d74' : '#e5484d') : '#4a485e';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(statusText, bx + 8, by + 10, Math.max(80, boxW - 16));
         ctx.restore();
       }
 
@@ -649,19 +776,43 @@ export default function CandleChart({
         ctx.fillRect(x - candleBodyWidth / 2, bodyY, candleBodyWidth, bodyHeight);
       }
 
-      // 5. AI Levels & YOLO Support / Resistance (if enabled)
+      // 5. Independent Horizontal Levels: AI Brackets, VWAP, PDH/PDL, ORB, Rekha Support / Resistance
       const cv = ind?.chart_vision;
       const yoloData = cv?.yolo;
-      if (cfg.aiLevels && levelsAlpha > 0.05 && (ml || yoloData)) {
+      const intradayData = ind?.intraday;
+      const hasAiBrackets = proj.entryPrice > 0 && proj.targetPrice > 0 && proj.stopPrice > 0;
+      const wantAnyLevel =
+        cfg.aiLevels || cfg.vwap || cfg.pdhPdl || cfg.orbLevels || cfg.rekhaSr;
+      if (wantAnyLevel && levelsAlpha > 0.05 && (hasAiBrackets || yoloData || intradayData?.available)) {
         const levelsToDraw: { name: string; price: number; color: string }[] = [];
-        if (ml) {
+        if (cfg.aiLevels && hasAiBrackets) {
           levelsToDraw.push(
-            { name: mode === 'BB' ? 'Target' : 'AI target', price: ml.target_price, color: '#0ea5e9' },
-            { name: mode === 'BB' ? 'Entry' : 'AI entry', price: ml.entry_price, color: '#7c4dff' },
-            { name: mode === 'BB' ? 'Stop loss' : 'AI stop', price: ml.stop_price, color: '#e5484d' }
+            { name: 'AI target', price: proj.targetPrice, color: '#0ea5e9' },
+            { name: 'AI entry', price: proj.entryPrice, color: '#7c4dff' },
+            { name: 'AI stop', price: proj.stopPrice, color: '#e5484d' }
           );
         }
-        if (yoloData) {
+        if (intradayData?.available) {
+          const intradayCandidates: { enabled: boolean; name: string; price?: number; color: string }[] = [
+            { enabled: Boolean(cfg.vwap), name: 'VWAP', price: intradayData.vwap, color: '#0d9488' },
+            { enabled: Boolean(cfg.pdhPdl), name: 'PDH', price: intradayData.pdh, color: '#0284c7' },
+            { enabled: Boolean(cfg.pdhPdl), name: 'PDL', price: intradayData.pdl, color: '#ea580c' },
+            { enabled: Boolean(cfg.orbLevels), name: 'ORB H', price: intradayData.orb_high, color: '#6366f1' },
+            { enabled: Boolean(cfg.orbLevels), name: 'ORB L', price: intradayData.orb_low, color: '#8b5cf6' },
+          ];
+          intradayCandidates.forEach((lvl) => {
+            if (
+              lvl.enabled &&
+              typeof lvl.price === 'number' &&
+              lvl.price > 0 &&
+              lvl.price >= minPrice &&
+              lvl.price <= maxPrice
+            ) {
+              levelsToDraw.push({ name: lvl.name, price: lvl.price, color: lvl.color });
+            }
+          });
+        }
+        if (cfg.rekhaSr && yoloData) {
           (yoloData.support_prices || []).slice(0, 2).forEach((p: number) => {
             if (p >= minPrice && p <= maxPrice) {
               levelsToDraw.push({ name: 'Rekha Sup', price: p, color: '#0f9d74' });
@@ -679,58 +830,132 @@ export default function CandleChart({
           ctx.globalAlpha = levelsAlpha;
           const dashOffset = -T * 12;
 
-          levelsToDraw.forEach((lvl) => {
-            if (lvl.price <= 0) return;
-            const y = Math.round(priceToY(lvl.price)) + 0.5;
+          // Resolve vertical pill & axis-tag collisions while keeping dashed price lines at exact true rawY
+          const minBoundY = topPadding + 10;
+          const maxBoundY = Math.max(minBoundY + 20, topPadding + candleAreaHeight - 10);
+          const minGap = 19;
+          const resolved = levelsToDraw
+            .filter((l) => typeof l.price === 'number' && Number.isFinite(l.price) && l.price > 0)
+            .map((l) => {
+              const rawY = Math.round(priceToY(l.price)) + 0.5;
+              return {
+                ...l,
+                rawY,
+                labelY: Math.max(minBoundY, Math.min(maxBoundY, rawY)),
+              };
+            })
+            .sort((a, b) => a.rawY - b.rawY);
 
-            // Dashed level line
+          for (let i = 1; i < resolved.length; i++) {
+            if (resolved[i].labelY - resolved[i - 1].labelY < minGap) {
+              resolved[i].labelY = resolved[i - 1].labelY + minGap;
+            }
+          }
+          if (resolved.length > 0 && resolved[resolved.length - 1].labelY > maxBoundY) {
+            resolved[resolved.length - 1].labelY = maxBoundY;
+            for (let i = resolved.length - 2; i >= 0; i--) {
+              if (resolved[i + 1].labelY - resolved[i].labelY < minGap) {
+                resolved[i].labelY = Math.max(minBoundY, resolved[i + 1].labelY - minGap);
+              }
+            }
+          }
+
+          resolved.forEach((lvl) => {
+            // Dashed level line anchored at exact true price coordinate (rawY)
             ctx.setLineDash([5, 4]);
             ctx.lineDashOffset = dashOffset;
             ctx.lineWidth = 1.2;
             ctx.strokeStyle = lvl.color;
             ctx.beginPath();
-            ctx.moveTo(0, y);
-            ctx.lineTo(plotWidth, y);
+            ctx.moveTo(0, lvl.rawY);
+            ctx.lineTo(plotWidth, lvl.rawY);
             ctx.stroke();
 
-            // White name pill next to axis
+            // Compact white pill positioned at non-overlapping labelY
             ctx.setLineDash([]);
-            ctx.font = '10px Geist, sans-serif';
+            ctx.font = '9.5px Geist, sans-serif';
             const textMetrics = ctx.measureText(lvl.name);
-            const pillW = textMetrics.width + 12;
-            const pillH = 18;
-            const pillX = plotWidth - pillW - 6;
-            const pillY = y - pillH / 2;
+            const pillW = textMetrics.width + 10;
+            const pillH = 16;
+            const pillX = plotWidth - pillW - 8;
+            const pillY = lvl.labelY - pillH / 2;
 
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+            // Subtle connector if vertical relaxation shifted the label away from true rawY
+            if (Math.abs(lvl.labelY - lvl.rawY) > 1.5) {
+              ctx.save();
+              ctx.globalAlpha = levelsAlpha * 0.7;
+              ctx.strokeStyle = lvl.color;
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(pillX + pillW, lvl.labelY);
+              ctx.lineTo(plotWidth, lvl.rawY);
+              ctx.stroke();
+              ctx.restore();
+            }
+
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
             ctx.strokeStyle = lvl.color;
             ctx.lineWidth = 1;
             ctx.beginPath();
-            ctx.roundRect(pillX, pillY, pillW, pillH, 9);
+            ctx.roundRect(pillX, pillY, pillW, pillH, 8);
             ctx.fill();
             ctx.stroke();
 
             ctx.fillStyle = lvl.color;
-            ctx.fillText(lvl.name, pillX + 6, pillY + 12.5);
+            ctx.fillText(lvl.name, pillX + 5, pillY + 11.5);
 
-            // Solid colored price tag on axis
+            // Solid colored price tag on axis aligned to non-overlapping labelY
             ctx.fillStyle = lvl.color;
-            ctx.fillRect(plotWidth, y - 9, priceAxisWidth - 2, 18);
+            ctx.fillRect(plotWidth, lvl.labelY - 8.5, priceAxisWidth - 2, 17);
             ctx.fillStyle = '#ffffff';
-            ctx.font = '11px "Geist Mono", monospace';
-            ctx.fillText(lvl.price.toFixed(2), plotWidth + 6, y + 4);
+            ctx.font = '10.5px "Geist Mono", monospace';
+            ctx.fillText(lvl.price.toFixed(2), plotWidth + 5, lvl.labelY + 3.5);
           });
           ctx.restore();
         }
+
+        // Edge-pinned indicator when Rekha Sup / Res sits just outside the zoomed viewport
+        const offSup = cfg.rekhaSr
+          ? (yoloData?.support_prices || []).filter((p: number) => p > 0 && p < minPrice).slice(-1)[0]
+          : undefined;
+        const offRes = cfg.rekhaSr
+          ? (yoloData?.resistance_prices || []).filter((p: number) => p > maxPrice).slice(0, 1)[0]
+          : undefined;
+        const drawEdgeChip = (text: string, color: string, yPos: number) => {
+          ctx.save();
+          ctx.globalAlpha = levelsAlpha;
+          ctx.font = '9.5px "Geist Mono", monospace';
+          const w = ctx.measureText(text).width + 12;
+          const x = Math.max(8, plotWidth - w - 8);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(x, yPos, w, 16, 8);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.fillText(text, x + 6, yPos + 11.5);
+          ctx.restore();
+        };
+        if (typeof offSup === 'number') {
+          drawEdgeChip(`↓ Sup ${offSup.toFixed(2)}`, '#0f9d74', topPadding + candleAreaHeight - 18);
+        }
+        if (typeof offRes === 'number') {
+          drawEdgeChip(`↑ Res ${offRes.toFixed(2)}`, '#d97706', topPadding + 4);
+        }
       }
 
-      // 6. AI Signals & Trained YOLOv8s Pattern Markers (if enabled)
-      if (cfg.aiSignals && elapsedIntro > 1.0 && yoloData?.detections?.length) {
+      // 6. Trained YOLOv8s Candlestick Pattern Badges (if enabled)
+      if (cfg.candlePatterns && elapsedIntro > 1.0 && yoloData?.detections?.length) {
         const patternDets = yoloData.detections
           .filter((d: any) => d.label !== 'support_zone' && d.label !== 'resistance_zone')
           .slice(0, 4);
         const bullishPats = new Set(['hammer', 'inverted_hammer', 'bullish_engulfing', 'morning_star', 'bullish_momentum']);
         const bearishPats = new Set(['shooting_star', 'bearish_engulfing', 'evening_star', 'bearish_momentum']);
+        const placedBoxes: { x: number; y: number; w: number; h: number }[] = [];
+        const boxesOverlap = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }) =>
+          a.x < b.x + b.w + 4 && a.x + a.w + 4 > b.x && a.y < b.y + b.h + 3 && a.y + a.h + 3 > b.y;
 
         patternDets.forEach((det: any) => {
           let matchIdx = -1;
@@ -760,12 +985,42 @@ export default function CandleChart({
           const tw = ctx.measureText(lblText).width;
           const bw = tw + 10;
           const bh = 15;
-          const bx = Math.max(4, Math.min(plotWidth - bw - 4, x - bw / 2));
-          const by = isBearPat
-            ? Math.max(topPadding + 4, priceToY(c.high) - bh - 8)
-            : Math.min(topPadding + candleAreaHeight - bh - 4, priceToY(c.low) + 8);
+          const bx = Math.max(4, Math.min(plotWidth - bw - 110, x - bw / 2));
+          const anchorY = isBearPat ? priceToY(c.high) : priceToY(c.low);
+          const baseBy = isBearPat
+            ? Math.max(topPadding + 4, anchorY - bh - 8)
+            : Math.min(topPadding + candleAreaHeight - bh - 4, anchorY + 8);
 
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+          // Resolve collisions against previously drawn pattern badges
+          let by = baseBy;
+          const dir = isBearPat ? -1 : 1;
+          const candidates = [0];
+          for (let step = 1; step <= 6; step++) {
+            candidates.push(dir * step * 18, -dir * step * 18);
+          }
+          for (const dy of candidates) {
+            const tryY = Math.max(topPadding + 4, Math.min(topPadding + candleAreaHeight - bh - 4, baseBy + dy));
+            const candBox = { x: bx, y: tryY, w: bw, h: bh };
+            if (!placedBoxes.some((pb) => boxesOverlap(candBox, pb))) {
+              by = tryY;
+              break;
+            }
+          }
+          placedBoxes.push({ x: bx, y: by, w: bw, h: bh });
+
+          // Leader stem connecting candle extreme to displaced pattern badge
+          if (Math.abs(by - baseBy) > 3) {
+            ctx.setLineDash([2, 2]);
+            ctx.strokeStyle = badgeColor;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x, anchorY);
+            ctx.lineTo(bx + bw / 2, isBearPat ? by + bh : by);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
           ctx.strokeStyle = badgeColor;
           ctx.lineWidth = 1;
           ctx.beginPath();
@@ -806,10 +1061,6 @@ export default function CandleChart({
             ctx.lineTo(x + triangleSize / 2, tipY + triangleSize);
             ctx.closePath();
             ctx.fill();
-            if (mode === 'BB') {
-              ctx.font = '9px "Geist Mono", monospace';
-              ctx.fillText('BUY', x - 9, tipY + triangleSize + 11);
-            }
           } else {
             const tipY = priceToY(c.high) - 6;
             ctx.moveTo(x, tipY);
@@ -817,10 +1068,6 @@ export default function CandleChart({
             ctx.lineTo(x + triangleSize / 2, tipY - triangleSize);
             ctx.closePath();
             ctx.fill();
-            if (mode === 'BB') {
-              ctx.font = '9px "Geist Mono", monospace';
-              ctx.fillText('SELL', x - 11, tipY - triangleSize - 4);
-            }
           }
         });
       }
@@ -1234,17 +1481,25 @@ export default function CandleChart({
         );
         const hc = cData[hoverIdx];
         if (hc) {
-          const d = new Date(hc.time * 1000);
-          const tStr = `${d.toLocaleDateString()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-          setHoverData({
-            time: tStr,
-            open: hc.open,
-            high: hc.high,
-            low: hc.low,
-            close: hc.close,
-          });
+          const nextHoverKey = `${hoverIdx}|${hc.time}|${hc.open}|${hc.high}|${hc.low}|${hc.close}`;
+          if (lastHoverKeyRef.current !== nextHoverKey) {
+            lastHoverKeyRef.current = nextHoverKey;
+            const d = new Date(hc.time * 1000);
+            const tStr = `${d.toLocaleDateString()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+            setHoverData({
+              time: tStr,
+              open: hc.open,
+              high: hc.high,
+              low: hc.low,
+              close: hc.close,
+            });
+          }
+        } else if (lastHoverKeyRef.current !== '') {
+          lastHoverKeyRef.current = '';
+          setHoverData(null);
         }
-      } else {
+      } else if (lastHoverKeyRef.current !== '') {
+        lastHoverKeyRef.current = '';
         setHoverData(null);
       }
     };
@@ -1256,7 +1511,7 @@ export default function CandleChart({
       document.removeEventListener('visibilitychange', handleVisibility);
       resizeObserver.disconnect();
     };
-  }, [mode]);
+  }, [mode, isActive]);
 
   // Pointer event handlers with pointer capture & magnet snap
   const getPointerPos = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1297,6 +1552,15 @@ export default function CandleChart({
       pt = snap.pt;
     }
 
+    // Z) Dragging directly on the right price axis zooms Y scale vertically
+    if (x > plotMetricsRef.current.plotWidth) {
+      isScalingYRef.current = {
+        startY: y,
+        startScale: yScaleRef.current,
+      };
+      return;
+    }
+
     // A) Tool === 'cursor' (Select, Edit handles, Move body, or Pan empty space)
     if (activeTool === 'cursor') {
       if (!isLockedRef.current) {
@@ -1315,12 +1579,15 @@ export default function CandleChart({
         }
       }
 
-      // No drawing hit: clear selection and start panning
+      // No drawing hit: clear selection and start panning (X left/right + Y up/down)
       setSelectedDrawingId(null);
       isPanningRef.current = {
         startX: x,
+        startY: y,
         startIdx: viewRangeRef.current.startIdx,
         endIdx: viewRangeRef.current.endIdx,
+        startYPanRatio: yPanRatioRef.current,
+        unlockedY: false,
       };
       return;
     }
@@ -1382,9 +1649,26 @@ export default function CandleChart({
 
     mousePosRef.current = { x, y, active: true };
 
-    // 1. If panning chart
+    // 0. If dragging price axis to scale Y vertically
+    if (isScalingYRef.current) {
+      const dy = y - isScalingYRef.current.startY;
+      const nextScale = Math.max(0.25, Math.min(4.0, isScalingYRef.current.startScale * Math.exp(dy * 0.006)));
+      yScaleRef.current = nextScale;
+      if (Math.abs(nextScale - 1) > 0.01 || Math.abs(yPanRatioRef.current) > 0.002) {
+        setHasManualY(true);
+      }
+      return;
+    }
+
+    const onAxis = x > plotMetricsRef.current.plotWidth;
+    if (onAxis !== hoverPriceAxis) {
+      setHoverPriceAxis(onAxis);
+    }
+
+    // 1. If panning chart (both horizontal bars and vertical up/down price offset)
     if (isPanningRef.current) {
       const dx = x - isPanningRef.current.startX;
+      const dy = y - isPanningRef.current.startY;
       const barsShift = Math.round(dx / adapters.barStep);
       const totalCandles = candlesRef.current.length;
       if (barsShift !== 0) {
@@ -1392,6 +1676,13 @@ export default function CandleChart({
         const newStart = Math.max(-20, Math.min(totalCandles - 10, isPanningRef.current.startIdx - barsShift));
         const newEnd = Math.max(newStart + 15, Math.min(totalCandles + 20, newStart + origCount));
         setViewRange({ startIdx: newStart, endIdx: newEnd });
+      }
+      if (Math.abs(dy) >= 3 || isPanningRef.current.unlockedY) {
+        isPanningRef.current.unlockedY = true;
+        const areaH = Math.max(80, plotMetricsRef.current.candleAreaHeight);
+        const deltaRatio = (dy / areaH) * yScaleRef.current;
+        yPanRatioRef.current = Math.max(-3.0, Math.min(3.0, isPanningRef.current.startYPanRatio + deltaRatio));
+        setHasManualY(true);
       }
       return;
     }
@@ -1472,6 +1763,7 @@ export default function CandleChart({
     }
 
     isPanningRef.current = null;
+    isScalingYRef.current = null;
     isDraggingDrawingRef.current = null;
 
     if (!drawingInProgressRef.current) return;
@@ -1548,36 +1840,69 @@ export default function CandleChart({
 
   const handlePointerCancel = useCallback(() => {
     isPanningRef.current = null;
+    isScalingYRef.current = null;
     isDraggingDrawingRef.current = null;
     drawingInProgressRef.current = null;
   }, []);
 
-  // Wheel Zoom (centered around cursor, min 20 bars)
-  const handleWheel = useCallback((e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const adapters = adaptersRef.current;
-    if (!adapters) return;
+  // Attach native non-passive wheel listener: horizontal bar zoom on plot, vertical scale on axis, Shift/Alt+wheel up/down pan
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const adapters = adaptersRef.current;
+      if (!adapters) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const cData = candlesRef.current;
+      if (cData.length === 0) return;
 
-    const { x } = getPointerPos(e as any);
-    const cData = candlesRef.current;
-    if (cData.length === 0) return;
+      // Wheel over right price axis -> zoom price scale vertically
+      if (x > plotMetricsRef.current.plotWidth) {
+        const scaleMult = e.deltaY > 0 ? 1.12 : 0.89;
+        yScaleRef.current = Math.max(0.25, Math.min(4.0, yScaleRef.current * scaleMult));
+        setHasManualY(true);
+        return;
+      }
 
-    const currentRange = viewRangeRef.current;
-    const currentSpan = currentRange.endIdx - currentRange.startIdx + 1;
-    const zoomMultiplier = e.deltaY > 0 ? 1.15 : 0.87;
-    const newSpan = Math.max(20, Math.min(cData.length + 30, Math.round(currentSpan * zoomMultiplier)));
+      // Shift/Alt + Wheel -> pan chart smoothly up and down
+      if (e.shiftKey || e.altKey) {
+        const step = (e.deltaY / Math.max(120, plotMetricsRef.current.candleAreaHeight)) * 0.28 * yScaleRef.current;
+        yPanRatioRef.current = Math.max(-3.0, Math.min(3.0, yPanRatioRef.current - step));
+        setHasManualY(true);
+        return;
+      }
 
-    const cursorIdx = adapters.xToCandleIndex(x);
-    const ratio = Math.max(0, Math.min(1, (cursorIdx - currentRange.startIdx) / currentSpan));
+      const currentRange = viewRangeRef.current;
+      const currentSpan = currentRange.endIdx - currentRange.startIdx + 1;
+      const zoomMultiplier = e.deltaY > 0 ? 1.15 : 0.87;
+      const newSpan = Math.max(20, Math.min(cData.length + 30, Math.round(currentSpan * zoomMultiplier)));
 
-    const newStart = Math.max(-10, Math.round(cursorIdx - ratio * newSpan));
-    const newEnd = Math.min(cData.length + 20, newStart + newSpan - 1);
+      const cursorIdx = adapters.xToCandleIndex(x);
+      const ratio = Math.max(0, Math.min(1, (cursorIdx - currentRange.startIdx) / currentSpan));
 
-    setViewRange({ startIdx: newStart, endIdx: newEnd });
-  }, [getPointerPos]);
+      const newStart = Math.max(-10, Math.round(cursorIdx - ratio * newSpan));
+      const newEnd = Math.min(cData.length + 20, newStart + newSpan - 1);
 
-  // Double Click: Reset View
+      setViewRange({ startIdx: newStart, endIdx: newEnd });
+    };
+
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onNativeWheel);
+  }, []);
+
+  const handleResetYAxis = useCallback(() => {
+    yPanRatioRef.current = 0;
+    yScaleRef.current = 1;
+    setHasManualY(false);
+  }, []);
+
+  // Double Click: Reset X & Y View
   const handleDoubleClick = useCallback(() => {
+    yPanRatioRef.current = 0;
+    yScaleRef.current = 1;
+    setHasManualY(false);
     if (candlesRef.current.length > 0) {
       setViewRange({ startIdx: 0, endIdx: candlesRef.current.length - 1 });
       onShowToast('Chart view reset');
@@ -1608,9 +1933,10 @@ export default function CandleChart({
 
   // Dynamic cursor style
   const getCursorClass = () => {
-    if (activeTool !== 'cursor') return 'cursor-crosshair';
+    if (isScalingYRef.current || hoverPriceAxis) return 'cursor-ns-resize';
     if (isPanningRef.current) return 'cursor-grabbing';
-    return 'cursor-crosshair';
+    if (activeTool !== 'cursor') return 'cursor-crosshair';
+    return 'cursor-grab';
   };
 
   return (
@@ -1674,13 +2000,23 @@ export default function CandleChart({
         </div>
       )}
 
+      {hasManualY && (
+        <button
+          type="button"
+          onClick={handleResetYAxis}
+          title="Reset vertical pan and price scale (or double-click chart)"
+          className="absolute right-[72px] bottom-8 z-20 px-2 py-0.5 rounded-full bg-white/95 hover:bg-white border border-[rgba(22,21,40,0.16)] text-[10px] font-mono font-semibold text-[#0369a1] shadow-sm transition-colors"
+        >
+          Auto
+        </button>
+      )}
+
       <canvas
         ref={canvasRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
-        onWheel={handleWheel}
         onDoubleClick={handleDoubleClick}
         className={`block w-full h-full ${getCursorClass()}`}
       />

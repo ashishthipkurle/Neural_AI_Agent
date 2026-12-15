@@ -174,10 +174,15 @@ export function useEditorTabsAndSplitController(params: UseEditorTabsAndSplitCon
 
     const saveFileToBackend = async (path: string, content: string, filename?: string) => {
         try {
-            const saveDir = rootPath || 'D:\\All Projects\\My AI Agent';
+            const isPackagedApp = Boolean((typeof window !== 'undefined' && (window.electronAPI || (window as any).api)?.system?.isPackaged)) || (typeof window !== 'undefined' && window.location?.protocol === 'file:');
+            const saveDir = rootPath || (isPackagedApp ? '' : 'D:\\All Projects\\My AI Agent');
 
             if (window.electronAPI?.fs) {
                 const isAbs = /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith('/');
+                if (!isAbs && !saveDir) {
+                    console.warn('Cannot save relative file without an open workspace folder:', path);
+                    return;
+                }
                 const targetPath = isAbs ? path : (filename ? `${saveDir}\\${filename}` : path);
                 await window.electronAPI.fs.writeFile(targetPath, content);
 

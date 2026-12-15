@@ -186,6 +186,7 @@ def evaluate_ohlcv_chart_vision(
     htf_ohlcv: Optional[Dict[str, Sequence[float]]] = None,
     ta_conviction: Optional[float] = None,
     regime: Optional[str] = None,
+    intraday_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Evaluate trained EfficientNet-B0 + YOLOv8s ONNX models on live OHLCV candle arrays
@@ -228,6 +229,11 @@ def evaluate_ohlcv_chart_vision(
         len((htf_ohlcv or {}).get("closes") or []),
         round(float(ta_conviction), 2) if ta_conviction is not None else None,
         str(regime or ""),
+        (intraday_context or {}).get("session_phase"),
+        round(float((intraday_context or {}).get("vwap") or 0.0), 4),
+        ((intraday_context or {}).get("index_bias") or {}).get("bias")
+        if isinstance((intraday_context or {}).get("index_bias"), dict)
+        else None,
     )
     with _CACHE_LOCK:
         cached = _RESULT_CACHE.get(cache_key)
@@ -260,6 +266,7 @@ def evaluate_ohlcv_chart_vision(
             patterns: List[str] = []
 
             ts_tail = list(timestamps[-n_bars:]) if timestamps and len(timestamps) >= n_bars else []
+            raw_items: List[Dict[str, Any]] = []
 
             for det in raw_yolo.get("detections", []):
                 x1, y1, x2, y2 = det["bbox_xyxy"]
@@ -281,15 +288,33 @@ def evaluate_ohlcv_chart_vision(
                 item["bar_offset_from_end"] = offset_from_end
                 if ts_tail:
                     item["time"] = int(ts_tail[bar_idx])
+                raw_items.append(item)
 
+            # Deduplicate near-identical S/R zones (within 0.15%) and same-class pattern boxes within <=3 bars
+            raw_items.sort(key=lambda d: float(d.get("confidence", 0.0)), reverse=True)
+            kept_patterns: List[Dict[str, Any]] = []
+            for item in raw_items:
                 lbl = item["label"]
+                p_mid_c = float(item["price_mid"])
                 if lbl == "support_zone":
-                    support_prices.append(p_mid_c)
+                    if not any(abs(p_mid_c - s) / max(s, 1e-6) < 0.0015 for s in support_prices):
+                        support_prices.append(p_mid_c)
+                        mapped_dets.append(item)
                 elif lbl == "resistance_zone":
-                    resistance_prices.append(p_mid_c)
-                elif lbl not in patterns:
-                    patterns.append(lbl)
-                mapped_dets.append(item)
+                    if not any(abs(p_mid_c - r) / max(r, 1e-6) < 0.0015 for r in resistance_prices):
+                        resistance_prices.append(p_mid_c)
+                        mapped_dets.append(item)
+                else:
+                    off = int(item.get("bar_offset_from_end", 0))
+                    dup = any(
+                        k["label"] == lbl and abs(int(k.get("bar_offset_from_end", 0)) - off) <= 3
+                        for k in kept_patterns
+                    )
+                    if not dup:
+                        kept_patterns.append(item)
+                        mapped_dets.append(item)
+                        if lbl not in patterns:
+                            patterns.append(lbl)
 
             yolo_res = {
                 "available": True,
@@ -347,6 +372,7 @@ def evaluate_ohlcv_chart_vision(
             htf_ohlcv=htf_ohlcv,
             ta_conviction=ta_conviction,
             regime=regime,
+            intraday_context=intraday_context,
         )
         if conf_res.get("available"):
             out["confluence"] = conf_res

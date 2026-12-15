@@ -1,4 +1,7 @@
-import { execFileSync, fork, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, fork, spawn, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -174,24 +177,57 @@ export function resolveExtensionEntrypoint(extRoot: string, mainField: string): 
 }
 
 let cachedSystemNodePath: string | null | undefined;
-function resolveExtHostExecConfig(): { execPath: string; env: NodeJS.ProcessEnv } {
+let systemNodeProbePromise: Promise<string | null> | null = null;
+
+function findNodeOnPath(): string | null {
+    const rawPath = process.env.PATH || process.env.Path || '';
+    const dirs = rawPath
+        .split(path.delimiter)
+        .map((d) => d.trim().replace(/^"|"$/g, ''))
+        .filter(Boolean);
+    const binNames = process.platform === 'win32' ? ['node.exe', 'node.cmd', 'node'] : ['node'];
+    for (const dir of dirs) {
+        for (const name of binNames) {
+            const candidate = path.join(dir, name);
+            try {
+                if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                    return candidate;
+                }
+            } catch {
+                // ignore inaccessible dir
+            }
+        }
+    }
+    return null;
+}
+
+async function resolveExtHostExecConfigAsync(): Promise<{ execPath: string; env: NodeJS.ProcessEnv }> {
     if (!process.versions.electron) {
         return { execPath: process.execPath, env: { ...process.env } };
     }
     if (cachedSystemNodePath === undefined) {
-        cachedSystemNodePath = null;
-        try {
-            const cmd = process.platform === 'win32' ? 'where' : 'which';
-            const out = execFileSync(cmd, ['node'], { timeout: 1500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-            const firstLine = String(out || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-            if (firstLine && fs.existsSync(firstLine)) {
-                const verOut = execFileSync(firstLine, ['-v'], { timeout: 1500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-                const major = Number((verOut.match(/^v(\d+)/) || [])[1] || 0);
-                if (major >= 18) cachedSystemNodePath = firstLine;
-            }
-        } catch {
-            cachedSystemNodePath = null;
+        if (!systemNodeProbePromise) {
+            systemNodeProbePromise = (async () => {
+                try {
+                    const candidate = findNodeOnPath();
+                    if (candidate && fs.existsSync(candidate)) {
+                        const { stdout } = await execFileAsync(candidate, ['-v'], {
+                            timeout: 1500,
+                            encoding: 'utf8',
+                            windowsHide: true,
+                        });
+                        const major = Number((String(stdout || '').trim().match(/^v(\d+)/) || [])[1] || 0);
+                        cachedSystemNodePath = major >= 18 ? candidate : null;
+                        return cachedSystemNodePath;
+                    }
+                } catch {
+                    // fall back safely to ELECTRON_RUN_AS_NODE below
+                }
+                cachedSystemNodePath = null;
+                return null;
+            })();
         }
+        await systemNodeProbePromise;
     }
     if (cachedSystemNodePath) {
         return { execPath: cachedSystemNodePath, env: { ...process.env } };
@@ -498,15 +534,15 @@ export class ExtensionHostManager {
         this.transportMode = 'ipc';
 
         this.status = 'starting';
-        this.startPromise = new Promise<void>((resolve, reject) => {
+        this.startPromise = (async () => {
             const workerPath = resolveExtHostWorkerPath(this.options.workerPath);
             if (!fs.existsSync(workerPath)) {
                 this.status = 'crashed';
-                reject(new Error(`extHostWorker.cjs missing at ${workerPath}`));
-                return;
+                throw new Error(`extHostWorker.cjs missing at ${workerPath}`);
             }
 
-            const { execPath, env } = resolveExtHostExecConfig();
+            const { execPath, env } = await resolveExtHostExecConfigAsync();
+            await new Promise<void>((resolve, reject) => {
             const child = fork(workerPath, [], {
                 execPath,
                 env,
@@ -583,7 +619,8 @@ export class ExtensionHostManager {
                 }
                 this.emit('ext:hostChanged', this.getStateSnapshot());
             });
-        }).finally(() => {
+            });
+        })().finally(() => {
             this.startPromise = null;
         });
 

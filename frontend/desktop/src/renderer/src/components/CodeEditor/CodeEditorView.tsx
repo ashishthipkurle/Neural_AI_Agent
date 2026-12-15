@@ -180,10 +180,11 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                 }
             }
         } catch {}
+        const isPackagedApp = Boolean((typeof window !== 'undefined' && (window.electronAPI || (window as any).api)?.system?.isPackaged)) || (typeof window !== 'undefined' && window.location?.protocol === 'file:');
         return [{
             id: 'proj-1',
-            name: 'My AI Agent',
-            path: 'D:\\All Projects\\My AI Agent',
+            name: isPackagedApp ? 'Workspace 1' : 'My AI Agent',
+            path: isPackagedApp ? '' : 'D:\\All Projects\\My AI Agent',
             openFiles: [],
             activeFile: null,
             sidebarWidth: 260,
@@ -1055,6 +1056,70 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         }
 
         const activePage = pages.find(p => p.id === activeId) || pages[0];
+        const openResolvedPage = (targetPage: CodeProjectPage | undefined) => {
+            if (!targetPage) {
+                const isPackagedApp = Boolean((typeof window !== 'undefined' && (window.electronAPI || (window as any).api)?.system?.isPackaged)) || (typeof window !== 'undefined' && window.location?.protocol === 'file:');
+                if (!isPackagedApp) {
+                    const defaultPath = 'D:\\All Projects\\My AI Agent';
+                    openProjectFolder(defaultPath, [], null);
+                }
+                return;
+            }
+            if (targetPage.path) {
+                const pageRoots = [targetPage.path, ...(targetPage.extraRoots || [])].filter(Boolean);
+                const restoredSessData = loadProjectChatSessions(targetPage.id, targetPage.path, targetPage.name);
+                const validFiles = (targetPage.openFiles || []).filter(f => isFileInProject(f.path, pageRoots));
+                const hydrated = hydrateFilesAndPendingPatches(
+                    validFiles as OpenFile[],
+                    restoredSessData.sessions,
+                    restoredSessData.activeSessionId,
+                    targetPage.id,
+                    targetPage.path
+                );
+                setPendingPatches(hydrated.patches);
+                setChangedFiles(hydrated.changedSet);
+                setAiChangedLinesByFile(hydrated.changedLinesMap);
+                hydrated.patches.forEach((p) => {
+                    preEditSnapshotsRef.current.set(p.filePath, {
+                        content: p.originalContent || '',
+                        isNew: !!p.isNewFile,
+                    });
+                });
+                const validActive = targetPage.activeFile && isFileInProject(targetPage.activeFile, pageRoots)
+                    ? targetPage.activeFile
+                    : (hydrated.files.length > 0 ? hydrated.files[0].path : null);
+                openProjectFolder(targetPage.path, hydrated.files, validActive, targetPage.extraRoots);
+            } else {
+                setRootPath('');
+                setExtraRoots([]);
+                const restoredSessData = loadProjectChatSessions(targetPage.id, targetPage.path, targetPage.name);
+                const validFiles = ((targetPage.openFiles as OpenFile[]) || []).map((f) => ({
+                    ...f,
+                    content: typeof f.content === 'string' ? f.content : '',
+                }));
+                const hydrated = hydrateFilesAndPendingPatches(
+                    validFiles,
+                    restoredSessData.sessions,
+                    restoredSessData.activeSessionId,
+                    targetPage.id,
+                    null
+                );
+                setOpenFiles(hydrated.files);
+                setPendingPatches(hydrated.patches);
+                setChangedFiles(hydrated.changedSet);
+                setAiChangedLinesByFile(hydrated.changedLinesMap);
+                hydrated.patches.forEach((p) => {
+                    preEditSnapshotsRef.current.set(p.filePath, {
+                        content: p.originalContent || '',
+                        isNew: !!p.isNewFile,
+                    });
+                });
+                const nextActive = targetPage.activeFile || (hydrated.files.length > 0 ? hydrated.files[0].path : null);
+                setActiveFile(nextActive);
+                setFileTree(buildVirtualFileTree(hydrated.files));
+            }
+        };
+
         if (activePage) {
             // Restore chat sessions and timeline for active project page
             const restoredSess = loadProjectChatSessions(activePage.id, activePage.path, activePage.name);
@@ -1087,61 +1152,17 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
             }
         }
 
-        if (activePage && activePage.path) {
-            const pageRoots = [activePage.path, ...(activePage.extraRoots || [])].filter(Boolean);
-            const restoredSessData = loadProjectChatSessions(activePage.id, activePage.path, activePage.name);
-            const validFiles = (activePage.openFiles || []).filter(f => isFileInProject(f.path, pageRoots));
-            const hydrated = hydrateFilesAndPendingPatches(
-                validFiles as OpenFile[],
-                restoredSessData.sessions,
-                restoredSessData.activeSessionId,
-                activePage.id,
-                activePage.path
-            );
-            setPendingPatches(hydrated.patches);
-            setChangedFiles(hydrated.changedSet);
-            setAiChangedLinesByFile(hydrated.changedLinesMap);
-            hydrated.patches.forEach((p) => {
-                preEditSnapshotsRef.current.set(p.filePath, {
-                    content: p.originalContent || '',
-                    isNew: !!p.isNewFile,
-                });
-            });
-            const validActive = activePage.activeFile && isFileInProject(activePage.activeFile, pageRoots)
-                ? activePage.activeFile
-                : (hydrated.files.length > 0 ? hydrated.files[0].path : null);
-            openProjectFolder(activePage.path, hydrated.files, validActive, activePage.extraRoots);
-        } else if (activePage) {
-            setRootPath('');
-            setExtraRoots([]);
-            const restoredSessData = loadProjectChatSessions(activePage.id, activePage.path, activePage.name);
-            const validFiles = ((activePage.openFiles as OpenFile[]) || []).map((f) => ({
-                ...f,
-                content: typeof f.content === 'string' ? f.content : '',
-            }));
-            const hydrated = hydrateFilesAndPendingPatches(
-                validFiles,
-                restoredSessData.sessions,
-                restoredSessData.activeSessionId,
-                activePage.id,
-                null
-            );
-            setOpenFiles(hydrated.files);
-            setPendingPatches(hydrated.patches);
-            setChangedFiles(hydrated.changedSet);
-            setAiChangedLinesByFile(hydrated.changedLinesMap);
-            hydrated.patches.forEach((p) => {
-                preEditSnapshotsRef.current.set(p.filePath, {
-                    content: p.originalContent || '',
-                    isNew: !!p.isNewFile,
-                });
-            });
-            const nextActive = activePage.activeFile || (hydrated.files.length > 0 ? hydrated.files[0].path : null);
-            setActiveFile(nextActive);
-            setFileTree(buildVirtualFileTree(hydrated.files));
-        } else {
-            const defaultPath = 'D:\\All Projects\\My AI Agent';
-            openProjectFolder(defaultPath, [], null);
+        const shouldDeferDefaultUntilDiskCheck =
+            !hadLocalPagesRef.current &&
+            !initialProjectPath &&
+            !safeGet('codeEditorSession') &&
+            pages.length === 1 &&
+            pages[0]?.id === 'proj-1' &&
+            activePage?.path === 'D:\\All Projects\\My AI Agent' &&
+            Boolean(window.electronAPI?.system?.loadWorkbenchState);
+
+        if (!shouldDeferDefaultUntilDiskCheck) {
+            openResolvedPage(activePage);
         }
 
         // Hydrate cross-origin / packaged fallback from userData disk backup when needed
@@ -1158,31 +1179,22 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                         setActiveSessionId(restoredSess.activeSessionId);
                         const activeSess = restoredSess.sessions.find((s) => s.id === restoredSess.activeSessionId) || restoredSess.sessions[0];
                         if (activeSess?.timeline) setTimeline(activeSess.timeline);
-                        if (target.path) {
-                            const pageRoots = [target.path, ...(target.extraRoots || [])];
-                            const validFiles: OpenFile[] = (target.openFiles || [])
-                                .filter((f) => isFileInProject(f.path, pageRoots))
-                                .map((f) => ({
-                                    name: f.name,
-                                    path: f.path,
-                                    language: f.language || getLanguage(f.name),
-                                    content: typeof f.content === 'string' ? f.content : '',
-                                    modified: Boolean(f.modified),
-                                }));
-                            const hydrated = hydrateFilesAndPendingPatches(validFiles, restoredSess.sessions, restoredSess.activeSessionId, target.id, target.path);
-                            const validActive = target.activeFile && isFileInProject(target.activeFile, pageRoots) ? target.activeFile : (hydrated.files[0]?.path || null);
-                            openProjectFolder(target.path, hydrated.files, validActive, target.extraRoots);
-                        }
+                        openResolvedPage(target);
                     }
-                } else if (res.backfilledChats && !hasMeaningfulChatHistory(chatSessionsRef.current)) {
-                    const currentTarget = activePage || pages[0];
-                    if (currentTarget) {
-                        const restoredSess = loadProjectChatSessions(currentTarget.id, currentTarget.path, currentTarget.name);
-                        if (hasMeaningfulChatHistory(restoredSess.sessions)) {
-                            setChatSessions(restoredSess.sessions);
-                            setActiveSessionId(restoredSess.activeSessionId);
-                            const activeSess = restoredSess.sessions.find((s) => s.id === restoredSess.activeSessionId) || restoredSess.sessions[0];
-                            if (activeSess?.timeline) setTimeline(activeSess.timeline);
+                } else {
+                    if (shouldDeferDefaultUntilDiskCheck) {
+                        openResolvedPage(activePage);
+                    }
+                    if (res.backfilledChats && !hasMeaningfulChatHistory(chatSessionsRef.current)) {
+                        const currentTarget = activePage || pages[0];
+                        if (currentTarget) {
+                            const restoredSess = loadProjectChatSessions(currentTarget.id, currentTarget.path, currentTarget.name);
+                            if (hasMeaningfulChatHistory(restoredSess.sessions)) {
+                                setChatSessions(restoredSess.sessions);
+                                setActiveSessionId(restoredSess.activeSessionId);
+                                const activeSess = restoredSess.sessions.find((s) => s.id === restoredSess.activeSessionId) || restoredSess.sessions[0];
+                                if (activeSess?.timeline) setTimeline(activeSess.timeline);
+                            }
                         }
                     }
                 }
@@ -1246,6 +1258,9 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         }));
     }, [openFiles, activeFile, rootPath, extraRoots, agentMessages, activeProjectPageId, sidebarWidth, agentWidth, terminalHeight, showSidebar, showAgent, terminalOpen, isDraggingSidebar, isDraggingAgent, isDraggingTerminal, chatSessions, activeSessionId]);
 
+    const lastPersistedLightPagesJsonRef = useRef<string>('');
+    const lastPersistedActiveIdRef = useRef<string>('');
+
     const persistProjectPagesNow = useCallback((pagesToSave: CodeProjectPage[], activeIdOverride?: string) => {
         try {
             const idToPersist = activeIdOverride !== undefined ? activeIdOverride : activeProjectPageId;
@@ -1276,15 +1291,25 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
                     })),
                     activeSessionId: p.activeSessionId
                 }));
-                safeSetLocalStorage('neural_code_project_pages', JSON.stringify(lightweightPages));
-                if (hadLocalPagesRef.current || diskHydratedRef.current) {
+                const serializedPages = JSON.stringify(lightweightPages);
+                const pagesChanged =
+                    serializedPages !== lastPersistedLightPagesJsonRef.current ||
+                    !localStorage.getItem('neural_code_project_pages');
+                const activeChanged = idToPersist !== lastPersistedActiveIdRef.current;
+
+                if (pagesChanged) {
+                    lastPersistedLightPagesJsonRef.current = serializedPages;
+                    safeSetLocalStorage('neural_code_project_pages', serializedPages);
+                }
+                if ((pagesChanged || activeChanged) && (hadLocalPagesRef.current || diskHydratedRef.current)) {
                     scheduleWorkbenchDiskSync({
-                        projectPages: lightweightPages as unknown as CodeProjectPage[],
-                        activeProjectPageId: idToPersist || undefined,
+                        ...(pagesChanged ? { projectPages: lightweightPages as unknown as CodeProjectPage[] } : {}),
+                        ...(idToPersist ? { activeProjectPageId: idToPersist } : {}),
                     });
                 }
             }
-            if (idToPersist) {
+            if (idToPersist && (idToPersist !== lastPersistedActiveIdRef.current || !localStorage.getItem('neural_code_active_project_id'))) {
+                lastPersistedActiveIdRef.current = idToPersist;
                 safeSetLocalStorage('neural_code_active_project_id', idToPersist);
             }
         } catch (err) {
@@ -1646,7 +1671,7 @@ function CodeEditorViewInner({ onClose, initialProjectPath = null, isSidebarColl
         return () => {
             cancelled = true;
         };
-    }, [rootPath, timeline.length]);
+    }, [rootPath]);
 
     // Track editor selection text & line range
     useEffect(() => {

@@ -16,24 +16,55 @@ function getEnvPathCandidates(names: string[]): string[] {
     const seen = new Set<string>();
     const add = (p: string) => {
         const norm = process.platform === 'win32' ? p.toLowerCase() : p;
-        if (!seen.has(norm) && fs.existsSync(p)) {
-            seen.add(norm);
-            out.push(p);
+        try {
+            if (!seen.has(norm) && fs.existsSync(p) && fs.statSync(p).isFile()) {
+                seen.add(norm);
+                out.push(p);
+            }
+        } catch {
+            // ignore inaccessible path entries
         }
     };
 
-    const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+    const rawPath = process.env.PATH || process.env.Path || '';
+    const pathDirs = rawPath
+        .split(path.delimiter)
+        .map((d) => d.trim().replace(/^"|"$/g, ''))
+        .filter(Boolean);
+
+    const winExts =
+        process.platform === 'win32'
+            ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM')
+                  .split(';')
+                  .map((e) => e.trim())
+                  .filter(Boolean)
+            : [];
+
     for (const name of names) {
-        try {
-            const res = spawnSync(whichCmd, [name], { encoding: 'utf-8', windowsHide: true, timeout: 2500 });
-            if (res.status === 0 && res.stdout) {
-                for (const line of res.stdout.split(/\r?\n/)) {
-                    const trimmed = line.trim();
-                    if (trimmed) add(trimmed);
+        const hasExt = path.extname(name).length > 0;
+        for (const dir of pathDirs) {
+            add(path.join(dir, name));
+            if (process.platform === 'win32' && !hasExt) {
+                for (const ext of winExts) {
+                    add(path.join(dir, `${name}${ext.toLowerCase()}`));
                 }
             }
-        } catch {
-            // ignore
+        }
+    }
+
+    if (out.length === 0 && process.platform !== 'win32') {
+        for (const name of names) {
+            try {
+                const res = spawnSync('which', [name], { encoding: 'utf-8', windowsHide: true, timeout: 1500 });
+                if (res.status === 0 && res.stdout) {
+                    for (const line of res.stdout.split(/\r?\n/)) {
+                        const trimmed = line.trim();
+                        if (trimmed) add(trimmed);
+                    }
+                }
+            } catch {
+                // ignore
+            }
         }
     }
     return out;

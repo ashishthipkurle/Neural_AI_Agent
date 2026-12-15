@@ -69,17 +69,24 @@ export const CustomTitleBar: React.FC<CustomTitleBarProps> = ({
     // Listen to window state updates from main process
     useEffect(() => {
         const checkInitial = async () => {
-            if (window.api?.win?.getState) {
-                const st = await window.api.win.getState();
-                setIsMaximized(st.isMaximized);
-                setIsFullScreen(st.isFullScreen);
+            try {
+                if (window.api?.win?.getState) {
+                    const st = await window.api.win.getState();
+                    if (st && typeof st === 'object') {
+                        setIsMaximized(Boolean(st.isMaximized));
+                        setIsFullScreen(Boolean(st.isFullScreen));
+                    }
+                }
+            } catch {
+                // ignore transient window state failures
             }
         };
-        checkInitial();
+        void checkInitial();
 
         const unbind = window.api?.win?.onState?.((state) => {
-            setIsMaximized(state.isMaximized);
-            setIsFullScreen(state.isFullScreen);
+            if (!state || typeof state !== 'object') return;
+            setIsMaximized(Boolean(state.isMaximized));
+            setIsFullScreen(Boolean(state.isFullScreen));
         });
 
         const handleKeyDown = (e: KeyboardEvent) => {

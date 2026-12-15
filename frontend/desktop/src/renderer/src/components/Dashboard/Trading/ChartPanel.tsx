@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useRef } from 'react';
 import { ArrowUpRight, ArrowDownRight, SlidersHorizontal } from 'lucide-react';
 import CandleChart from './CandleChart';
 import IndicatorsPopover from './IndicatorsPopover';
@@ -11,6 +11,8 @@ interface ChartPanelProps {
   title: string;
   badge: string;
   mode: 'ML' | 'BB';
+  isActive?: boolean;
+  seriesKey?: string;
   candles: CandleData[];
   indicators?: any;
   signals?: Signal[];
@@ -33,6 +35,8 @@ export default function ChartPanel({
   title,
   badge,
   mode,
+  isActive = true,
+  seriesKey,
   candles,
   indicators,
   signals,
@@ -53,6 +57,7 @@ export default function ChartPanel({
   const currency = market === 'IND' ? '₹' : '$';
   const isUp = priceStats.isPositive;
   const [showIndicators, setShowIndicators] = useState(false);
+  const filterBtnRef = useRef<HTMLButtonElement | null>(null);
   const [indicatorsConfig, setIndicatorsConfig] = useState<IndicatorsConfig>(() =>
     loadIndicatorsConfig(panelId)
   );
@@ -77,6 +82,7 @@ export default function ChartPanel({
           {/* Indicators / Filters Menu Toggle */}
           <div className="relative">
             <button
+              ref={filterBtnRef}
               onClick={() => setShowIndicators((prev) => !prev)}
               aria-label="Indicators & AI layers"
               aria-expanded={showIndicators}
@@ -94,6 +100,8 @@ export default function ChartPanel({
             {showIndicators && (
               <IndicatorsPopover
                 config={indicatorsConfig}
+                mode={mode}
+                anchorRef={filterBtnRef}
                 onChange={handleUpdateIndicators}
                 onClose={() => setShowIndicators(false)}
               />
@@ -130,10 +138,12 @@ export default function ChartPanel({
       <div className="flex-1 min-h-0 relative">
         <CandleChart
           panelId={panelId}
+          seriesKey={seriesKey}
           candles={candles}
           indicators={indicators}
           signals={signals}
           mode={mode}
+          isActive={isActive}
           activeTool={activeTool}
           setActiveTool={setActiveTool}
           isMagnet={isMagnet}

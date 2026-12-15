@@ -48,12 +48,12 @@ export default function WatchlistPane() {
   } = useTradingStore();
 
   useEffect(() => {
-    if (watchlistQuotes.length === 0) {
-      void fetchWatchlist();
-    }
-    const timer = setInterval(() => void fetchWatchlist(), 15000);
+    void fetchWatchlist();
+    const timer = setInterval(() => {
+      if (!document.hidden) void fetchWatchlist();
+    }, 15000);
     return () => clearInterval(timer);
-  }, [fetchWatchlist, watchlistQuotes.length]);
+  }, [fetchWatchlist, market]);
 
   const quoteMap = React.useMemo(() => {
     const map = new Map<string, WatchlistQuote>();

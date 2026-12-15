@@ -7,6 +7,7 @@ import Composer from "./components/Composer";
 
 // Existing Overlays & Views (Heavy workbench views code-split on demand)
 import EdgeLights from "./components/EdgeLights";
+import ErrorBoundary from "./components/ErrorBoundary";
 const preloadCodeEditorView = () => import("./components/CodeEditor/CodeEditorView");
 const CodeEditorView = React.lazy(preloadCodeEditorView);
 const Dashboard = React.lazy(() => import("./components/Dashboard/Dashboard"));
@@ -717,69 +718,91 @@ export default function App() {
       >
         {mountedAgents.has("coding") && (
           <div className={activeAgent === "coding" ? "" : "hidden"} aria-hidden={activeAgent !== "coding"}>
-            <CodeEditorView
-              onClose={handleCloseToGeneral}
-              initialProjectPath={codeEditorProjectPath}
-              isSidebarCollapsed={isSidebarCollapsed}
-              isActive={activeAgent === "coding"}
-            />
+            <ErrorBoundary name="Shilpi" onClose={handleCloseToGeneral}>
+              <CodeEditorView
+                onClose={handleCloseToGeneral}
+                initialProjectPath={codeEditorProjectPath}
+                isSidebarCollapsed={isSidebarCollapsed}
+                isActive={activeAgent === "coding"}
+              />
+            </ErrorBoundary>
           </div>
         )}
         {mountedAgents.has("trading") && (
           <div className={activeAgent === "trading" ? "" : "hidden"} aria-hidden={activeAgent !== "trading"}>
-            <TradingTerminal
-              onClose={() => handleSelectAgent("general")}
-              isSidebarCollapsed={isSidebarCollapsed}
-              isActive={activeAgent === "trading"}
-            />
+            <ErrorBoundary name="Kubera" onClose={() => handleSelectAgent("general")}>
+              <TradingTerminal
+                onClose={() => handleSelectAgent("general")}
+                isSidebarCollapsed={isSidebarCollapsed}
+                isActive={activeAgent === "trading"}
+              />
+            </ErrorBoundary>
           </div>
         )}
         {mountedAgents.has("hacking") && (
           <div className={activeAgent === "hacking" ? "" : "hidden"} aria-hidden={activeAgent !== "hacking"}>
-            <CyberSecurityView
-              onClose={() => handleSelectAgent("general")}
-              isSidebarCollapsed={isSidebarCollapsed}
-              isActive={activeAgent === "hacking"}
-            />
+            <ErrorBoundary name="Vajra" onClose={() => handleSelectAgent("general")}>
+              <CyberSecurityView
+                onClose={() => handleSelectAgent("general")}
+                isSidebarCollapsed={isSidebarCollapsed}
+                isActive={activeAgent === "hacking"}
+              />
+            </ErrorBoundary>
           </div>
         )}
         {mountedAgents.has("computer_control") && (
           <div className={activeAgent === "computer_control" ? "" : "hidden"} aria-hidden={activeAgent !== "computer_control"}>
-            <ComputerControlView
-              onClose={() => handleSelectAgent("general")}
-              isSidebarCollapsed={isSidebarCollapsed}
-            />
+            <ErrorBoundary name="Computer Control" onClose={() => handleSelectAgent("general")}>
+              <ComputerControlView
+                onClose={() => handleSelectAgent("general")}
+                isSidebarCollapsed={isSidebarCollapsed}
+              />
+            </ErrorBoundary>
           </div>
         )}
         {mountedAgents.has("workflow") && (
           <div className={activeAgent === "workflow" ? "" : "hidden"} aria-hidden={activeAgent !== "workflow"}>
-            <WorkflowBuilderView
-              onClose={() => handleSelectAgent("general")}
-              isSidebarCollapsed={isSidebarCollapsed}
-              isActive={activeAgent === "workflow"}
-            />
+            <ErrorBoundary name="Workflow Builder" onClose={() => handleSelectAgent("general")}>
+              <WorkflowBuilderView
+                onClose={() => handleSelectAgent("general")}
+                isSidebarCollapsed={isSidebarCollapsed}
+                isActive={activeAgent === "workflow"}
+              />
+            </ErrorBoundary>
           </div>
         )}
         {mountedAgents.has("content_creator") && (
           <div className={activeAgent === "content_creator" ? "" : "hidden"} aria-hidden={activeAgent !== "content_creator"}>
-            <ContentCreatorView
-              onClose={() => handleSelectAgent("general")}
-              isSidebarCollapsed={isSidebarCollapsed}
-              isActive={activeAgent === "content_creator"}
-            />
+            <ErrorBoundary name="Content Creator" onClose={() => handleSelectAgent("general")}>
+              <ContentCreatorView
+                onClose={() => handleSelectAgent("general")}
+                isSidebarCollapsed={isSidebarCollapsed}
+                isActive={activeAgent === "content_creator"}
+              />
+            </ErrorBoundary>
           </div>
         )}
         {showDashboard && (
-          <Dashboard
-            isOpen={showDashboard}
-            isSidebarCollapsed={isSidebarCollapsed}
+          <ErrorBoundary
+            name="Dashboard"
             onClose={() => {
               setShowDashboard(false);
               if (activeFeature === "dashboard" || activeFeature === "system_analysis") {
                 setActiveFeature(null);
               }
             }}
-          />
+          >
+            <Dashboard
+              isOpen={showDashboard}
+              isSidebarCollapsed={isSidebarCollapsed}
+              onClose={() => {
+                setShowDashboard(false);
+                if (activeFeature === "dashboard" || activeFeature === "system_analysis") {
+                  setActiveFeature(null);
+                }
+              }}
+            />
+          </ErrorBoundary>
         )}
         {showGlobalSettings && (
           <UnifiedSettingsModal

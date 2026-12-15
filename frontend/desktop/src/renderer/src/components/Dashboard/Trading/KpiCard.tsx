@@ -75,10 +75,15 @@ function useCountUp(target: number, duration = 1200, decimals = 2) {
   });
 }
 
-export default function KpiCardRow() {
+export interface KpiCardRowProps {
+  variant?: 'row' | 'sidebar';
+}
+
+export default function KpiCardRow({ variant = 'row' }: KpiCardRowProps = {}) {
   const { portfolio, market, equityCurve } = useTradingStore();
 
   const sym = market === 'IND' ? '₹' : '$';
+  const isSidebar = variant === 'sidebar';
 
   const totalEquity = portfolio?.total_equity ?? 0;
   const cashBalance = portfolio?.cash_balance ?? 0;
@@ -101,122 +106,118 @@ export default function KpiCardRow() {
   }, [equityCurve]);
 
   const pnlPositive = totalPnl >= 0;
+  const cardCls = isSidebar
+    ? 'glass-surface px-2.5 py-2 rounded-[13px] border border-[rgba(22,21,40,0.08)] shadow-xs hover:shadow-glass transition-all flex flex-col justify-between min-w-0'
+    : 'glass-surface p-3.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass hover:shadow-glass-hover transition-all flex flex-col justify-between';
+  const labelCls = isSidebar
+    ? 'text-[10.5px] font-sans text-[#6d6b80] font-normal truncate'
+    : 'text-xs font-sans text-[#6d6b80] font-normal';
+  const valueCls = isSidebar
+    ? 'text-[15px] font-mono font-bold tracking-tight tabular-nums truncate'
+    : 'text-2xl font-mono font-bold tracking-tight tabular-nums';
 
   return (
-    <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 select-none">
+    <section
+      className={
+        isSidebar
+          ? 'grid grid-cols-2 gap-2 select-none shrink-0'
+          : 'grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 select-none'
+      }
+    >
       {/* 1. Total Equity */}
-      <div className="glass-surface p-3.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass hover:shadow-glass-hover transition-all flex flex-col justify-between">
-        <div className="flex items-center justify-between mb-1">
-          <span className="text-xs font-sans text-[#6d6b80] font-normal">
-            Total equity
-          </span>
-          <Sparkline data={sparklineData} color="#0369a1" />
+      <div className={cardCls}>
+        <div className="flex items-center justify-between gap-1 mb-0.5">
+          <span className={labelCls}>Total equity</span>
+          <Sparkline
+            data={sparklineData}
+            color="#0369a1"
+            width={isSidebar ? 42 : 64}
+            height={isSidebar ? 16 : 24}
+          />
         </div>
-        <div className="flex items-baseline gap-1 mt-0.5">
-          <span className="text-xs font-mono text-[#8a879c]">{sym}</span>
-          <span className="text-2xl font-mono font-bold tracking-tight text-[#16151f] tabular-nums">
-            {equityFormatted}
-          </span>
+        <div className="flex items-baseline gap-0.5 mt-0.5 min-w-0">
+          <span className="text-[11px] font-mono text-[#8a879c]">{sym}</span>
+          <span className={`${valueCls} text-[#16151f]`}>{equityFormatted}</span>
         </div>
       </div>
 
       {/* 2. Cash Balance */}
-      <div className="glass-surface p-3.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass hover:shadow-glass-hover transition-all flex flex-col justify-between">
-        <div className="flex items-center justify-between mb-1">
-          <span className="text-xs font-sans text-[#6d6b80] font-normal">
-            Cash balance
-          </span>
-          <Wallet size={14} className="text-[#8a879c]" />
+      <div className={cardCls}>
+        <div className="flex items-center justify-between gap-1 mb-0.5">
+          <span className={labelCls}>Cash balance</span>
+          <Wallet size={isSidebar ? 12 : 14} className="text-[#8a879c] shrink-0" />
         </div>
-        <div className="flex items-baseline gap-1 mt-0.5">
-          <span className="text-xs font-mono text-[#8a879c]">{sym}</span>
-          <span className="text-2xl font-mono font-bold tracking-tight text-[#16151f] tabular-nums">
-            {cashFormatted}
-          </span>
+        <div className="flex items-baseline gap-0.5 mt-0.5 min-w-0">
+          <span className="text-[11px] font-mono text-[#8a879c]">{sym}</span>
+          <span className={`${valueCls} text-[#16151f]`}>{cashFormatted}</span>
         </div>
       </div>
 
       {/* 3. Total P&L */}
-      <div className="glass-surface p-3.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass hover:shadow-glass-hover transition-all flex flex-col justify-between">
-        <div className="flex items-center justify-between mb-1">
-          <span className="text-xs font-sans text-[#6d6b80] font-normal">
-            Total P&L
-          </span>
+      <div className={cardCls}>
+        <div className="flex items-center justify-between gap-1 mb-0.5">
+          <span className={labelCls}>Total P&amp;L</span>
           {pnlPositive ? (
-            <TrendingUp size={14} className="text-[#0f9d74]" />
+            <TrendingUp size={isSidebar ? 12 : 14} className="text-[#0f9d74] shrink-0" />
           ) : (
-            <TrendingDown size={14} className="text-[#e5484d]" />
+            <TrendingDown size={isSidebar ? 12 : 14} className="text-[#e5484d] shrink-0" />
           )}
         </div>
-        <div className="flex items-baseline gap-1 mt-0.5">
-          <span
-            className={`text-2xl font-mono font-bold tracking-tight tabular-nums ${
-              pnlPositive ? 'text-[#0f9d74]' : 'text-[#e5484d]'
-            }`}
-          >
+        <div className="flex items-baseline gap-0.5 mt-0.5 min-w-0">
+          <span className={`${valueCls} ${pnlPositive ? 'text-[#0f9d74]' : 'text-[#e5484d]'}`}>
             {pnlPositive ? '+' : '-'}{sym}{pnlFormatted}
           </span>
         </div>
       </div>
 
       {/* 4. Drawdown */}
-      <div className="glass-surface p-3.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass hover:shadow-glass-hover transition-all flex flex-col justify-between">
-        <div className="flex items-center justify-between mb-1">
-          <span className="text-xs font-sans text-[#6d6b80] font-normal">
-            Max drawdown
-          </span>
-          <Activity size={14} className="text-[#d97706]" />
+      <div className={cardCls}>
+        <div className="flex items-center justify-between gap-1 mb-0.5">
+          <span className={labelCls}>Max drawdown</span>
+          <Activity size={isSidebar ? 12 : 14} className="text-[#d97706] shrink-0" />
         </div>
-        <div className="flex items-baseline gap-1 mt-0.5">
-          <span className="text-2xl font-mono font-bold tracking-tight text-[#d97706] tabular-nums">
-            {drawdownFormatted}%
-          </span>
+        <div className="flex items-baseline gap-0.5 mt-0.5 min-w-0">
+          <span className={`${valueCls} text-[#d97706]`}>{drawdownFormatted}%</span>
         </div>
       </div>
 
       {/* 5. Open Positions */}
-      <div className="glass-surface p-3.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass hover:shadow-glass-hover transition-all flex flex-col justify-between">
-        <div className="flex items-center justify-between mb-1">
-          <span className="text-xs font-sans text-[#6d6b80] font-normal">
-            Open positions
-          </span>
-          <BarChart3 size={14} className="text-[#8a879c]" />
+      <div className={cardCls}>
+        <div className="flex items-center justify-between gap-1 mb-0.5">
+          <span className={labelCls}>Open positions</span>
+          <BarChart3 size={isSidebar ? 12 : 14} className="text-[#8a879c] shrink-0" />
         </div>
-        <div className="flex items-baseline gap-1 mt-0.5">
-          <span className="text-2xl font-mono font-bold tracking-tight text-[#16151f] tabular-nums">
-            {openPositions}
-          </span>
-          <span className="text-xs font-mono text-[#8a879c]">active</span>
+        <div className="flex items-baseline gap-1 mt-0.5 min-w-0">
+          <span className={`${valueCls} text-[#16151f]`}>{openPositions}</span>
+          <span className="text-[11px] font-mono text-[#8a879c]">active</span>
         </div>
       </div>
 
       {/* 6. Risk Mode */}
-      <div className="glass-surface p-3.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass hover:shadow-glass-hover transition-all flex flex-col justify-between">
-        <div className="flex items-center justify-between mb-1">
-          <span className="text-xs font-sans text-[#6d6b80] font-normal">
-            Risk status
-          </span>
+      <div className={cardCls}>
+        <div className="flex items-center justify-between gap-1 mb-0.5">
+          <span className={labelCls}>Risk status</span>
           {rawRiskMode === 'NORMAL' ? (
-            <ShieldCheck size={14} className="text-[#0f9d74]" />
+            <ShieldCheck size={isSidebar ? 12 : 14} className="text-[#0f9d74] shrink-0" />
           ) : rawRiskMode === 'DEFENSIVE' ? (
-            <ShieldAlert size={14} className="text-[#d97706]" />
+            <ShieldAlert size={isSidebar ? 12 : 14} className="text-[#d97706] shrink-0" />
           ) : (
-            <ShieldX size={14} className="text-[#e5484d]" />
+            <ShieldX size={isSidebar ? 12 : 14} className="text-[#e5484d] shrink-0" />
           )}
         </div>
-        <div className="mt-1">
+        <div className="mt-0.5">
           {rawRiskMode === 'NORMAL' ? (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-emerald-50 text-[#0f9d74] border border-emerald-200/80">
+            <span className={`inline-flex items-center gap-1.5 rounded-full font-mono font-semibold bg-emerald-50 text-[#0f9d74] border border-emerald-200/80 ${isSidebar ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-xs'}`}>
               <span className="w-1.5 h-1.5 rounded-full bg-[#0f9d74]" />
               Normal
             </span>
           ) : rawRiskMode === 'DEFENSIVE' ? (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-amber-50 text-[#d97706] border border-amber-200/80">
+            <span className={`inline-flex items-center gap-1.5 rounded-full font-mono font-semibold bg-amber-50 text-[#d97706] border border-amber-200/80 ${isSidebar ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-xs'}`}>
               <span className="w-1.5 h-1.5 rounded-full bg-[#d97706]" />
               Caution
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-rose-50 text-[#e5484d] border border-rose-200/80">
+            <span className={`inline-flex items-center gap-1.5 rounded-full font-mono font-semibold bg-rose-50 text-[#e5484d] border border-rose-200/80 ${isSidebar ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-xs'}`}>
               <span className="w-1.5 h-1.5 rounded-full bg-[#e5484d]" />
               Halted
             </span>

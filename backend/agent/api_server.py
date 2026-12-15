@@ -30,7 +30,7 @@ if not os.environ.get("PYTEST_CURRENT_TEST"):
 if os.name == 'nt':
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Sequence, Tuple
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
@@ -168,6 +168,9 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_ROOT.parent
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
+if __name__ == "__main__":
+    # When frozen/run as __main__, prevent `from agent.api_server import ...` from re-importing a duplicate copy.
+    sys.modules.setdefault("agent.api_server", sys.modules[__name__])
 
 def _build_api_log_handlers():
     handlers = [logging.StreamHandler(sys.stdout)]
@@ -424,203 +427,214 @@ class LoadContextRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize agent on startup."""
-    global agent
+    """Bind HTTP routes immediately and initialize heavy agent/trading subsystems in the background."""
+    global agent, workflow_store, workflow_engine, workflow_scheduler
     logger.info("🚀 Starting NeuralAgent API Server...")
-    
-    try:
-        from agent.main import NeuralAgent
-        agent = NeuralAgent()
-        
-        # Inject WebSocket broadcaster into agent/voice_manager
-        # Ensure it's thread-safe as it's called from VoiceManager's worker threads
-        loop = asyncio.get_running_loop()
-        agent.loop = loop
-        def sync_broadcast(event_type, role="system", text="", task_id=None, partial=False, **kwargs):
-            if isinstance(event_type, dict):
-                evt = event_type
-                loop.call_soon_threadsafe(lambda: asyncio.create_task(manager.broadcast(evt)))
-                return
-            metadata = kwargs.get("metadata")
-            if metadata is None:
-                extra = {k: v for k, v in kwargs.items() if v is not None}
-                metadata = extra if extra else None
-            coro = broadcast_event(event_type, role, text, task_id, partial, metadata=metadata)
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(coro))
+    loop = asyncio.get_running_loop()
 
-        agent.sync_broadcast = sync_broadcast
-        agent.initialize()
-
-        # Wire mission progress to websocket stream for visible step-by-step UI updates.
+    async def _init_workflows_bg():
+        global workflow_store, workflow_engine, workflow_scheduler
         try:
-            tool_router = getattr(agent, '_tool_router', None)
-            tool_mission_skill = getattr(tool_router, '_mission_skill', None) if tool_router else None
-            if tool_mission_skill and hasattr(tool_mission_skill, 'set_runtime_reporter'):
-                tool_mission_skill.set_runtime_reporter(sync_broadcast)
+            workflow_store = WorkflowStore()
 
-            skill_router = getattr(agent, '_skill_router', None)
-            skill_mission_skill = None
-            if skill_router and getattr(skill_router, 'skill_loader', None):
-                skill_mission_skill = skill_router.skill_loader.get('mission')
-            if skill_mission_skill and hasattr(skill_mission_skill, 'set_runtime_reporter'):
-                skill_mission_skill.set_runtime_reporter(sync_broadcast)
-        except Exception as wire_exc:
-            logger.warning(f"⚠ Could not wire mission runtime reporter: {wire_exc}")
-        
-        # Hook into VoiceSession (V2) if available
-        if hasattr(agent, '_voice_session') and agent._voice_session:
-            def broadcast_voice_state(state, level=0.0, transcript="", message="", task_id="", step="", spectrum=None):
-                # Broadcast custom voice state to websocket
-                event = {
-                    "type": "voice_state",
-                    "state": state,
-                    "level": level,
-                    "transcript": transcript,
-                    "message": message,
-                    "task_id": task_id,
-                    "step": step,
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                if spectrum is not None:
-                    event["spectrum"] = spectrum
-                # Run threadsafe
-                asyncio.run_coroutine_threadsafe(manager.broadcast(event), loop)
+            async def _wf_broadcast(event: dict):
+                await manager.broadcast(event)
 
-            agent._voice_session.events.publish = broadcast_voice_state
+            workflow_engine = WorkflowEngine(store=workflow_store, broadcast_fn=_wf_broadcast)
+            workflow_scheduler = WorkflowScheduler(
+                store=workflow_store,
+                engine_execute_fn=workflow_engine.execute_workflow,
+            )
+            await workflow_scheduler.start()
+            logger.info("✅ Workflow engine & scheduler initialized")
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize workflow engine: {e}")
 
-            def handle_voice_command(command: str):
-                logger.info(f"🎙 Voice Command detected: {command}")
-                dispatch_epoch = agent.get_cancel_epoch() if hasattr(agent, "get_cancel_epoch") else 0
-                turn_id = getattr(getattr(agent, "_voice_session", None), "_current_turn_id", "")
-                # We are in a background thread here, dispatch back to main loop
-                async def run_process():
-                    response_text = ""
-                    cancelled = False
-                    try:
-                        vs = getattr(agent, "_voice_session", None)
-                        if vs and getattr(vs, "_turn_cancelled", False):
-                            cancelled = True
-                            return
-                        await broadcast_event("stt", "user", command)
-                        await broadcast_event("status", "system", "Processing...")
-                        res = await agent.process_input(command, source="local", cancel_epoch=dispatch_epoch)
-                        if isinstance(res, dict):
-                            response_text = str(res.get("response") or res.get("plan_text") or res.get("message") or "")
-                        else:
-                            response_text = str(res or "")
-                    except asyncio.CancelledError:
-                        cancelled = True
-                        logger.info("Voice command task cancelled by user.")
-                    except Exception as exc:
-                        logger.error(f"Voice command error: {exc}")
-                    finally:
-                        vs = getattr(agent, "_voice_session", None)
-                        if vs:
-                            same_turn = (not turn_id) or (getattr(vs, "_current_turn_id", "") == turn_id)
-                            if same_turn:
-                                vs._keep_acting = False
-                                if cancelled or vs._turn_cancelled or agent.is_cancelled():
-                                    vs.set_state("IDLE")
-                                else:
-                                    vs.notify_turn_complete(command, response_text)
-                fut = asyncio.run_coroutine_threadsafe(run_process(), loop)
-                if hasattr(agent, "register_active_future"):
-                    agent.register_active_future(fut)
-                
-            agent._voice_session.on_command_callback = handle_voice_command
-            agent._voice_session.on_cancel_callback = agent.request_cancel
-            from agent.voice.session import load_voice_settings
-            persisted_voice = load_voice_settings()
-            cfg_voice = (agent.config.get("voice") or agent.config.get("voice_settings") or {})
-            vs_lang = str(cfg_voice.get("language", "") or persisted_voice.get("language", "") or "auto").strip() or "auto"
-            agent._voice_language = vs_lang
-            if hasattr(agent._voice_session, "set_language"):
-                agent._voice_session.set_language(vs_lang)
-            if _pending_mute_override is not None:
-                _apply_mute_to_agent(agent, _pending_mute_override)
-            elif "muted" in persisted_voice:
-                _apply_mute_to_agent(agent, bool(persisted_voice["muted"]))
+    async def _init_trading_bg():
+        try:
+            from agent.trading.trading_api import set_trading_loop
+            trading_loop_instance = await asyncio.to_thread(_get_autonomous_loop)
+            if trading_loop_instance is not None:
+                set_trading_loop(trading_loop_instance)
+            logger.info("Trading API loop ready (/api/trading/*)")
+        except Exception as e:
+            logger.warning(f"Trading loop background init skipped: {e}")
 
-            # Start the state machine loop thread
-            agent._voice_session.start()
-            logger.info("🎙 Voice Session (V2) loop started")
+    async def _init_agent_bg():
+        global agent
+        try:
+            from agent.main import NeuralAgent
+            local_agent = NeuralAgent()
+            local_agent.loop = loop
 
-        if hasattr(agent, '_voice_manager') and agent._voice_manager:
-            def broadcast_vm_voice_state(state):
-                event = {
-                    "type": "voice_state",
-                    "state": state,
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                asyncio.run_coroutine_threadsafe(manager.broadcast(event), loop)
-            agent._voice_manager.on_voice_state = broadcast_vm_voice_state
-            
-            
-        logger.info("✅ Agent initialized with Voice-Chat Bridge")
-        
-        # Start background services (Learning, Tasks, Telegram)
-        await agent.start_services()
-        logger.info("✅ Background services started")
+            def sync_broadcast(event_type, role="system", text="", task_id=None, partial=False, **kwargs):
+                if isinstance(event_type, dict):
+                    evt = event_type
+                    loop.call_soon_threadsafe(lambda: asyncio.create_task(manager.broadcast(evt)))
+                    return
+                metadata = kwargs.get("metadata")
+                if metadata is None:
+                    extra = {k: v for k, v in kwargs.items() if v is not None}
+                    metadata = extra if extra else None
+                coro = broadcast_event(event_type, role, text, task_id, partial, metadata=metadata)
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(coro))
 
-        # Speak formal startup greeting once services and TTS are online
-        async def _deliver_startup_greeting():
-            voice_target = getattr(agent, "_voice_session", None) or getattr(agent, "_voice_manager", None)
+            local_agent.sync_broadcast = sync_broadcast
+            await asyncio.to_thread(local_agent.initialize)
+            agent = local_agent
+
+            # Wire mission progress to websocket stream for visible step-by-step UI updates.
             try:
-                await asyncio.sleep(1.5)
-                hour = datetime.now().hour
-                period = (
-                    "morning" if 5 <= hour < 12
-                    else "afternoon" if 12 <= hour < 17
-                    else "evening"
-                )
-                greeting = (
-                    f"Good {period}, sir. Indra is online and all systems are operational. "
-                    "How may I assist you?"
-                )
-                await broadcast_event("assistant", "assistant", greeting)
-                if voice_target and hasattr(voice_target, "speak"):
-                    await voice_target.speak(greeting, suppress_sync=True)
-            except Exception as greet_err:
-                logger.warning(f"Startup greeting failed: {greet_err}")
-            finally:
-                try:
-                    cur_state = getattr(voice_target, "state", "IDLE") if voice_target else "IDLE"
-                    if cur_state == "SPEAKING" and voice_target and hasattr(voice_target, "set_state"):
-                        voice_target.set_state("IDLE", level=0.0)
-                    else:
-                        await manager.broadcast({
-                            "type": "voice_state",
-                            "state": "IDLE" if cur_state == "SPEAKING" else cur_state,
-                            "level": 0.0,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        })
-                except Exception:
-                    pass
+                tool_router = getattr(agent, '_tool_router', None)
+                tool_mission_skill = getattr(tool_router, '_mission_skill', None) if tool_router else None
+                if tool_mission_skill and hasattr(tool_mission_skill, 'set_runtime_reporter'):
+                    tool_mission_skill.set_runtime_reporter(sync_broadcast)
 
-        asyncio.create_task(_deliver_startup_greeting())
-    except Exception as e:
-        logger.error(f"❌ Failed to initialize agent: {e}")
-        agent = None
-    
-    # Initialize Workflow Engine (independent of agent)
-    global workflow_store, workflow_engine, workflow_scheduler
-    try:
-        workflow_store = WorkflowStore()
-        
-        async def _wf_broadcast(event: dict):
-            await manager.broadcast(event)
-        
-        workflow_engine = WorkflowEngine(store=workflow_store, broadcast_fn=_wf_broadcast)
-        
-        workflow_scheduler = WorkflowScheduler(
-            store=workflow_store,
-            engine_execute_fn=workflow_engine.execute_workflow
-        )
-        await workflow_scheduler.start()
-        logger.info("✅ Workflow engine & scheduler initialized")
-    except Exception as e:
-        logger.error(f"❌ Failed to initialize workflow engine: {e}")
-    
+                skill_router = getattr(agent, '_skill_router', None)
+                skill_mission_skill = None
+                if skill_router and getattr(skill_router, 'skill_loader', None):
+                    skill_mission_skill = skill_router.skill_loader.get('mission')
+                if skill_mission_skill and hasattr(skill_mission_skill, 'set_runtime_reporter'):
+                    skill_mission_skill.set_runtime_reporter(sync_broadcast)
+            except Exception as wire_exc:
+                logger.warning(f"⚠ Could not wire mission runtime reporter: {wire_exc}")
+
+            # Hook into VoiceSession (V2) if available
+            if hasattr(agent, '_voice_session') and agent._voice_session:
+                def broadcast_voice_state(state, level=0.0, transcript="", message="", task_id="", step="", spectrum=None):
+                    event = {
+                        "type": "voice_state",
+                        "state": state,
+                        "level": level,
+                        "transcript": transcript,
+                        "message": message,
+                        "task_id": task_id,
+                        "step": step,
+                        "timestamp": datetime.now(timezone.utc).isoformat()
+                    }
+                    if spectrum is not None:
+                        event["spectrum"] = spectrum
+                    asyncio.run_coroutine_threadsafe(manager.broadcast(event), loop)
+
+                agent._voice_session.events.publish = broadcast_voice_state
+
+                def handle_voice_command(command: str):
+                    logger.info(f"🎙 Voice Command detected: {command}")
+                    dispatch_epoch = agent.get_cancel_epoch() if hasattr(agent, "get_cancel_epoch") else 0
+                    turn_id = getattr(getattr(agent, "_voice_session", None), "_current_turn_id", "")
+
+                    async def run_process():
+                        response_text = ""
+                        cancelled = False
+                        try:
+                            vs = getattr(agent, "_voice_session", None)
+                            if vs and getattr(vs, "_turn_cancelled", False):
+                                cancelled = True
+                                return
+                            await broadcast_event("stt", "user", command)
+                            await broadcast_event("status", "system", "Processing...")
+                            res = await agent.process_input(command, source="local", cancel_epoch=dispatch_epoch)
+                            if isinstance(res, dict):
+                                response_text = str(res.get("response") or res.get("plan_text") or res.get("message") or "")
+                            else:
+                                response_text = str(res or "")
+                        except asyncio.CancelledError:
+                            cancelled = True
+                            logger.info("Voice command task cancelled by user.")
+                        except Exception as exc:
+                            logger.error(f"Voice command error: {exc}")
+                        finally:
+                            vs = getattr(agent, "_voice_session", None)
+                            if vs:
+                                same_turn = (not turn_id) or (getattr(vs, "_current_turn_id", "") == turn_id)
+                                if same_turn:
+                                    vs._keep_acting = False
+                                    if cancelled or vs._turn_cancelled or agent.is_cancelled():
+                                        vs.set_state("IDLE")
+                                    else:
+                                        vs.notify_turn_complete(command, response_text)
+
+                    fut = asyncio.run_coroutine_threadsafe(run_process(), loop)
+                    if hasattr(agent, "register_active_future"):
+                        agent.register_active_future(fut)
+
+                agent._voice_session.on_command_callback = handle_voice_command
+                agent._voice_session.on_cancel_callback = agent.request_cancel
+                from agent.voice.session import load_voice_settings
+                persisted_voice = load_voice_settings()
+                cfg_voice = (agent.config.get("voice") or agent.config.get("voice_settings") or {})
+                vs_lang = str(cfg_voice.get("language", "") or persisted_voice.get("language", "") or "auto").strip() or "auto"
+                agent._voice_language = vs_lang
+                if hasattr(agent._voice_session, "set_language"):
+                    agent._voice_session.set_language(vs_lang)
+                if _pending_mute_override is not None:
+                    _apply_mute_to_agent(agent, _pending_mute_override)
+                elif "muted" in persisted_voice:
+                    _apply_mute_to_agent(agent, bool(persisted_voice["muted"]))
+
+                agent._voice_session.start()
+                logger.info("🎙 Voice Session (V2) loop started")
+
+            if hasattr(agent, '_voice_manager') and agent._voice_manager:
+                def broadcast_vm_voice_state(state):
+                    event = {
+                        "type": "voice_state",
+                        "state": state,
+                        "timestamp": datetime.now(timezone.utc).isoformat()
+                    }
+                    asyncio.run_coroutine_threadsafe(manager.broadcast(event), loop)
+                agent._voice_manager.on_voice_state = broadcast_vm_voice_state
+
+            logger.info("✅ Agent initialized with Voice-Chat Bridge")
+
+            await agent.start_services()
+            logger.info("✅ Background services started")
+
+            async def _deliver_startup_greeting():
+                voice_target = getattr(agent, "_voice_session", None) or getattr(agent, "_voice_manager", None)
+                try:
+                    await asyncio.sleep(1.5)
+                    hour = datetime.now().hour
+                    period = (
+                        "morning" if 5 <= hour < 12
+                        else "afternoon" if 12 <= hour < 17
+                        else "evening"
+                    )
+                    greeting = (
+                        f"Good {period}, sir. Indra is online and all systems are operational. "
+                        "How may I assist you?"
+                    )
+                    await broadcast_event("assistant", "assistant", greeting)
+                    if voice_target and hasattr(voice_target, "speak"):
+                        await voice_target.speak(greeting, suppress_sync=True)
+                except Exception as greet_err:
+                    logger.warning(f"Startup greeting failed: {greet_err}")
+                finally:
+                    try:
+                        cur_state = getattr(voice_target, "state", "IDLE") if voice_target else "IDLE"
+                        if cur_state == "SPEAKING" and voice_target and hasattr(voice_target, "set_state"):
+                            voice_target.set_state("IDLE", level=0.0)
+                        else:
+                            await manager.broadcast({
+                                "type": "voice_state",
+                                "state": "IDLE" if cur_state == "SPEAKING" else cur_state,
+                                "level": 0.0,
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                            })
+                    except Exception:
+                        pass
+
+            asyncio.create_task(_deliver_startup_greeting())
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize agent: {e}")
+            agent = None
+
+    async def _run_startup():
+        await _init_workflows_bg()
+        await asyncio.gather(_init_trading_bg(), _init_agent_bg())
+
+    startup_task = asyncio.create_task(_run_startup())
+
     try:
         _active_port = int(os.environ.get("SHILPI_BACKEND_PORT", "8000"))
         _publish_runtime_port(_active_port, status="ready")
@@ -628,17 +642,19 @@ async def lifespan(app: FastAPI):
         pass
 
     yield
-    
+
     # Cleanup
+    if not startup_task.done():
+        startup_task.cancel()
     if workflow_scheduler:
         try:
             await workflow_scheduler.stop()
-        except:
+        except Exception:
             pass
     if agent:
         try:
             agent.shutdown()
-        except:
+        except Exception:
             pass
     logger.info("👋 Agent API Server shutdown")
 
@@ -1616,12 +1632,16 @@ async def save_file(request: SaveFileRequest):
 
 
 @app.get("/api/list-files")
-async def list_files(directory: str = "D:\\All Projects\\My AI Agent\\generated"):
+async def list_files(directory: Optional[str] = None):
     """
     List files in a directory.
     Used by the Code Editor to show files in the explorer.
     """
     import os
+    from agent.core.data_paths import get_runtime_data_root
+    if not directory:
+        dev_dir = "D:\\All Projects\\My AI Agent\\generated"
+        directory = dev_dir if (not getattr(sys, "frozen", False) and os.path.isdir(dev_dir)) else str(get_runtime_data_root() / "generated")
     
     try:
         if not os.path.exists(directory):
@@ -1688,7 +1708,9 @@ async def run_terminal_command(request: TerminalRequest):
     import shlex
     
     command = request.command.strip()
-    cwd = request.cwd or "D:\\All Projects\\My AI Agent"
+    dev_root = "D:\\All Projects\\My AI Agent"
+    fallback_cwd = dev_root if (not getattr(sys, "frozen", False) and os.path.isdir(dev_root)) else str(Path.home())
+    cwd = request.cwd or fallback_cwd
     shell_type = request.shell or "powershell"
     
     logger.info(f"🖥️ Terminal [{shell_type}]: {command}")
@@ -2736,20 +2758,32 @@ from pydantic import BaseModel
 class MarketRequest(BaseModel):
     market: str
 
-# Lazy-initialized autonomous trading loop singleton
+class BookModeRequest(BaseModel):
+    book_mode: str
+
+class LongTermScanRequest(BaseModel):
+    market: str = ""
+    top_k: int = 5
+
+# Lazy-initialized autonomous trading loop singleton (thread-safe)
+import threading as _threading
 _autonomous_loop = None
+_autonomous_loop_lock = _threading.Lock()
 
 def _get_autonomous_loop():
     """Get or create the AutonomousTradingLoop singleton for API queries."""
     global _autonomous_loop
-    if _autonomous_loop is None:
-        try:
-            from agent.trading.autonomous_loop import AutonomousTradingLoop
-            _autonomous_loop = AutonomousTradingLoop()
-            logger.info("Trading loop initialized for API queries")
-        except Exception as e:
-            logger.error(f"Failed to init trading loop: {e}")
-            return None
+    if _autonomous_loop is not None:
+        return _autonomous_loop
+    with _autonomous_loop_lock:
+        if _autonomous_loop is None:
+            try:
+                from agent.trading.autonomous_loop import AutonomousTradingLoop
+                _autonomous_loop = AutonomousTradingLoop()
+                logger.info("Trading loop initialized for API queries")
+            except Exception as e:
+                logger.error(f"Failed to init trading loop: {e}")
+                return None
     return _autonomous_loop
 
 @app.post("/api/trading/market")
@@ -2860,6 +2894,7 @@ async def trading_websocket(websocket: WebSocket):
                         "total_pnl": float(db_state.get("total_pnl", 0)),
                         "broker_live": loop.broker.is_connected,
                         "positions": positions,
+                        "books": _build_dual_book_summary(loop, equity=equity, positions=positions),
                     }
                     
                     # Gather recent signals and orders
@@ -2872,14 +2907,21 @@ async def trading_websocket(websocket: WebSocket):
                         history = []
                         recent_orders = []
                     
+                    is_running = bool(loop._thread and loop._thread.is_alive())
                     system = {
+                        "running": is_running,
+                        "shutdown_requested": bool(getattr(loop, "_shutdown", False)),
                         "mode": loop.config.get("mode", "paper").upper(),
                         "market": loop.config.get("market", "USA").upper(),
-                        "status": "ONLINE" if loop._thread and loop._thread.is_alive() else "OFFLINE",
+                        "book_mode": loop.config.get("book_mode", "dual"),
+                        "intraday_timeframe": loop.config.get("intraday_timeframe", "5m"),
+                        "bar_counter": int(getattr(loop, "_bar_counter", 0)),
+                        "symbols": loop.config.get("symbols", []),
+                        "status": "ONLINE" if is_running else "OFFLINE",
                         "broker": "CONNECTED" if loop.broker.is_connected else "DISCONNECTED",
                         "db": "CONNECTED" if loop.database else "ERROR",
                         "last_tick": datetime.now(timezone.utc).isoformat(),
-                        "uptime": "N/A", # calculate from start time if needed
+                        "uptime": "N/A",
                         "symbols_monitored": len(loop.config.get("symbols", [])),
                         "strategies": loop.config.get("strategies_enabled", []),
                         "memory_usage": "Optimal"
@@ -2964,6 +3006,7 @@ async def get_portfolio_state():
         "total_pnl": float(db_state.get("total_pnl", 0)),
         "broker_live": loop.broker.is_connected,
         "positions": positions,
+        "books": _build_dual_book_summary(loop, equity=equity, positions=positions),
     }
 
 @app.get("/api/trading/signals")
@@ -3044,6 +3087,7 @@ async def _fetch_bars_with_backfill(
     timeframe: str,
     limit: int = 200,
     min_bars: int = 30,
+    backfill_days: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch recent bars off the event loop, running cooldown-guarded backfill if sparse."""
     bars = await asyncio.to_thread(loop.data_feed.get_latest_bars, symbol, timeframe, limit)
@@ -3052,8 +3096,15 @@ async def _fetch_bars_with_backfill(
         now = time.time()
         if now - _TRADING_BACKFILL_COOLDOWNS.get(key, 0.0) >= 60.0:
             _TRADING_BACKFILL_COOLDOWNS[key] = now
+            tf_l = str(timeframe or "15m").lower()
+            if backfill_days is not None:
+                days = int(backfill_days)
+            elif min_bars >= 300:
+                days = 7 if tf_l == "1m" else (58 if tf_l in ("5m", "15m", "30m") else (180 if tf_l == "1h" else 365))
+            else:
+                days = 30
             try:
-                await asyncio.to_thread(loop.data_feed.backfill_historical, symbol, timeframe, 30)
+                await asyncio.to_thread(loop.data_feed.backfill_historical, symbol, timeframe, days)
                 bars = await asyncio.to_thread(loop.data_feed.get_latest_bars, symbol, timeframe, limit)
             except Exception as e:
                 logger.warning(f"Backfill failed for {symbol}/{timeframe}: {e}")
@@ -3071,6 +3122,147 @@ def _bars_to_ohlcv(bars: List[Dict[str, Any]]) -> Dict[str, List[float]]:
         "closes": [b["close"] for b in bars],
         "volumes": [b.get("volume", 0.0) for b in bars],
     }
+
+
+def _infer_market_for_symbol(symbol: str, default_market: str = "USA") -> str:
+    s = str(symbol or "").upper()
+    if any(tok in s for tok in (".NS", ".BO", "^NSEI", "^BSESN", "NIFTY", "SENSEX")):
+        return "IND"
+    return str(default_market or "USA").upper()
+
+
+_LONG_TERM_SCAN_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _build_dual_book_summary(
+    loop: Any,
+    equity: Optional[float] = None,
+    positions: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Summarize capital allocation, open positions, and closed P&L split across Intraday & Long-Term books."""
+    db_state = loop.database.get_portfolio_state() if loop and loop.database else {}
+    eq = float(equity if equity is not None else (db_state or {}).get("equity", loop.config.get("initial_capital", 10000.0)))
+    all_pos = positions if positions is not None else (loop.database.get_positions() if loop and loop.database else [])
+    trades = loop.database.get_trade_history(limit=250) if loop and loop.database else []
+
+    allocs = {
+        "intraday": float(loop.config.get("intraday_allocation_pct", 0.30)),
+        "long_term": float(loop.config.get("long_term_allocation_pct", 0.70)),
+    }
+    caps = {
+        "intraday": int(loop.config.get("max_intraday_positions", 3)),
+        "long_term": int(loop.config.get("max_long_term_positions", 5)),
+    }
+
+    summary: Dict[str, Any] = {
+        "book_mode": str(loop.config.get("book_mode", "dual")).lower(),
+        "intraday_timeframe": str(loop.config.get("intraday_timeframe", "5m")),
+        "index_bias": getattr(loop, "_latest_index_bias", None) or {},
+    }
+    for book in ("intraday", "long_term"):
+        b_pos = [p for p in (all_pos or []) if str(p.get("book_type") or "intraday").lower() == book]
+        b_trades = [t for t in (trades or []) if str(t.get("book_type") or "intraday").lower() == book]
+        wins = sum(1 for t in b_trades if float(t.get("net_pnl") or 0.0) > 0)
+        unreal = sum(float(p.get("unrealized_pnl") or 0.0) for p in b_pos)
+        mv = sum(abs(float(p.get("quantity") or 0.0)) * float(p.get("current_price") or p.get("avg_entry_price") or 0.0) for p in b_pos)
+        realized = sum(float(t.get("net_pnl") or 0.0) for t in b_trades)
+        summary[book] = {
+            "allocation_pct": allocs[book],
+            "budget": round(eq * allocs[book], 2),
+            "invested": round(mv, 2),
+            "open_positions": len(b_pos),
+            "max_positions": caps[book],
+            "unrealized_pnl": round(unreal, 2),
+            "closed_trades": len(b_trades),
+            "win_rate": round(wins / len(b_trades), 3) if b_trades else 0.0,
+            "realized_pnl": round(realized, 2),
+        }
+    return summary
+
+
+async def _compute_intraday_payload(
+    loop: Any,
+    symbol: str,
+    timeframe: str,
+    bars: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    if not getattr(loop, "intraday_trader", None):
+        return None
+    tf_l = str(timeframe or "5m").lower()
+    if tf_l not in ("1m", "5m", "15m", "30m"):
+        return None
+    sym_u = str(symbol).upper()
+    mkt = _infer_market_for_symbol(sym_u, loop.config.get("market", "USA"))
+    use_bars = bars if bars is not None else await _fetch_bars_with_backfill(loop, sym_u, tf_l, limit=200, min_bars=20)
+    if not use_bars or len(use_bars) < 5:
+        return None
+    ctx = await asyncio.to_thread(loop.intraday_trader.compute_intraday_levels, use_bars, mkt)
+    bench_sym = "NIFTY 50" if mkt == "IND" else "SPY"
+    try:
+        bench_bars = (
+            use_bars
+            if sym_u == bench_sym
+            else await _fetch_bars_with_backfill(loop, bench_sym, tf_l, limit=120, min_bars=15)
+        )
+        if bench_bars:
+            ctx["index_bias"] = await asyncio.to_thread(loop.intraday_trader.assess_index_bias, bench_bars, mkt)
+    except Exception:
+        pass
+    return ctx
+
+
+def _get_shared_ml_predictor():
+    """Return process-wide cached MLPredictor sharing ONNX & per-symbol trained slots."""
+    if not hasattr(_get_shared_ml_predictor, "_instance"):
+        from agent.trading.ml_predictor import MLPredictor
+        _get_shared_ml_predictor._instance = MLPredictor()
+    return _get_shared_ml_predictor._instance
+
+
+async def _run_ml_prediction_with_context(
+    loop: Any,
+    symbol: str,
+    timeframe: str,
+    bars_recent: List[Dict[str, Any]],
+    intraday_ctx: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Run MLPredictor with up to 1500 bars + benchmark index & HTF trend context."""
+    sym_u = str(symbol).upper()
+    tf_l = str(timeframe or "15m").lower()
+    mkt = _infer_market_for_symbol(sym_u, loop.config.get("market", "USA"))
+
+    ml_bars = await _fetch_bars_with_backfill(loop, sym_u, timeframe, limit=1500, min_bars=350)
+    if not ml_bars or len(ml_bars) < len(bars_recent):
+        ml_bars = bars_recent
+    if not ml_bars or len(ml_bars) < 55:
+        return None
+
+    bench_sym = "NIFTY 50" if mkt == "IND" else "SPY"
+    index_bars = None
+    if sym_u != bench_sym:
+        index_bars = await _fetch_bars_with_backfill(loop, bench_sym, timeframe, limit=400, min_bars=20)
+
+    htf = "1h" if tf_l in ("1m", "5m", "15m") else ("1d" if tf_l in ("30m", "1h") else None)
+    htf_bars = await _fetch_bars_with_backfill(loop, sym_u, htf, limit=240, min_bars=20) if htf else None
+
+    ml_ohlcv = _bars_to_ohlcv(ml_bars)
+    ts_list = [int(b.get("timestamp", b.get("time", 0))) for b in ml_bars]
+    ml = _get_shared_ml_predictor()
+    return await asyncio.to_thread(
+        ml.predict,
+        ml_ohlcv["closes"],
+        ml_ohlcv["highs"],
+        ml_ohlcv["lows"],
+        ml_ohlcv.get("volumes", [0.0] * len(ml_ohlcv["closes"])),
+        ml_ohlcv.get("opens", ml_ohlcv["closes"]),
+        symbol=sym_u,
+        timeframe=timeframe,
+        timestamps=ts_list,
+        market="INDIA" if mkt == "IND" else "USA",
+        index_bars=index_bars,
+        htf_bars=htf_bars,
+        intraday_context=intraday_ctx,
+    )
 
 
 @app.get("/api/trading/intelligence/{symbol}")
@@ -3103,29 +3295,27 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
         except Exception:
             tech_score = 0.5
 
-    # 2. ML predictor confidence
+    # 2. Intraday context (computed first so ML receives VWAP / PDH / PDL / ORB / Index Bias)
+    intraday_ctx = await _compute_intraday_payload(loop, symbol, timeframe, bars=bars_int)
+
+    # 3. ML predictor confidence (with 1500-bar history + index/HTF alignment)
     ml_score = 0.5
     pred = None
     if len(closes) >= 30:
         try:
-            from agent.trading.ml_predictor import MLPredictor
-            if not hasattr(get_symbol_intelligence, "_ml_pred"):
-                get_symbol_intelligence._ml_pred = MLPredictor()
-            pred = get_symbol_intelligence._ml_pred.predict(
-                closes, highs, lows, ohlcv.get("volumes", [0.0] * len(closes)), ohlcv.get("opens", closes)
-            )
+            pred = await _run_ml_prediction_with_context(loop, symbol, timeframe, bars_int, intraday_ctx)
             if pred and isinstance(pred.get("confidence"), (int, float)):
                 ml_score = round(max(0.0, min(1.0, float(pred["confidence"]))), 3)
         except Exception:
             ml_score = 0.5
 
-    # 3. Historical win rate from closed trades
+    # 4. Historical win rate from closed trades
     trade_stats = db.get_trade_stats() or {}
     total_trades = int(trade_stats.get("total_trades", trade_stats.get("total", 0)) or 0)
     wins = int(trade_stats.get("wins", 0) or 0)
     hist_score = round((wins / total_trades), 3) if total_trades > 0 else 0.5
 
-    # 4. TradingAgents debate cache
+    # 5. TradingAgents debate cache
     cached_ta = None
     try:
         cached_ta = db.get_ta_analysis_cache(symbol.upper())
@@ -3133,7 +3323,7 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
         cached_ta = None
     ta_score = round(float(cached_ta.get("conviction", 0.5)), 3) if cached_ta else 0.5
 
-    # 5. Trained Chart Vision (YOLOv8s + EfficientNet-B0) + Multi-Confluence A+ Gate
+    # 6. Trained Chart Vision + Confluence
     cv_res = None
     cv_score = 0.5
     confluence_res = None
@@ -3149,6 +3339,7 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
                 timeframe=timeframe,
                 ml_prediction=pred,
                 ta_conviction=ta_score if cached_ta else None,
+                intraday_context=intraday_ctx,
             )
             if cv_res and cv_res.get("available"):
                 cv_sig = str(cv_res.get("raw_dominant_signal") or cv_res.get("dominant_signal") or "HOLD").upper()
@@ -3163,7 +3354,22 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
         except Exception as cv_exc:
             logger.debug(f"Chart vision intelligence failed for {symbol}: {cv_exc}")
 
-    weights = {
+    cal_summary = None
+    if getattr(loop, "calibration_engine", None):
+        try:
+            if bars_int and len(bars_int) >= 70:
+                await asyncio.to_thread(
+                    loop.calibration_engine.warmup_from_history,
+                    symbol.upper(),
+                    timeframe,
+                    bars_int,
+                    getattr(loop, "intraday_trader", None),
+                )
+            cal_summary = loop.calibration_engine.get_summary(symbol=symbol.upper(), timeframe=timeframe)
+        except Exception:
+            cal_summary = None
+
+    weights = dict(cal_summary["adaptive_weights"]) if (cal_summary and cal_summary.get("adaptive_weights")) else {
         "confluence": 0.25,
         "technical": 0.20,
         "ta_conviction": 0.20,
@@ -3179,7 +3385,7 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
         "chart_vision": cv_score,
         "historical": hist_score,
     }
-    composite = round(sum(scores[k] * weights[k] for k in weights), 3)
+    composite = round(sum(scores[k] * weights.get(k, 0.0) for k in scores), 3)
     cv_summary = (cv_res or {}).get("summary") or ""
     cv_note = f" Vision scan: {cv_summary}." if (cv_res and cv_res.get("available") and cv_summary) else ""
     fallback_dir = (
@@ -3188,20 +3394,34 @@ async def get_symbol_intelligence(symbol: str, timeframe: str = "15m"):
         else ("BULLISH" if tech_score >= 0.55 else "BEARISH" if tech_score <= 0.45 else "HOLD")
     )
 
+    earnings_status: Dict[str, Any] = {"safe": True, "earnings_date": None, "days_until": None}
+    if getattr(loop, "earnings_guard", None):
+        try:
+            earnings_status = await asyncio.to_thread(loop.earnings_guard.check, symbol.upper())
+        except Exception:
+            pass
+
     return {
         "symbol": symbol.upper(),
         "weights": weights,
         "scores": scores,
         "composite_confidence": composite,
         "trade_count": total_trades,
+        "ta_available": bool(getattr(loop, "ta_adapter", None) and loop.ta_adapter.is_available),
+        "calibration": cal_summary,
+        "intraday": intraday_ctx,
+        "ml_prediction": pred,
+        "earnings": earnings_status,
         "chart_vision": cv_res,
         "confluence": confluence_res,
         "debate": {
             "symbol": symbol.upper(),
             "conviction": ta_score,
             "direction": cached_ta.get("direction", fallback_dir) if cached_ta else fallback_dir,
+            "rating": (cached_ta.get("rating") or (cached_ta.get("analyst_reports") or {}).get("rating")) if cached_ta else None,
             "debate_summary": cached_ta.get("debate_summary", f"Live quantitative scan for {symbol.upper()}: RSI/Bollinger + ML predictor + Confluence evaluated on {len(closes)} candles.{cv_note}") if cached_ta else f"Live quantitative scan for {symbol.upper()} ({len(closes)} candles loaded).{cv_note}",
             "risk_assessment": cached_ta.get("risk_assessment", f"Portfolio drawdown check passed; historical trades recorded: {total_trades}.") if cached_ta else f"Historical sample: {total_trades} closed trade(s).",
+            "analyst_reports": (cached_ta.get("analyst_reports") or {}) if cached_ta else {},
             "cached_at": cached_ta.get("cached_at") if cached_ta else None,
         },
     }
@@ -3295,22 +3515,14 @@ async def get_indicators(symbol: str = "AAPL", timeframe: str = "15m"):
     except Exception:
         result["bollinger"] = {"upper": [], "middle": [], "lower": []}
     
-    # ── ML Prediction (forward-looking) ──
+    # ── Pro Intraday Context (computed first so ML receives live VWAP/PDH/PDL/ORB/Index) ──
+    intraday_ctx = await _compute_intraday_payload(loop, symbol, timeframe, bars=bars_cached)
+    result["intraday"] = intraday_ctx
+
+    # ── ML Prediction (forward-looking, 1500-bar lookback + ONNX/Triple-Barrier) ──
     try:
-        from agent.trading.ml_predictor import MLPredictor
-        # Lazy singleton
-        if not hasattr(get_indicators, "_ml_predictor"):
-            get_indicators._ml_predictor = MLPredictor()
-        
-        ml = get_indicators._ml_predictor
-        opens_arr = ohlcv.get("opens", closes)
-        prediction = ml.predict(closes, highs, lows,
-                                ohlcv.get("volumes", [0.0] * len(closes)),
-                                opens_arr)
-        if prediction:
-            result["ml_prediction"] = prediction
-        else:
-            result["ml_prediction"] = None
+        prediction = await _run_ml_prediction_with_context(loop, symbol, timeframe, bars_cached, intraday_ctx)
+        result["ml_prediction"] = prediction if prediction else None
     except Exception as e:
         logger.warning(f"ML prediction failed: {e}")
         result["ml_prediction"] = None
@@ -3327,15 +3539,168 @@ async def get_indicators(symbol: str = "AAPL", timeframe: str = "15m"):
             timeframe=timeframe,
             timestamps=ts_list,
             ml_prediction=result.get("ml_prediction"),
+            intraday_context=intraday_ctx,
         )
         result["chart_vision"] = cv_eval
         result["confluence"] = (cv_eval or {}).get("confluence")
+        if getattr(loop, "calibration_engine", None) and bars_cached:
+            try:
+                if len(bars_cached) >= 70:
+                    await asyncio.to_thread(
+                        loop.calibration_engine.warmup_from_history,
+                        symbol.upper(),
+                        timeframe,
+                        bars_cached,
+                        getattr(loop, "intraday_trader", None),
+                    )
+                loop.calibration_engine.grade_against_bars(symbol.upper(), timeframe, bars_cached)
+                last_b = bars_cached[-1]
+                conf_c = result.get("confluence") or {}
+                ml_c = result.get("ml_prediction") or {}
+                ta_c = loop.ta_adapter.get_cached_analysis(symbol.upper()) if getattr(loop, "ta_adapter", None) else None
+                loop.calibration_engine.record_prediction(
+                    symbol=symbol.upper(),
+                    timeframe=timeframe,
+                    bar_time=int(last_b.get("timestamp", last_b.get("time", 0))),
+                    entry_price=float(conf_c.get("entry_price") or ml_c.get("entry_price") or last_b["close"]),
+                    stop_price=float(conf_c.get("stop_price") or ml_c.get("stop_price") or 0.0),
+                    target_price=float(conf_c.get("target_price") or ml_c.get("target_price") or 0.0),
+                    ml_prediction=ml_c or None,
+                    confluence=conf_c or None,
+                    chart_vision=cv_eval,
+                    ta_conviction=ta_c.get("conviction") if ta_c else None,
+                    lookforward=int(ml_c.get("lookforward") or 10),
+                )
+            except Exception as cal_err:
+                logger.debug(f"Indicator calibration hook skipped for {symbol}: {cal_err}")
     except Exception as cv_err:
         logger.debug(f"Chart vision evaluation skipped for {symbol}: {cv_err}")
         result["chart_vision"] = None
         result["confluence"] = None
 
     return {"symbol": symbol, "timeframe": timeframe, "indicators": result}
+
+
+@app.get("/api/trading/intraday/context")
+async def get_intraday_context(symbol: str = "AAPL", timeframe: str = "5m"):
+    """Get Pro Intraday institutional price map (VWAP, PDH/PDL, ORB, RVOL, Index Bias, Setup)."""
+    loop = _get_autonomous_loop()
+    if not loop or not getattr(loop, "intraday_trader", None):
+        raise HTTPException(status_code=503, detail="Intraday engine not available")
+    sym = symbol.strip().upper()
+    tf = timeframe.strip().lower()
+    if tf not in ("1m", "5m", "15m", "30m"):
+        tf = "5m"
+    mkt = _infer_market_for_symbol(sym, loop.config.get("market", "USA"))
+    bars = await _fetch_bars_with_backfill(loop, sym, tf, limit=200, min_bars=20)
+    if not bars or len(bars) < 5:
+        return {"available": False, "symbol": sym, "timeframe": tf, "market": mkt}
+    ctx = await _compute_intraday_payload(loop, sym, tf, bars=bars)
+    if not ctx:
+        return {"available": False, "symbol": sym, "timeframe": tf, "market": mkt}
+    bench_sym = "NIFTY 50" if mkt == "IND" else "SPY"
+    bench_bars = bars if sym == bench_sym else await _fetch_bars_with_backfill(loop, bench_sym, tf, limit=120, min_bars=15)
+    setup = await asyncio.to_thread(
+        loop.intraday_trader.generate_daytrade_setup,
+        sym,
+        bars,
+        "TRENDING_UP",
+        mkt,
+        bench_bars,
+    )
+    return {"symbol": sym, "timeframe": tf, "market": mkt, **ctx, "setup": setup}
+
+
+@app.get("/api/trading/books")
+async def get_trading_books():
+    """Get Dual-Book allocation, position counts, and P&L breakdown (Intraday vs Long-Term)."""
+    loop = _get_autonomous_loop()
+    if not loop:
+        raise HTTPException(status_code=503, detail="Trading engine not available")
+    return _build_dual_book_summary(loop)
+
+
+@app.post("/api/trading/mode")
+async def set_trading_book_mode(req: BookModeRequest):
+    """Switch active book mode ('dual', 'intraday', or 'long_term')."""
+    loop = _get_autonomous_loop()
+    if not loop:
+        raise HTTPException(status_code=503, detail="Trading engine not available")
+    mode = req.book_mode.strip().lower()
+    if mode not in ("dual", "intraday", "long_term"):
+        raise HTTPException(status_code=400, detail="book_mode must be dual, intraday, or long_term")
+    loop.config["book_mode"] = mode
+    if hasattr(loop, "save_prefs"):
+        loop.save_prefs(book_mode=mode)
+    return {"status": "ok", **_build_dual_book_summary(loop)}
+
+
+@app.get("/api/trading/long-term/screener")
+async def get_long_term_screener(market: str = "", limit: int = 12, refresh: bool = False):
+    """Rank broad USA/IND market equities for Long-Term Growth + attach latest LLM thesis."""
+    loop = _get_autonomous_loop()
+    if not loop or not getattr(loop, "long_term_research", None):
+        raise HTTPException(status_code=503, detail="Long-term research engine not available")
+    mkt = (market or loop.config.get("market", "USA")).strip().upper()
+    now = time.time()
+    cached = _LONG_TERM_SCAN_CACHE.get(mkt)
+    if refresh or not cached or (now - cached.get("ts", 0)) > 900:
+        candidates = await asyncio.to_thread(loop.long_term_research.scan_market, mkt, None, max(1, min(limit, 25)))
+        _LONG_TERM_SCAN_CACHE[mkt] = {"ts": now, "candidates": candidates}
+    else:
+        candidates = cached.get("candidates", [])[:limit]
+
+    theses = loop.database.get_long_term_theses(market=mkt, limit=50) if loop.database else []
+    thesis_map: Dict[str, Dict[str, Any]] = {}
+    for th in theses:
+        s = str(th.get("symbol", "")).upper()
+        if s and s not in thesis_map:
+            thesis_map[s] = th
+
+    enriched = []
+    for row in candidates:
+        sym_u = str(row.get("symbol", "")).upper()
+        db_th = thesis_map.get(sym_u)
+        item = {**row, **db_th, "growth_score": row.get("growth_score", 0), "tech_score": row.get("tech_score", 0), "fundamental_score": row.get("fundamental_score", 0)} if db_th else dict(row)
+        enriched.append(item)
+
+    return {"market": mkt, "candidates": enriched, "theses": theses[:20]}
+
+
+@app.post("/api/trading/long-term/scan")
+async def scan_long_term_market(req: LongTermScanRequest):
+    """Run fresh market scan and Big-LLM investment thesis research on top candidates."""
+    loop = _get_autonomous_loop()
+    if not loop or not getattr(loop, "long_term_research", None):
+        raise HTTPException(status_code=503, detail="Long-term research engine not available")
+    mkt = (req.market or loop.config.get("market", "USA")).strip().upper()
+    top_k = max(1, min(int(req.top_k or 5), 10))
+    candidates = await asyncio.to_thread(loop.long_term_research.scan_market, mkt, None, 12)
+    _LONG_TERM_SCAN_CACHE[mkt] = {"ts": time.time(), "candidates": candidates}
+    theses = await asyncio.to_thread(loop.long_term_research.research_top_candidates, mkt, top_k, False)
+    return {"status": "ok", "market": mkt, "candidates": candidates, "theses": theses}
+
+
+@app.post("/api/trading/long-term/research/{symbol}")
+async def research_long_term_symbol(symbol: str, market: str = ""):
+    """Run deep Big-LLM fundamental + daily technical equity thesis on a specific symbol."""
+    loop = _get_autonomous_loop()
+    if not loop or not getattr(loop, "long_term_research", None):
+        raise HTTPException(status_code=503, detail="Long-term research engine not available")
+    sym = symbol.strip().upper()
+    mkt = (market or _infer_market_for_symbol(sym, loop.config.get("market", "USA"))).strip().upper()
+    thesis = await asyncio.to_thread(loop.long_term_research.research_symbol, sym, mkt)
+    return {"status": "ok", "market": mkt, "symbol": sym, "thesis": thesis}
+
+
+@app.get("/api/trading/long-term/theses")
+async def get_long_term_theses_endpoint(market: str = "", limit: int = 20):
+    """Return persisted Big-LLM investment theses."""
+    loop = _get_autonomous_loop()
+    if not loop or not loop.database:
+        return {"market": market.upper() if market else "", "theses": []}
+    mkt = market.strip().upper() if market else None
+    return {"market": mkt or "ALL", "theses": loop.database.get_long_term_theses(market=mkt, limit=limit)}
 
 @app.get("/api/trading/symbols")
 async def get_symbols():
@@ -3750,6 +4115,10 @@ class TradingChatRequest(BaseModel):
     query: Optional[str] = None
     message: Optional[str] = None
     symbol: Optional[str] = None
+    timeframe: Optional[str] = None
+    model: Optional[str] = None
+    provider: Optional[str] = None
+    history: Optional[List[Dict[str, str]]] = None
 
 
 class ManualOrderRequest(BaseModel):
@@ -3803,7 +4172,7 @@ async def trading_signals():
 
 @app.post("/api/trading/order")
 async def place_manual_order(req: ManualOrderRequest):
-    """Place a paper/broker manual order via Kubera Terminal."""
+    """Place a paper/broker manual order via Kubera Terminal and sync Position + Portfolio state."""
     loop = _get_autonomous_loop()
     if not loop or not loop.database:
         raise HTTPException(status_code=503, detail="Trading engine not initialized")
@@ -3813,7 +4182,8 @@ async def place_manual_order(req: ManualOrderRequest):
         raise HTTPException(status_code=400, detail="Side must be BUY or SELL")
     fill_price = float(req.price or 0.0)
     if fill_price <= 0:
-        bars = loop.data_feed.get_latest_bars(sym, "15m", limit=5) or []
+        intraday_tf = str(loop.config.get("intraday_timeframe", "5m"))
+        bars = loop.data_feed.get_latest_bars(sym, intraday_tf, limit=5) or loop.data_feed.get_latest_bars(sym, "15m", limit=5) or []
         if bars:
             fill_price = float(bars[-1]["close"])
     if fill_price <= 0:
@@ -3840,6 +4210,114 @@ async def place_manual_order(req: ManualOrderRequest):
             "created_at": now_ts,
             "updated_at": now_ts,
         })
+
+    # Reflect paper fill immediately in positions, trades_history, and cash balance
+    existing = next((p for p in (loop.database.get_positions() or []) if str(p.get("symbol", "")).upper() == sym), None)
+    book_type = "long_term" if str(loop.config.get("book_mode", "dual")).lower() == "long_term" else "intraday"
+    db_state = loop.database.get_portfolio_state() or {}
+    equity = float(db_state.get("equity") or loop.config.get("initial_capital", 10000.0))
+    cash = float(db_state.get("cash") or equity)
+
+    if side == "BUY":
+        if existing and str(existing.get("side", "LONG")).upper() == "SHORT":
+            old_qty = float(existing["quantity"])
+            entry = float(existing["avg_entry_price"])
+            close_q = min(old_qty, qty)
+            pnl = (entry - fill_price) * close_q
+            if close_q >= old_qty:
+                loop.database.remove_position(sym)
+            else:
+                loop.database.save_position({**existing, "quantity": old_qty - close_q, "current_price": fill_price})
+            loop.database.save_trade({
+                "trade_id": str(uuid.uuid4()), "instrument_id": inst_id, "symbol": sym,
+                "direction": "SHORT", "entry_price": entry, "exit_price": fill_price,
+                "quantity": close_q, "gross_pnl": round(pnl, 2), "net_pnl": round(pnl, 2),
+                "pnl_pct": round((entry - fill_price) / max(entry, 1e-6) * 100.0, 2),
+                "r_achieved": 0.0, "strategy_name": "manual_terminal", "book_type": existing.get("book_type", book_type),
+                "opened_at": float(existing.get("opened_at") or now_ts), "closed_at": now_ts,
+            })
+            cash += pnl + close_q * entry
+            rem = qty - close_q
+            if rem > 0:
+                loop.database.save_position({
+                    "symbol": sym, "side": "LONG", "quantity": rem, "avg_entry_price": fill_price,
+                    "current_price": fill_price, "unrealized_pnl": 0.0, "book_type": book_type,
+                    "strategy_name": "manual_terminal",
+                })
+                cash -= rem * fill_price
+        elif existing:
+            old_qty = float(existing["quantity"])
+            old_entry = float(existing["avg_entry_price"])
+            new_qty = old_qty + qty
+            new_avg = ((old_qty * old_entry) + (qty * fill_price)) / new_qty
+            loop.database.save_position({
+                **existing, "quantity": new_qty, "avg_entry_price": round(new_avg, 4),
+                "current_price": fill_price, "unrealized_pnl": round((fill_price - new_avg) * new_qty, 2),
+            })
+            cash -= qty * fill_price
+        else:
+            loop.database.save_position({
+                "symbol": sym, "side": "LONG", "quantity": qty, "avg_entry_price": fill_price,
+                "current_price": fill_price, "unrealized_pnl": 0.0, "book_type": book_type,
+                "strategy_name": "manual_terminal",
+            })
+            cash -= qty * fill_price
+    else:  # SELL
+        if existing and str(existing.get("side", "LONG")).upper() == "LONG":
+            old_qty = float(existing["quantity"])
+            entry = float(existing["avg_entry_price"])
+            close_q = min(old_qty, qty)
+            pnl = (fill_price - entry) * close_q
+            if close_q >= old_qty:
+                loop.database.remove_position(sym)
+            else:
+                loop.database.save_position({**existing, "quantity": old_qty - close_q, "current_price": fill_price})
+            loop.database.save_trade({
+                "trade_id": str(uuid.uuid4()), "instrument_id": inst_id, "symbol": sym,
+                "direction": "LONG", "entry_price": entry, "exit_price": fill_price,
+                "quantity": close_q, "gross_pnl": round(pnl, 2), "net_pnl": round(pnl, 2),
+                "pnl_pct": round((fill_price - entry) / max(entry, 1e-6) * 100.0, 2),
+                "r_achieved": 0.0, "strategy_name": "manual_terminal", "book_type": existing.get("book_type", book_type),
+                "opened_at": float(existing.get("opened_at") or now_ts), "closed_at": now_ts,
+            })
+            cash += close_q * fill_price
+            rem = qty - close_q
+            if rem > 0:
+                loop.database.save_position({
+                    "symbol": sym, "side": "SHORT", "quantity": rem, "avg_entry_price": fill_price,
+                    "current_price": fill_price, "unrealized_pnl": 0.0, "book_type": book_type,
+                    "strategy_name": "manual_terminal",
+                })
+                cash -= rem * fill_price
+        else:
+            old_qty = float(existing["quantity"]) if existing else 0.0
+            old_entry = float(existing["avg_entry_price"]) if existing else fill_price
+            new_qty = old_qty + qty
+            new_avg = ((old_qty * old_entry) + (qty * fill_price)) / new_qty if old_qty > 0 else fill_price
+            loop.database.save_position({
+                **(existing or {}), "symbol": sym, "side": "SHORT", "quantity": new_qty,
+                "avg_entry_price": round(new_avg, 4), "current_price": fill_price,
+                "unrealized_pnl": round((new_avg - fill_price) * new_qty, 2),
+                "book_type": (existing or {}).get("book_type", book_type),
+                "strategy_name": "manual_terminal",
+            })
+            cash -= qty * fill_price
+
+    all_pos = loop.database.get_positions() or []
+    pos_val = sum(abs(float(p["quantity"])) * float(p.get("current_price") or p["avg_entry_price"]) for p in all_pos)
+    new_equity = cash + pos_val
+    peak = max(float(db_state.get("peak_equity") or new_equity), new_equity)
+    loop.database.save_portfolio_state({
+        "equity": round(new_equity, 2),
+        "cash": round(cash, 2),
+        "total_exposure": round(pos_val, 2),
+        "peak_equity": round(peak, 2),
+        "drawdown_pct": round(max(0.0, (peak - new_equity) / peak), 4) if peak > 0 else 0.0,
+        "risk_mode": db_state.get("risk_mode", "NORMAL"),
+        "open_positions_count": len(all_pos),
+        "total_trades": len(loop.database.get_trade_history(limit=1000) or []),
+    })
+
     return {
         "status": "FILLED",
         "order_id": order_id,
@@ -3848,6 +4326,63 @@ async def place_manual_order(req: ManualOrderRequest):
         "quantity": qty,
         "price": round(fill_price, 4),
     }
+
+
+@app.post("/api/trading/positions/{symbol}/close")
+async def close_open_position(symbol: str):
+    """Close an active position immediately at current market price."""
+    loop = _get_autonomous_loop()
+    if not loop or not loop.database or not loop.order_manager:
+        raise HTTPException(status_code=503, detail="Trading engine not initialized")
+    sym = symbol.strip().upper()
+    pos = next((p for p in (loop.database.get_positions() or []) if str(p.get("symbol", "")).upper() == sym), None)
+    if not pos:
+        raise HTTPException(status_code=404, detail=f"No active position found for {sym}")
+    tf = str(loop.config.get("intraday_timeframe", "5m"))
+    bars = loop.data_feed.get_latest_bars(sym, tf, limit=5) or loop.data_feed.get_latest_bars(sym, "15m", limit=5) or []
+    exit_px = float(bars[-1]["close"]) if bars else float(pos.get("current_price") or pos.get("avg_entry_price") or 0.0)
+    res = loop.order_manager.apply_position_management_action(
+        pos,
+        {"action": "CLOSE_EOD", "exit_price": exit_px, "reason": "Manual close from terminal"},
+        regime=str(pos.get("book_type") or "intraday").upper(),
+    )
+    return res
+
+
+_CHAT_NON_TICKER_WORDS = {
+    "RUN", "TEST", "BACKTEST", "WALK", "FORWARD", "BENCHMARK", "CHECK", "ON", "FOR",
+    "WITH", "IN", "TO", "OF", "AT", "BY", "AND", "OR", "MY", "THE", "IS", "IT",
+    "VWAP", "PDH", "PDL", "PDC", "ORB", "ATR", "RSI", "MACD", "EMA", "SMA", "RVOL",
+    "CONFLUENCE", "GRADE", "SETUP", "SIGNAL", "CHART", "VISION", "MIN", "MAX", "ALL",
+    "1M", "5M", "15M", "30M", "1H", "1D", "A", "B", "C", "S", "USA", "IND", "INDIA",
+}
+
+
+def _extract_chat_backtest_target(
+    query: str,
+    default_symbol: str,
+    default_timeframe: str,
+    known_symbols: Optional[Sequence[str]] = None,
+) -> Tuple[str, str]:
+    import re as _re
+
+    q_up = str(query or "").upper()
+    q_low = q_up.lower()
+    known_set = {str(s).upper() for s in (known_symbols or ())}
+    candidates = [
+        _re.sub(r"\s+", " ", tok.strip())
+        for tok in _re.findall(r"\b(?:NIFTY\s*50|BANKNIFTY|[A-Z0-9]{2,8}(?:\.(?:NS|BO))?)\b", q_up)
+        if _re.sub(r"\s+", " ", tok.strip()) not in _CHAT_NON_TICKER_WORDS and not tok.strip().isdigit()
+    ]
+    bt_sym = next(
+        (c for c in candidates if c in known_set or c.endswith((".NS", ".BO")) or c in ("NIFTY 50", "BANKNIFTY")),
+        None,
+    )
+    if not bt_sym:
+        bt_sym = candidates[0] if candidates else default_symbol
+    m_tf = _re.search(r"\b(1m|5m|15m|30m|1h|1d)\b", q_low)
+    bt_tf = m_tf.group(1) if m_tf else default_timeframe
+    return bt_sym, bt_tf
 
 
 @app.post("/api/trading/chat")
@@ -3862,28 +4397,26 @@ async def trading_chat(request: TradingChatRequest):
         if loop and loop.database:
             port = loop.database.get_portfolio_state() or {}
             sym = (request.symbol or (loop.config.get("symbols") or ["AAPL"])[0]).upper()
-            bars = loop.data_feed.get_latest_bars(sym, "15m", limit=60) or []
+            tf = (request.timeframe or loop.config.get("intraday_timeframe", "5m") or "15m").strip().lower()
+            bars = await _fetch_bars_with_backfill(loop, sym, tf, limit=200, min_bars=20)
             last_px = float(bars[-1]["close"]) if bars else None
-            cv_info = {}
+            intraday_ctx = await _compute_intraday_payload(loop, sym, tf, bars=bars)
+            cv_info: Dict[str, Any] = {}
             if len(bars) >= 15:
                 try:
                     from agent.trading.chart_vision_bridge import evaluate_ohlcv_chart_vision
 
-                    cv_ohlcv = {
-                        "opens": [float(b["open"]) for b in bars],
-                        "highs": [float(b["high"]) for b in bars],
-                        "lows": [float(b["low"]) for b in bars],
-                        "closes": [float(b["close"]) for b in bars],
-                        "volumes": [float(b.get("volume", 0.0)) for b in bars],
-                    }
+                    cv_ohlcv = _bars_to_ohlcv(bars)
                     cv_res = await asyncio.to_thread(
                         evaluate_ohlcv_chart_vision,
                         cv_ohlcv,
                         symbol=sym,
-                        timeframe="15m",
+                        timeframe=tf,
                         timestamps=[int(b.get("timestamp", 0)) for b in bars],
+                        intraday_context=intraday_ctx,
                     )
                     if cv_res and cv_res.get("available"):
+                        conf_res = cv_res.get("confluence") or {}
                         cv_info = {
                             "chart_vision": cv_res.get("summary"),
                             "chart_vision_signal": cv_res.get("dominant_signal"),
@@ -3891,19 +4424,121 @@ async def trading_chat(request: TradingChatRequest):
                             "detected_patterns": cv_res.get("patterns") or [],
                             "support_levels": cv_res.get("support_prices") or [],
                             "resistance_levels": cv_res.get("resistance_prices") or [],
+                            "setup_grade": cv_res.get("setup_grade"),
+                            "confluence_action": conf_res.get("recommended_action"),
+                            "confluence_score": conf_res.get("confluence_score"),
+                            "rr_ratio": conf_res.get("rr_ratio"),
+                            "entry_price": conf_res.get("entry_price"),
+                            "stop_price": conf_res.get("stop_price"),
+                            "target_price": conf_res.get("target_price"),
                         }
                 except Exception:
                     pass
+
+            cal_snap = None
+            if getattr(loop, "calibration_engine", None):
+                try:
+                    cal_snap = loop.calibration_engine.get_summary(symbol=sym, timeframe=tf)
+                except Exception:
+                    cal_snap = None
+
+            journal_snap = None
+            try:
+                journal_snap = loop.database.get_trade_journal_summary(limit=200)
+                if getattr(loop, "learning_engine", None):
+                    journal_snap["insights"] = loop.learning_engine.get_insights()
+            except Exception:
+                journal_snap = None
+
+            bt_snap = None
+            q_low = user_query.lower()
+            if any(k in q_low for k in ("backtest", "walk-forward", "walk forward", "benchmark")):
+                try:
+                    from agent.trading.combined_backtester import evaluate_combined_pipeline
+
+                    bt_sym, bt_tf = _extract_chat_backtest_target(
+                        user_query,
+                        default_symbol=sym,
+                        default_timeframe=tf,
+                        known_symbols=loop.config.get("symbols") or [],
+                    )
+                    bt_mkt = _infer_market_for_symbol(bt_sym, loop.config.get("market", "USA"))
+                    bt_bars = await _fetch_bars_with_backfill(loop, bt_sym, bt_tf, limit=600, min_bars=120)
+                    if bt_bars and len(bt_bars) >= 90:
+                        bt_bench = "NIFTY 50" if bt_mkt == "IND" else "SPY"
+                        bt_idx = None if bt_sym == bt_bench else await _fetch_bars_with_backfill(loop, bt_bench, bt_tf, limit=600, min_bars=60)
+                        bt_snap = await asyncio.to_thread(
+                            evaluate_combined_pipeline,
+                            symbol=bt_sym,
+                            bars=bt_bars,
+                            timeframe=bt_tf,
+                            market=bt_mkt,
+                            index_bars=bt_idx,
+                            min_grade="A",
+                            ml_predictor=_get_shared_ml_predictor(),
+                        )
+                    else:
+                        bt_snap = {"status": "INSUFFICIENT_DATA", "symbol": bt_sym, "timeframe": bt_tf, "bars_evaluated": len(bt_bars or [])}
+                except Exception as bt_exc:
+                    bt_snap = {"status": "ERROR", "symbol": sym, "timeframe": tf, "error": str(bt_exc)}
+
+            ml_pred = None
+            try:
+                ml_pred = await _run_ml_prediction_with_context(loop, sym, tf, bars, intraday_ctx)
+            except Exception:
+                ml_pred = None
+
+            council_snap = None
+            try:
+                cached_ta = loop.database.get_ta_analysis_cache(sym)
+                if cached_ta:
+                    reports = cached_ta.get("analyst_reports") or {}
+                    council_snap = {
+                        "symbol": sym,
+                        "direction": cached_ta.get("direction", "HOLD"),
+                        "conviction": float(cached_ta.get("conviction", 0.5)),
+                        "rating": cached_ta.get("rating") or reports.get("rating"),
+                        "debate_summary": cached_ta.get("debate_summary", ""),
+                        "risk_assessment": cached_ta.get("risk_assessment", ""),
+                    }
+            except Exception:
+                council_snap = None
+
+            open_positions = []
+            try:
+                open_positions = loop.database.get_positions() or []
+            except Exception:
+                open_positions = []
+
             engine.chat.update_state(
                 risk={
                     "mode": port.get("risk_mode", "NORMAL"),
                     "drawdown_pct": float(port.get("drawdown_pct", 0)),
                     "equity": float(port.get("equity", loop.config.get("initial_capital", 10000))),
                     "cash": float(port.get("cash", loop.config.get("initial_capital", 10000))),
+                    "signals_allowed": not (getattr(loop, "kill_switch", None) and loop.kill_switch.is_active) and port.get("risk_mode", "NORMAL") != "HALTED",
                 },
-                structure={"active_symbol": sym, "latest_price": last_px, "bars_loaded": len(bars), **cv_info}
+                structure={
+                    "active_symbol": sym,
+                    "timeframe": tf,
+                    "latest_price": last_px,
+                    "bars_loaded": len(bars),
+                    **cv_info,
+                },
+                intraday=intraday_ctx,
+                calibration=cal_snap,
+                journal_summary=journal_snap,
+                backtest_result=bt_snap,
+                positions=open_positions,
+                council=council_snap,
+                ml_prediction=ml_pred,
             )
-        result = engine.chat.handle_query(user_query)
+        result = engine.chat.handle_query(
+            user_query,
+            history=request.history,
+            model_override=request.model,
+            provider_override=request.provider,
+        )
         return result
     except HTTPException:
         raise
@@ -3938,6 +4573,113 @@ async def trading_backtest(request: BacktestRequest):
         return result
     except Exception as e:
         return {"status": "ERROR", "error": str(e)}
+
+
+class PipelineBacktestRequest(BaseModel):
+    symbol: str = "AAPL"
+    timeframe: str = "15m"
+    limit: int = 1000
+    min_grade: str = "A"
+    initial_capital: float = 100000.0
+
+
+@app.post("/api/trading/backtest-pipeline")
+async def trading_backtest_pipeline(request: PipelineBacktestRequest):
+    """Run causal walk-forward backtest comparing baseline ML vs Full Combined A+ Pipeline."""
+    loop = _get_autonomous_loop()
+    if not loop:
+        raise HTTPException(status_code=503, detail="Trading engine not available")
+    try:
+        from agent.trading.combined_backtester import evaluate_combined_pipeline
+
+        sym_u = str(request.symbol or "AAPL").upper()
+        tf_l = str(request.timeframe or "15m").lower()
+        mkt = _infer_market_for_symbol(sym_u, loop.config.get("market", "USA"))
+        bar_limit = min(max(120, int(request.limit)), 2000)
+
+        bars = await _fetch_bars_with_backfill(loop, sym_u, tf_l, limit=bar_limit, min_bars=200)
+        if not bars or len(bars) < 90:
+            return {"status": "INSUFFICIENT_DATA", "symbol": sym_u, "timeframe": tf_l, "bars_evaluated": len(bars or [])}
+
+        bench_sym = "NIFTY 50" if mkt == "IND" else "SPY"
+        index_bars = None if sym_u == bench_sym else await _fetch_bars_with_backfill(loop, bench_sym, tf_l, limit=bar_limit, min_bars=60)
+        htf = "1h" if tf_l in ("1m", "5m", "15m") else ("1d" if tf_l in ("30m", "1h") else None)
+        htf_bars = await _fetch_bars_with_backfill(loop, sym_u, htf, limit=300, min_bars=30) if htf else None
+
+        ml_pred = _get_shared_ml_predictor()
+        result = await asyncio.to_thread(
+            evaluate_combined_pipeline,
+            symbol=sym_u,
+            bars=bars,
+            timeframe=tf_l,
+            market=mkt,
+            index_bars=index_bars,
+            htf_bars=htf_bars,
+            min_grade=str(request.min_grade or "A").upper(),
+            initial_capital=float(request.initial_capital),
+            ml_predictor=ml_pred,
+        )
+        if getattr(loop, "earnings_guard", None):
+            try:
+                result["earnings"] = await asyncio.to_thread(loop.earnings_guard.check, sym_u)
+            except Exception:
+                pass
+        return result
+    except Exception as e:
+        logger.warning(f"Pipeline backtest failed: {e}")
+        return {"status": "ERROR", "error": str(e)}
+
+
+class WatchlistBenchmarkRequest(BaseModel):
+    timeframe: str = "15m"
+    min_grade: str = "A"
+    limit: int = 600
+    symbols: Optional[List[str]] = None
+
+
+@app.post("/api/trading/benchmark-watchlist")
+async def trading_benchmark_watchlist(request: WatchlistBenchmarkRequest):
+    """Run causal walk-forward benchmark across top watchlist symbols."""
+    loop = _get_autonomous_loop()
+    if not loop:
+        raise HTTPException(status_code=503, detail="Trading engine not available")
+    try:
+        from agent.trading.combined_backtester import evaluate_watchlist_benchmark
+
+        tf_l = str(request.timeframe or "15m").lower()
+        mkt = str(loop.config.get("market", "USA")).upper()
+        bar_limit = min(max(120, int(request.limit)), 1500)
+        syms = [str(s).upper() for s in (request.symbols or loop.config.get("symbols") or ["AAPL", "MSFT", "NVDA"])][:6]
+        symbol_bars: Dict[str, List[Dict[str, Any]]] = {}
+        for s in syms:
+            b = await _fetch_bars_with_backfill(loop, s, tf_l, limit=bar_limit, min_bars=120)
+            if b and len(b) >= 90:
+                symbol_bars[s] = b
+
+        bench_sym = "NIFTY 50" if mkt == "IND" else "SPY"
+        idx_bars = await _fetch_bars_with_backfill(loop, bench_sym, tf_l, limit=bar_limit, min_bars=60)
+        ml_pred = _get_shared_ml_predictor()
+        return await asyncio.to_thread(
+            evaluate_watchlist_benchmark,
+            symbol_bars=symbol_bars,
+            timeframe=tf_l,
+            market=mkt,
+            index_bars=idx_bars,
+            min_grade=str(request.min_grade or "A").upper(),
+            ml_predictor=ml_pred,
+        )
+    except Exception as e:
+        logger.warning(f"Watchlist benchmark failed: {e}")
+        return {"status": "ERROR", "error": str(e)}
+
+
+@app.get("/api/trading/calibration")
+async def get_trading_calibration(symbol: Optional[str] = None, timeframe: Optional[str] = None):
+    """Get live Brier score calibration, empirical hit rate, and adaptive component weights."""
+    loop = _get_autonomous_loop()
+    if not loop or not getattr(loop, "calibration_engine", None):
+        return {"available": False, "status": "UNAVAILABLE"}
+    return loop.calibration_engine.get_summary(symbol=symbol, timeframe=timeframe)
 
 
 class MonteCarloRequest(BaseModel):
@@ -3976,11 +4718,20 @@ async def trading_audit(count: int = 50, event_type: Optional[str] = None):
 
 @app.post("/api/trading/risk/halt")
 async def trading_halt(reason: str = "Manual halt"):
-    """Emergency halt — blocks all signal generation."""
+    """Emergency halt — blocks all signal generation on both engine and autonomous loop."""
     try:
         engine = _get_trading_engine()
         engine.risk.force_halt(reason)
         engine.audit.log("FORCE_HALT", {"reason": reason})
+        loop = _get_autonomous_loop()
+        if loop:
+            if getattr(loop, "kill_switch", None):
+                loop.kill_switch.activate(reason)
+            if getattr(loop, "order_manager", None):
+                loop.order_manager.pause(reason)
+            if getattr(loop, "database", None):
+                state = loop.database.get_portfolio_state() or {}
+                loop.database.save_portfolio_state({**state, "risk_mode": "HALTED"})
         return {"mode": "HALTED", "reason": reason}
     except Exception as e:
         return {"status": "ERROR", "error": str(e)}
@@ -3993,6 +4744,15 @@ async def trading_reset():
         engine = _get_trading_engine()
         engine.risk.reset_to_normal()
         engine.audit.log("MANUAL_RESET", {})
+        loop = _get_autonomous_loop()
+        if loop:
+            if getattr(loop, "kill_switch", None) and loop.kill_switch.is_active:
+                loop.kill_switch.reset(manual_override=True)
+            if getattr(loop, "order_manager", None):
+                loop.order_manager.resume()
+            if getattr(loop, "database", None):
+                state = loop.database.get_portfolio_state() or {}
+                loop.database.save_portfolio_state({**state, "risk_mode": "NORMAL"})
         return {"mode": "NORMAL"}
     except Exception as e:
         return {"status": "ERROR", "error": str(e)}
@@ -4188,15 +4948,10 @@ async def remove_workflow_schedule(workflow_id: str):
 # ══════════════════════════════════════════════════════════════
 
 try:
-    from agent.trading.trading_api import router as trading_router, set_trading_loop
-    from agent.trading.autonomous_loop import AutonomousTradingLoop
+    from agent.trading.trading_api import router as trading_router
 
     app.include_router(trading_router)
-
-    # Initialize the trading loop (lazy — doesn't start until POST /api/trading/start)
-    _trading_loop_instance = AutonomousTradingLoop()
-    set_trading_loop(_trading_loop_instance)
-    logger.info("Trading API routes registered (/api/trading/*)")
+    logger.info("Trading API routes registered (/api/trading/*; loop warms up in background)")
 except Exception as e:
     logger.warning(f"Trading API routes not registered: {e}")
 

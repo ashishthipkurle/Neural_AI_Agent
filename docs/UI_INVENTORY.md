@@ -2,7 +2,7 @@
 
 Auto-generated from `frontend/desktop/src/renderer/src/components/`. Do not hand-edit.
 
-Total UI component/module files: **172** across **7** surface groups.
+Total UI component/module files: **177** across **7** surface groups.
 
 ## CodeEditor (81)
 
@@ -109,7 +109,7 @@ Total UI component/module files: **172** across **7** surface groups.
 - `ContentCreator/platformConfig.ts`
 - `ContentCreator/types.ts`
 
-## Dashboard (43)
+## Dashboard (47)
 
 - `Dashboard/AgentChatView.tsx`
 - `Dashboard/ComputerControlView.tsx`
@@ -125,6 +125,7 @@ Total UI component/module files: **172** across **7** surface groups.
 - `Dashboard/Trading/CandleChart.tsx`
 - `Dashboard/Trading/CandlestickChart.tsx`
 - `Dashboard/Trading/ChartPanel.tsx`
+- `Dashboard/Trading/CopilotResearchCard.tsx`
 - `Dashboard/Trading/DrawingRail.tsx`
 - `Dashboard/Trading/DrawingToolbar.tsx`
 - `Dashboard/Trading/EmptyState.tsx`
@@ -133,6 +134,7 @@ Total UI component/module files: **172** across **7** surface groups.
 - `Dashboard/Trading/IndicatorsPopover.tsx`
 - `Dashboard/Trading/IntelligencePanel.tsx`
 - `Dashboard/Trading/KpiCard.tsx`
+- `Dashboard/Trading/LongTermResearchPane.tsx`
 - `Dashboard/Trading/OrdersPane.tsx`
 - `Dashboard/Trading/PortfolioDashboard.tsx`
 - `Dashboard/Trading/PositionsPane.tsx`
@@ -146,7 +148,9 @@ Total UI component/module files: **172** across **7** surface groups.
 - `Dashboard/Trading/TerminalHeader.tsx`
 - `Dashboard/Trading/TradeHistory.tsx`
 - `Dashboard/Trading/TradeJournal.tsx`
+- `Dashboard/Trading/TradingAgentsCard.tsx`
 - `Dashboard/Trading/TradingChat.tsx`
+- `Dashboard/Trading/TradingModelPicker.tsx`
 - `Dashboard/Trading/WatchlistPane.tsx`
 - `Dashboard/Trading/drawingMath.ts`
 - `Dashboard/Trading/drawingStorage.ts`
@@ -155,12 +159,13 @@ Total UI component/module files: **172** across **7** surface groups.
 - `Dashboard/TradingTerminal.tsx`
 - `Dashboard/WorkflowBuilderView.tsx`
 
-## Root (13)
+## Root (14)
 
 - `AIGlobe.tsx`
 - `Composer.tsx`
 - `DebugOverlay.tsx`
 - `EdgeLights.tsx`
+- `ErrorBoundary.tsx`
 - `HeroGreeting.tsx`
 - `ReplyCard.tsx`
 - `Sidebar.tsx`

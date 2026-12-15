@@ -122,6 +122,7 @@ def test_kaggle_notebooks_embedded_sources_in_sync():
     for nb_name in (
         "Chart_Pattern_ResNet_EfficientNet_Colab_Kaggle.ipynb",
         "Chart_Pattern_YOLOv8_Colab_Kaggle.ipynb",
+        "Kubera_Signal_Ensemble_Colab_Kaggle.ipynb",
     ):
         nb = json.loads((TRAIN_DIR / nb_name).read_text(encoding="utf-8"))
         cell3 = "".join(nb["cells"][3]["source"])
@@ -130,3 +131,104 @@ def test_kaggle_notebooks_embedded_sources_in_sync():
         for rel_path, embedded_content in files_map.items():
             disk_content = (BACKEND_DIR / rel_path).read_text(encoding="utf-8")
             assert embedded_content == disk_content, f"{nb_name} out of sync with {rel_path}"
+
+
+def test_kubera_signal_ensemble_training_and_onnx_export(tmp_path: Path):
+    import numpy as np
+    import pandas as pd
+    from agent.trading.ml_predictor import MLPredictor
+    from agent.trading.training.train_kubera_signal_ensemble import train_signal_ensemble
+
+    rng = np.random.default_rng(17)
+    idx_5m = pd.date_range("2026-01-05 09:30", periods=250, freq="5min", tz="UTC")
+    idx_1h = pd.date_range("2025-12-01 09:00", periods=140, freq="1h", tz="UTC")
+
+    def _df(idx, base: float):
+        rets = rng.normal(0.0004, 0.004, len(idx))
+        closes = base * np.cumprod(1.0 + rets)
+        opens = np.concatenate([[base], closes[:-1]])
+        highs = np.maximum(opens, closes) * 1.0025
+        lows = np.minimum(opens, closes) * 0.9975
+        vols = rng.uniform(50_000, 180_000, len(idx))
+        return pd.DataFrame({"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": vols}, index=idx)
+
+    series_map = {
+        ("AAPL", "5m", "test"): _df(idx_5m, 185.0),
+        ("SPY", "5m", "test"): _df(idx_5m, 510.0),
+        ("AAPL", "1h", "test"): _df(idx_1h, 180.0),
+    }
+
+    meta = train_signal_ensemble(
+        output_dir=tmp_path,
+        series_map=series_map,
+        epochs=2,
+        batch_size=32,
+        hidden_dim=32,
+        min_coverage=0.02,
+        target_precision=0.65,
+    )
+    assert (tmp_path / "kubera_signal_ensemble.onnx").exists()
+    assert (tmp_path / "kubera_signal_meta.json").exists()
+    assert meta["onnx_verified"] is True
+    assert meta["trainer_version"] == 3
+    assert meta["recommended_threshold"] >= 0.54
+    assert meta["feature_dim"] == 24
+    assert meta["seq_len"] == 24
+    assert meta["train_samples"] > 0 and meta["val_samples"] > 0 and meta["test_samples"] > 0
+    assert 0.0 <= meta["test_accuracy"] <= 1.0
+
+    # Verify live inference through MLPredictor loads exported ONNX cleanly
+    df_aapl = series_map[("AAPL", "5m", "test")]
+    df_spy = series_map[("SPY", "5m", "test")]
+    spy_bars = [
+        {"time": int(ts.timestamp()), "close": float(c)}
+        for ts, c in zip(df_spy.index, df_spy["Close"].to_numpy())
+    ]
+    ts_arr = [int(t.timestamp()) for t in df_aapl.index]
+    predictor = MLPredictor(model_dir=str(tmp_path), min_onnx_precision=0.0)
+    pred = predictor.predict(
+        df_aapl["Close"].tolist(),
+        df_aapl["High"].tolist(),
+        df_aapl["Low"].tolist(),
+        df_aapl["Volume"].tolist(),
+        df_aapl["Open"].tolist(),
+        symbol="AAPL",
+        timeframe="5m",
+        timestamps=ts_arr,
+        market="USA",
+        index_bars=spy_bars,
+    )
+    assert pred is not None
+    assert pred["engine"] == "kubera_signal_onnx"
+    assert pred["action"] in ("BUY", "SELL", "HOLD")
+    probs_sum = sum(pred["raw_probabilities"].values())
+    assert 0.98 <= probs_sum <= 1.02
+
+    # Safety floor rejects under-calibrated (<0.52) ONNX metadata cleanly
+    guarded = MLPredictor(model_dir=str(tmp_path), min_onnx_precision=0.999)
+    assert guarded.get_status()["onnx_loaded"] is False
+
+
+def test_stage2_meta_feature_builder_and_scorer():
+    import numpy as np
+    from agent.trading.feature_engine import META_FEATURE_DIM, build_meta_feature_matrix, score_meta_filter
+
+    raw_last = np.zeros((2, 24), dtype=np.float32)
+    raw_last[0, 2] = 0.8   # positive ema200 alignment
+    raw_last[0, 23] = 0.7  # positive index/htf alignment
+    raw_last[0, 11] = 0.9  # strong volume spike
+    raw_last[1, 2] = 0.8   # SELL signal opposing trend
+    probs = np.array([[0.10, 0.25, 0.65], [0.65, 0.25, 0.10]], dtype=np.float32)
+    mags = np.array([1.5, 1.5], dtype=np.float32)
+
+    mmat = build_meta_feature_matrix(raw_last, probs, mags)
+    assert mmat.shape == (2, META_FEATURE_DIM)
+    assert mmat[0, 5] > 0 and mmat[1, 5] < 0  # trend_agree reflects predicted side
+    cfg = {
+        "mean": [0.0] * META_FEATURE_DIM,
+        "std": [1.0] * META_FEATURE_DIM,
+        "coef": [1.5] + [0.0] * (META_FEATURE_DIM - 1),
+        "intercept": -0.3,
+    }
+    p = score_meta_filter(mmat[0], cfg)
+    assert 0.5 < p < 1.0

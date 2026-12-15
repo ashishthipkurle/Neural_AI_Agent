@@ -668,7 +668,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }, [showContextMenu, workspaceRoot])
 
     useEffect(() => {
-        timelineEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+        timelineEndRef.current?.scrollIntoView({ behavior: 'auto' })
     }, [timeline])
 
     const addImageFiles = (files: FileList | File[]) => {

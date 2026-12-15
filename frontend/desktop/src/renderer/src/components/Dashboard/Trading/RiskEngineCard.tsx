@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Shield, ShieldAlert, ShieldX } from 'lucide-react';
+import { Shield } from 'lucide-react';
 import { useRiskState } from './hooks/useTradingHooks';
+import { useTradingStore } from '../../../store/tradingStore';
 
 export default function RiskEngineCard() {
   const risk = useRiskState();
+  const haltRisk = useTradingStore((s) => s.haltRisk);
+  const resetRisk = useTradingStore((s) => s.resetRisk);
   const [animated, setAnimated] = useState(false);
 
   useEffect(() => {
@@ -44,22 +47,35 @@ export default function RiskEngineCard() {
           </h3>
         </div>
 
-        {risk.isNormal ? (
-          <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-emerald-50 text-[#0f9d74] border border-emerald-200">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#0f9d74]" />
-            Normal
-          </span>
-        ) : risk.isCaution ? (
-          <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-50 text-[#d97706] border border-amber-200">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#d97706]" />
-            Caution
-          </span>
-        ) : (
-          <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-rose-50 text-[#e5484d] border border-rose-200">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#e5484d]" />
-            Halted
-          </span>
-        )}
+        <div className="flex items-center gap-1.5">
+          {risk.isNormal ? (
+            <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-emerald-50 text-[#0f9d74] border border-emerald-200">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#0f9d74]" />
+              Normal
+            </span>
+          ) : risk.isCaution ? (
+            <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-50 text-[#d97706] border border-amber-200">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#d97706]" />
+              Caution
+            </span>
+          ) : (
+            <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-rose-50 text-[#e5484d] border border-rose-200">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#e5484d]" />
+              Halted
+            </span>
+          )}
+          <button
+            onClick={() => void (risk.isHalted ? resetRisk() : haltRisk())}
+            title={risk.isHalted ? 'Resume risk gate back to NORMAL' : 'Trigger emergency trading halt'}
+            className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold border transition-colors ${
+              risk.isHalted
+                ? 'bg-sky-50 text-[#0369a1] border-sky-200 hover:bg-sky-100'
+                : 'bg-white/80 text-[#6d6b80] border-[rgba(22,21,40,0.12)] hover:text-[#e5484d] hover:border-rose-200'
+            }`}
+          >
+            {risk.isHalted ? 'Reset' : 'Halt'}
+          </button>
+        </div>
       </div>
 
       {/* Middle: Semicircle Gauge + R Multiplier Tile */}

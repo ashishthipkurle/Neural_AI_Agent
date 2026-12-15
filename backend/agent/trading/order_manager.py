@@ -169,13 +169,15 @@ class OrderManager:
         # ── Gate 7.5: ML Prediction Alignment (runs BEFORE Confidence Gate) ──
         if self.ml_predictor and not signal.get("ml_evaluated"):
             try:
-                ohlcv = self.data_feed.get_ohlcv_arrays(symbol, "15m", limit=200) if self.data_feed else None
+                ohlcv = self.data_feed.get_ohlcv_arrays(symbol, "15m", limit=1500) if self.data_feed else None
                 if ohlcv and len(ohlcv.get("closes", [])) >= 100:
                     prediction = self.ml_predictor.predict(
                         ohlcv["closes"], ohlcv["highs"], ohlcv["lows"],
-                        ohlcv.get("volumes", []), ohlcv.get("opens", ohlcv["closes"])
+                        ohlcv.get("volumes", []), ohlcv.get("opens", ohlcv["closes"]),
+                        symbol=symbol,
+                        timeframe="15m",
                     )
-                    if prediction and prediction.get("direction"):
+                    if prediction and prediction.get("direction") and not prediction.get("abstained"):
                         signal["ml_evaluated"] = True
                         expected_dir = "UP" if direction == "LONG" else "DOWN"
                         if prediction["direction"] != expected_dir:
@@ -335,6 +337,12 @@ class OrderManager:
                 "quantity": quantity,
                 "avg_entry_price": entry_price,
                 "current_price": entry_price,
+                "book_type": signal.get("book_type", "intraday"),
+                "stop_price": stop_price,
+                "target_price": target_price,
+                "initial_stop": stop_price,
+                "partial_taken": 0,
+                "strategy_name": strategy_name,
             })
 
             # Archive signal
@@ -388,9 +396,108 @@ class OrderManager:
             "entry_price": entry_price,
             "stop_price": stop_price,
             "target_price": target_price,
+            "book_type": signal.get("book_type", "intraday"),
             "strategy": strategy_name,
             "gates_passed": 16,
         }
+
+    def apply_position_management_action(
+        self,
+        position: Dict[str, Any],
+        action_plan: Dict[str, Any],
+        regime: str = "",
+    ) -> Dict[str, Any]:
+        """Execute active trade management decisions (breakeven, trail, partial exit, EOD/stop/target close)."""
+        action = str(action_plan.get("action") or "HOLD").upper()
+        if action == "HOLD" or not self.database:
+            return {"status": "HOLD"}
+
+        symbol = str(position["symbol"])
+        side = str(position.get("side", "LONG")).upper()
+        qty = float(position.get("quantity", 0.0))
+        entry = float(position.get("avg_entry_price", 0.0))
+        book_type = str(position.get("book_type", "intraday"))
+        strategy_name = str(position.get("strategy_name", ""))
+        initial_stop = float(position.get("initial_stop", 0.0)) or float(position.get("stop_price", 0.0))
+
+        if action in ("MOVE_BREAKEVEN", "TRAIL_STOP"):
+            new_stop = float(action_plan["new_stop"])
+            self.database.save_position({**position, "stop_price": new_stop})
+            return {"status": "UPDATED_STOP", "symbol": symbol, "stop_price": new_stop}
+
+        if action == "PARTIAL_PROFIT_AND_BREAKEVEN":
+            close_qty = max(1, int(qty * float(action_plan.get("close_fraction", 0.5))))
+            if close_qty >= qty:
+                close_qty = max(1, int(qty // 2))
+            rem_qty = qty - close_qty
+            exit_px = float(action_plan.get("exit_price") or position.get("current_price") or entry)
+            new_stop = float(action_plan["new_stop"])
+            if self.broker and self.broker.is_connected and close_qty > 0:
+                exit_side = "sell" if side == "LONG" else "buy"
+                self.broker.place_market_order(symbol=symbol, qty=close_qty, side=exit_side)
+            gross_pnl = ((exit_px - entry) if side == "LONG" else (entry - exit_px)) * close_qty
+            self.database.save_position({
+                **position,
+                "quantity": rem_qty,
+                "current_price": exit_px,
+                "stop_price": new_stop,
+                "partial_taken": 1,
+                "realized_pnl": float(position.get("realized_pnl", 0.0)) + gross_pnl,
+            })
+            return {
+                "status": "PARTIAL_CLOSED",
+                "symbol": symbol,
+                "closed_qty": close_qty,
+                "remaining_qty": rem_qty,
+                "stop_price": new_stop,
+                "realized_pnl": round(gross_pnl, 2),
+            }
+
+        if action in ("CLOSE_EOD", "CLOSE_STOP", "CLOSE_TARGET"):
+            exit_px = float(action_plan.get("exit_price") or position.get("current_price") or entry)
+            if self.broker and self.broker.is_connected:
+                self.broker.close_position(symbol)
+            is_long = side == "LONG"
+            gross_pnl = ((exit_px - entry) if is_long else (entry - exit_px)) * qty
+            risk = abs(entry - initial_stop) if initial_stop > 0 else max(entry * 0.005, 1e-6)
+            r_mult = ((exit_px - entry) if is_long else (entry - exit_px)) / max(risk, 1e-6)
+            inst_id = int(position.get("instrument_id") or self.database.get_or_create_instrument(symbol))
+            self.database.save_trade({
+                "trade_id": str(uuid.uuid4()),
+                "instrument_id": inst_id,
+                "symbol": symbol,
+                "direction": side,
+                "entry_price": entry,
+                "exit_price": exit_px,
+                "quantity": qty,
+                "gross_pnl": round(gross_pnl, 2),
+                "pnl_pct": round(((exit_px - entry) / max(entry, 1e-6)) * (100.0 if is_long else -100.0), 3),
+                "commission_total": 0.0,
+                "net_pnl": round(gross_pnl, 2),
+                "net_pnl_pct": round(((exit_px - entry) / max(entry, 1e-6)) * (100.0 if is_long else -100.0), 3),
+                "r_achieved": round(r_mult, 2),
+                "regime": regime,
+                "strategy_name": strategy_name,
+                "signal_id": action,
+                "book_type": book_type,
+                "opened_at": float(position.get("opened_at") or time.time()),
+                "closed_at": time.time(),
+            })
+            self.database.remove_position(symbol)
+            if self.strategy_engine:
+                self.strategy_engine.clear_active_position(symbol)
+            if self.exposure_engine:
+                self.exposure_engine.remove_position(symbol)
+            return {
+                "status": "CLOSED",
+                "reason": action,
+                "symbol": symbol,
+                "exit_price": exit_px,
+                "net_pnl": round(gross_pnl, 2),
+                "r_achieved": round(r_mult, 2),
+            }
+
+        return {"status": "HOLD"}
 
     # ══════════════════════════════════════════════════════════════
     # POSITION SYNC & RECONCILIATION

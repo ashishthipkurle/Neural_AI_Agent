@@ -315,53 +315,76 @@ export function useChatSessionAndModelController({
               ];
     });
 
+    const projectPagesRef = useRef<CodeProjectPage[]>(projectPages);
+    projectPagesRef.current = projectPages;
+    const initialActivePageRef = useRef<CodeProjectPage | undefined>(initialActivePage);
+    initialActivePageRef.current = initialActivePage;
+    const rootPathRef = useRef<string | null>(rootPath);
+    rootPathRef.current = rootPath;
+    const activeProjectPageIdRef = useRef<string>(activeProjectPageId);
+    activeProjectPageIdRef.current = activeProjectPageId;
+    const activeSessionIdRef = useRef<string>(activeSessionId);
+    activeSessionIdRef.current = activeSessionId;
+    const timelineRef = useRef<TimelineEntry[]>(timeline);
+    timelineRef.current = timeline;
+
     useEffect(() => {
         if (!activeSessionId) return;
-        const currentPage = projectPages.find((p) => p.id === activeProjectPageId) || initialActivePage;
-        const currentPath = rootPath !== null ? rootPath : currentPage?.path;
+        const pagesSnapshot = projectPagesRef.current;
+        const initPage = initialActivePageRef.current;
+        const currentPage = pagesSnapshot.find((p) => p.id === activeProjectPageId) || initPage;
+        const currentPath = rootPathRef.current !== null ? rootPathRef.current : currentPage?.path;
         const currentName = currentPage?.name;
-        const currentPageId = activeProjectPageId || initialActivePage?.id;
+        const currentPageId = activeProjectPageId || initPage?.id;
+
+        const computeNextTitle = (currentTitle: string): string => {
+            if (currentTitle.startsWith('Chat ') || currentTitle === 'New Chat') {
+                const firstUser = timeline.find((t) => t.role === 'user');
+                if (firstUser?.content) {
+                    const base = firstUser.content.slice(0, 24).trim();
+                    return firstUser.content.length > 24 ? `${base}...` : base;
+                }
+            }
+            return currentTitle;
+        };
 
         setChatSessions((prev) => {
-            const next = prev.map((s) => {
-                if (s.id === activeSessionId) {
-                    let title = s.title;
-                    if (s.title.startsWith('Chat ') || s.title === 'New Chat') {
-                        const firstUser = timeline.find((t) => t.role === 'user');
-                        if (firstUser?.content) {
-                            title = firstUser.content.slice(0, 24).trim();
-                            if (firstUser.content.length > 24) title += '...';
-                        }
-                    }
-                    return {
-                        ...s,
-                        title,
-                        updatedAt: Date.now(),
-                        timeline,
-                    };
-                }
-                return s;
-            });
+            const target = prev.find((s) => s.id === activeSessionId);
+            if (!target) return prev;
+            const nextTitle = computeNextTitle(target.title);
+            if (target.timeline === timeline && target.title === nextTitle) {
+                return prev;
+            }
+            const next = prev.map((s) =>
+                s.id === activeSessionId
+                    ? { ...s, title: nextTitle, updatedAt: Date.now(), timeline }
+                    : s
+            );
             chatSessionsRef.current = next;
             return next;
         });
 
         if (currentPageId) {
-            setProjectPages((prev) =>
-                prev.map((p) => {
-                    if (p.id === currentPageId) {
-                        const updatedSessions = (p.chatSessions || [createDefaultSession('Chat 1')]).map((s) =>
-                            s.id === activeSessionId ? { ...s, timeline, updatedAt: Date.now() } : s
-                        );
-                        return {
-                            ...p,
-                            chatSessions: updatedSessions,
-                            activeSessionId,
-                        };
-                    }
-                    return p;
-                })
-            );
+            setProjectPages((prev) => {
+                const targetPage = prev.find((p) => p.id === currentPageId);
+                if (!targetPage) return prev;
+                const existingSessions = targetPage.chatSessions || [createDefaultSession('Chat 1')];
+                const matchingSession = existingSessions.find((s) => s.id === activeSessionId);
+                const pageUpToDate =
+                    targetPage.activeSessionId === activeSessionId &&
+                    matchingSession?.timeline === timeline;
+                if (pageUpToDate) {
+                    return prev;
+                }
+                const updatedSessions = existingSessions.map((s) =>
+                    s.id === activeSessionId ? { ...s, timeline, updatedAt: Date.now() } : s
+                );
+                return prev.map((p) =>
+                    p.id === currentPageId
+                        ? { ...p, chatSessions: updatedSessions, activeSessionId }
+                        : p
+                );
+            });
         }
 
         const persistTimer = window.setTimeout(() => {
@@ -370,20 +393,23 @@ export function useChatSessionAndModelController({
             }
         }, 450);
         return () => window.clearTimeout(persistTimer);
-    }, [timeline, activeSessionId, activeProjectPageId, rootPath, projectPages, initialActivePage, setProjectPages]);
+    }, [timeline, activeSessionId, activeProjectPageId, setProjectPages]);
 
     useEffect(() => {
         const handleBeforeUnload = () => {
-            if (activeProjectPageId) {
-                const currentSessions = chatSessions.map((s) =>
-                    s.id === activeSessionId ? { ...s, timeline, updatedAt: Date.now() } : s
+            const pageId = activeProjectPageIdRef.current;
+            const sessId = activeSessionIdRef.current;
+            const curTimeline = timelineRef.current;
+            if (pageId) {
+                const currentSessions = chatSessionsRef.current.map((s) =>
+                    s.id === sessId ? { ...s, timeline: curTimeline, updatedAt: Date.now() } : s
                 );
-                const activePageObj = projectPages.find((p) => p.id === activeProjectPageId);
+                const activePageObj = projectPagesRef.current.find((p) => p.id === pageId);
                 saveProjectChatSessions(
-                    activeProjectPageId,
+                    pageId,
                     currentSessions,
-                    activeSessionId,
-                    rootPath !== null ? rootPath : activePageObj?.path,
+                    sessId,
+                    rootPathRef.current !== null ? rootPathRef.current : activePageObj?.path,
                     activePageObj?.name
                 );
             }
@@ -394,7 +420,7 @@ export function useChatSessionAndModelController({
             window.removeEventListener('beforeunload', handleBeforeUnload);
             handleBeforeUnload();
         };
-    }, [activeProjectPageId, chatSessions, activeSessionId, timeline, rootPath, projectPages]);
+    }, []);
 
     const handleNewChat = useCallback(() => {
         const newSession = createDefaultSession(`Chat ${chatSessions.length + 1}`, selectedLlmModel);

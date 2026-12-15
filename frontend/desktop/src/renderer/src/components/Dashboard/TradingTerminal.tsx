@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence, Variants } from 'framer-motion';
+import { ChevronDown, ChevronUp, Wallet } from 'lucide-react';
 import { useTradingStore } from '../../store/tradingStore';
 
 // Redesigned Components
@@ -12,14 +13,12 @@ import RightPanelTabs, { RightTabId } from './Trading/RightPanelTabs';
 import WatchlistPane from './Trading/WatchlistPane';
 import PositionsPane from './Trading/PositionsPane';
 import OrdersPane from './Trading/OrdersPane';
-import RiskEngineCard from './Trading/RiskEngineCard';
-import SystemHealthCard from './Trading/SystemHealthCard';
 import TradeHistory from './Trading/TradeHistory';
 import EquityCurveChart from './Trading/EquityCurveChart';
 import StrategyHeatmap from './Trading/StrategyHeatmap';
 import TradeJournal from './Trading/TradeJournal';
 import IntelligencePanel from './Trading/IntelligencePanel';
-import TradingChat from './Trading/TradingChat';
+import CopilotResearchCard from './Trading/CopilotResearchCard';
 
 // Drawing Types and Storage
 import { Drawing, DrawingTool } from './Trading/drawingTypes';
@@ -36,12 +35,13 @@ interface TradingTerminalProps {
 }
 
 export default function TradingTerminal({ onClose, isSidebarCollapsed = false, isActive = true }: TradingTerminalProps) {
-  const [activeTab, setActiveTab] = useState<RightTabId>('SYSTEM');
+  const [activeTab, setActiveTab] = useState<RightTabId>('INTELLIGENCE');
   const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
   const [isMagnet, setIsMagnet] = useState(false);
   const [isLocked, setIsLocked] = useState(false);
   const [isHidden, setIsHidden] = useState(false);
   const [chartLayout, setChartLayout] = useState<'split' | 'stacked'>('split');
+  const [showSidebarKpis, setShowSidebarKpis] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Drawings state per chart panel (ML and BB)
@@ -62,6 +62,8 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
     activeSignals,
     selectedSymbol,
     selectedTimeframe,
+    market,
+    portfolio,
     tradeHistory,
     tradeStats,
     loading,
@@ -84,12 +86,10 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
     return () => window.cancelAnimationFrame(raf);
   }, [isActive]);
 
-  // Connect WebSocket on mount
+  // Connect WebSocket on mount (fetchAll already loads candles, indicators, watchlist & intelligence)
   useEffect(() => {
     connectWebSocket();
-    fetchAll();
-    fetchCandles();
-    fetchIndicators();
+    void fetchAll();
     return () => {
       disconnectWebSocket();
     };
@@ -284,7 +284,7 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
         variants={containerVariants}
         initial="hidden"
         animate="visible"
-        className="flex-1 flex flex-col gap-3 p-4 overflow-y-auto overflow-x-hidden min-h-0"
+        className="flex-1 flex flex-col gap-2.5 p-3 overflow-y-auto overflow-x-hidden min-h-0"
       >
         {/* Error Alert Banner if any */}
         {error && (
@@ -297,12 +297,7 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
           </motion.div>
         )}
 
-        {/* 2. KPI Row (6 Glass Cards) */}
-        <motion.div variants={itemVariants}>
-          <KpiCardRow />
-        </motion.div>
-
-        {/* 3. AI Prediction Strip */}
+        {/* 2. AI Prediction Strip (Charts gain full vertical height after moving KPIs to right panel) */}
         <motion.div variants={itemVariants}>
           <AiPredictionStrip />
         </motion.div>
@@ -310,7 +305,7 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
         {/* 4. Main Grid: Drawing Rail (44px) | Chart Panels | Right Panel (340px) */}
         <motion.div
           variants={itemVariants}
-          className="flex-1 flex flex-col lg:flex-row gap-3 min-h-[460px] max-lg:min-h-0"
+          className="flex-1 flex flex-col lg:flex-row gap-3 lg:min-h-0 lg:overflow-hidden max-lg:min-h-0"
         >
           {/* Drawing Tools Rail (44px) */}
           <DrawingRail
@@ -326,38 +321,17 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
             onShowToast={showToast}
           />
 
-          {/* Center Chart Panels */}
-          <div className="flex-1 flex flex-col md:flex-row gap-3 min-w-0 min-h-[380px]">
-            {/* Chart 1: Kubera Vision (Drishti-Net + Rekha-Scan) */}
-            <ChartPanel
-              panelId="ML"
-              title="Kubera Vision"
-              badge={`Drishti + Rekha · ${selectedTimeframe}`}
-              mode="ML"
-              candles={candles}
-              indicators={indicators}
-              signals={activeSignals.filter((s) => s.asset === selectedSymbol)}
-              activeTool={activeTool}
-              setActiveTool={setActiveTool}
-              isMagnet={isMagnet}
-              isLocked={isLocked}
-              isHidden={isHidden}
-              drawings={panelDrawings.ML || []}
-              onAddDrawing={(d) => handleAddDrawing('ML', d)}
-              onUpdateDrawing={(d) => handleUpdateDrawing('ML', d)}
-              onDeleteDrawing={(id) => handleDeleteDrawing('ML', id)}
-              onUndo={() => handleUndo('ML')}
-              onShowToast={showToast}
-              priceStats={priceStats}
-            />
-
-            {/* Chart 2: Bollinger Bands (Visible in 'split' mode or stacked) */}
-            {chartLayout === 'split' && (
+          {/* Center Grid: Left = Full Kubera Vision | Right-Center = Top Half Bollinger + Bottom Half Terminal Panel */}
+          <div className="flex-1 flex flex-col md:flex-row gap-3 min-w-0 min-h-[460px] lg:min-h-0 lg:h-full">
+            {/* Left Chart Column: Kubera Vision (Full Height) */}
+            <div className="flex-1 flex flex-col min-w-0 min-h-[320px] lg:min-h-0 lg:h-full">
               <ChartPanel
-                panelId="BB"
-                title="Bollinger bands"
-                badge="20 · 2σ"
-                mode="BB"
+                panelId="ML"
+                title="Kubera Vision"
+                badge={`Drishti + Rekha · ${selectedTimeframe}`}
+                mode="ML"
+                isActive={isActive}
+                seriesKey={`${selectedSymbol}|${selectedTimeframe}`}
                 candles={candles}
                 indicators={indicators}
                 signals={activeSignals.filter((s) => s.asset === selectedSymbol)}
@@ -366,65 +340,118 @@ export default function TradingTerminal({ onClose, isSidebarCollapsed = false, i
                 isMagnet={isMagnet}
                 isLocked={isLocked}
                 isHidden={isHidden}
-                drawings={panelDrawings.BB || []}
-                onAddDrawing={(d) => handleAddDrawing('BB', d)}
-                onUpdateDrawing={(d) => handleUpdateDrawing('BB', d)}
-                onDeleteDrawing={(id) => handleDeleteDrawing('BB', id)}
-                onUndo={() => handleUndo('BB')}
+                drawings={panelDrawings.ML || []}
+                onAddDrawing={(d) => handleAddDrawing('ML', d)}
+                onUpdateDrawing={(d) => handleUpdateDrawing('ML', d)}
+                onDeleteDrawing={(id) => handleDeleteDrawing('ML', id)}
+                onUndo={() => handleUndo('ML')}
                 onShowToast={showToast}
                 priceStats={priceStats}
               />
-            )}
+            </div>
+
+            {/* Right-Center Column: Top Half Bollinger Chart + Bottom Half Account/Tabs Inspector */}
+            <div className="flex-1 flex flex-col gap-3 min-w-0 min-h-[460px] lg:min-h-0 lg:h-full">
+              {chartLayout === 'split' && (
+                <div className="flex-1 flex flex-col min-h-[210px] lg:min-h-0">
+                  <ChartPanel
+                    panelId="BB"
+                    title="Bollinger bands"
+                    badge="20 · 2σ"
+                    mode="BB"
+                    isActive={isActive}
+                    seriesKey={`${selectedSymbol}|${selectedTimeframe}`}
+                    candles={candles}
+                    indicators={indicators}
+                    signals={activeSignals.filter((s) => s.asset === selectedSymbol)}
+                    activeTool={activeTool}
+                    setActiveTool={setActiveTool}
+                    isMagnet={isMagnet}
+                    isLocked={isLocked}
+                    isHidden={isHidden}
+                    drawings={panelDrawings.BB || []}
+                    onAddDrawing={(d) => handleAddDrawing('BB', d)}
+                    onUpdateDrawing={(d) => handleUpdateDrawing('BB', d)}
+                    onDeleteDrawing={(id) => handleDeleteDrawing('BB', id)}
+                    onUndo={() => handleUndo('BB')}
+                    onShowToast={showToast}
+                    priceStats={priceStats}
+                  />
+                </div>
+              )}
+
+              {/* Bottom-Half Inspector Drawer (Account KPIs + Single-Row Tabs + Active Pane) */}
+              <div className="flex-1 min-h-[220px] lg:min-h-0 glass-surface p-2.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass flex flex-col gap-2 overflow-hidden">
+                <div className="shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowSidebarKpis((v) => !v)}
+                    className="w-full flex items-center justify-between px-2 py-0.5 rounded-lg hover:bg-white/60 transition-colors text-[11px] font-sans text-[#6d6b80] mb-1"
+                    title={showSidebarKpis ? 'Collapse account cards' : 'Expand account cards'}
+                  >
+                    <span className="flex items-center gap-1.5 font-medium text-[#16151f]">
+                      <Wallet size={12} className="text-[#0369a1]" />
+                      Account summary
+                    </span>
+                    <span className="flex items-center gap-1.5 font-mono text-[10px] text-[#6d6b80]">
+                      {!showSidebarKpis && portfolio && (
+                        <span>
+                          {market === 'IND' ? '₹' : '$'}
+                          {(portfolio.total_equity ?? 0).toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                          {' · '}
+                          {(portfolio.total_pnl ?? 0) >= 0 ? '+' : '-'}
+                          {market === 'IND' ? '₹' : '$'}
+                          {Math.abs(portfolio.total_pnl ?? 0).toFixed(0)}
+                        </span>
+                      )}
+                      {showSidebarKpis ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    </span>
+                  </button>
+                  {showSidebarKpis && <KpiCardRow variant="sidebar" />}
+                </div>
+
+                <RightPanelTabs activeTab={activeTab} onSelectTab={setActiveTab} />
+
+                <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto overscroll-contain custom-scrollbar pr-1">
+                  <AnimatePresence mode="wait">
+                    <motion.div
+                      key={activeTab}
+                      initial={{ opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -4 }}
+                      transition={{ duration: 0.2 }}
+                      className="w-full flex flex-col gap-3 shrink-0"
+                    >
+                      {activeTab === 'WATCHLIST' && <WatchlistPane />}
+
+                      {activeTab === 'POSITIONS' && <PositionsPane />}
+
+                      {activeTab === 'ORDERS' && <OrdersPane />}
+
+                      {activeTab === 'HISTORY' && (
+                        <TradeHistory trades={tradeHistory} stats={tradeStats} />
+                      )}
+
+                      {activeTab === 'PERFORMANCE' && (
+                        <div className="flex flex-col gap-3">
+                          <EquityCurveChart className="h-[220px]" />
+                          <StrategyHeatmap />
+                        </div>
+                      )}
+
+                      {activeTab === 'JOURNAL' && <TradeJournal />}
+
+                      {activeTab === 'INTELLIGENCE' && <IntelligencePanel />}
+                    </motion.div>
+                  </AnimatePresence>
+                </div>
+              </div>
+            </div>
           </div>
 
-          {/* Right Panel (340px) */}
-          <aside className="w-full lg:w-[340px] shrink-0 glass-surface p-3.5 rounded-[18px] border border-[rgba(22,21,40,0.08)] shadow-glass flex flex-col gap-3 min-h-[420px] max-h-[640px] overflow-hidden">
-            {/* Tabs Header */}
-            <RightPanelTabs activeTab={activeTab} onSelectTab={setActiveTab} />
-
-            {/* Tab Pane Content */}
-            <div className="flex-1 overflow-y-auto custom-scrollbar pr-1 flex flex-col gap-3">
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={activeTab}
-                  initial={{ opacity: 0, y: 4 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -4 }}
-                  transition={{ duration: 0.2 }}
-                  className="w-full h-full flex flex-col gap-3"
-                >
-                  {activeTab === 'SYSTEM' && (
-                    <>
-                      <RiskEngineCard />
-                      <SystemHealthCard />
-                    </>
-                  )}
-
-                  {activeTab === 'WATCHLIST' && <WatchlistPane />}
-
-                  {activeTab === 'POSITIONS' && <PositionsPane />}
-
-                  {activeTab === 'ORDERS' && <OrdersPane />}
-
-                  {activeTab === 'HISTORY' && (
-                    <TradeHistory trades={tradeHistory} stats={tradeStats} />
-                  )}
-
-                  {activeTab === 'PERFORMANCE' && (
-                    <div className="flex flex-col gap-3">
-                      <EquityCurveChart className="h-[220px]" />
-                      <StrategyHeatmap />
-                    </div>
-                  )}
-
-                  {activeTab === 'JOURNAL' && <TradeJournal />}
-
-                  {activeTab === 'INTELLIGENCE' && <IntelligencePanel />}
-
-                  {activeTab === 'CHAT' && <TradingChat />}
-                </motion.div>
-              </AnimatePresence>
-            </div>
+          {/* Right Edge Section (368-384px): Full-Height Copilot & Research Card */}
+          <aside className="w-full lg:w-[368px] xl:w-[384px] lg:h-full lg:min-h-0 shrink-0 flex flex-col min-h-[420px] overflow-hidden">
+            <CopilotResearchCard />
           </aside>
         </motion.div>
       </motion.div>

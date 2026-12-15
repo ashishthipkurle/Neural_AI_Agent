@@ -2,6 +2,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { ChevronDown, ChevronRight, Filter, BookOpen } from 'lucide-react';
 import EmptyState from './EmptyState';
 import { getBackendBaseUrl } from '../../../lib/backendUrl';
+import { useTradingStore } from '../../../store/tradingStore';
 
 // ── Types ────────────────────────────────────────────────────
 interface JournalEntry {
@@ -32,6 +33,8 @@ interface Filters {
 
 // ── Component ────────────────────────────────────────────────
 export default function TradeJournal() {
+  const market = useTradingStore((s) => s.market);
+  const currency = market === 'IND' ? '₹' : '$';
   const [trades, setTrades] = useState<JournalEntry[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [filters, setFilters] = useState<Filters>({ symbol: '', strategy: '', result: 'ALL' });
@@ -40,8 +43,11 @@ export default function TradeJournal() {
   const [sortAsc, setSortAsc] = useState(false);
 
   const fetchTrades = useCallback(async () => {
+    if (document.hidden) return;
     try {
-      const res = await fetch(`${getBackendBaseUrl()}/api/trading/trades?limit=200`);
+      const res = await fetch(`${getBackendBaseUrl()}/api/trading/trades?limit=200`, {
+        signal: AbortSignal.timeout(4500),
+      });
       if (res.ok) {
         const json = await res.json();
         setTrades(json.trades || []);
@@ -217,14 +223,14 @@ export default function TradeJournal() {
                     </span>
                   </td>
                   <td className="py-1.5 px-2 text-[#6d6b80]">{trade.strategy_name}</td>
-                  <td className="py-1.5 px-2 text-right text-[#6d6b80]">${trade.entry_price?.toFixed(2)}</td>
-                  <td className="py-1.5 px-2 text-right text-[#6d6b80]">${trade.exit_price?.toFixed(2)}</td>
+                  <td className="py-1.5 px-2 text-right text-[#6d6b80]">{currency}{trade.entry_price?.toFixed(2)}</td>
+                  <td className="py-1.5 px-2 text-right text-[#6d6b80]">{currency}{trade.exit_price?.toFixed(2)}</td>
                   <td
                     className={`py-1.5 px-2 text-right font-bold tabular-nums ${
                       trade.net_pnl > 0 ? 'text-[#0f9d74]' : 'text-[#e5484d]'
                     }`}
                   >
-                    {trade.net_pnl > 0 ? '+' : ''}${trade.net_pnl?.toFixed(2)}
+                    {trade.net_pnl > 0 ? '+' : '-'}{currency}{Math.abs(trade.net_pnl || 0).toFixed(2)}
                   </td>
                 </tr>
 

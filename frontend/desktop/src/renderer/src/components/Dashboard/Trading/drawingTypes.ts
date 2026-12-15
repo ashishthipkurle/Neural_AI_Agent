@@ -32,7 +32,11 @@ export interface IndicatorsConfig {
   ema50: boolean;
   bollinger: boolean;
   vwap: boolean;
+  pdhPdl: boolean;
+  orbLevels: boolean;
+  rekhaSr: boolean;
   aiLevels: boolean;
+  candlePatterns: boolean;
   aiSignals: boolean;
   forecast: boolean;
 }
@@ -43,7 +47,11 @@ export const DEFAULT_ML_INDICATORS: IndicatorsConfig = {
   ema50: true,
   bollinger: false,
   vwap: false,
+  pdhPdl: true,
+  orbLevels: true,
+  rekhaSr: true,
   aiLevels: true,
+  candlePatterns: true,
   aiSignals: true,
   forecast: true,
 };
@@ -54,8 +62,12 @@ export const DEFAULT_BB_INDICATORS: IndicatorsConfig = {
   ema50: false,
   bollinger: true,
   vwap: false,
-  aiLevels: true,
-  aiSignals: true,
+  pdhPdl: false,
+  orbLevels: false,
+  rekhaSr: false,
+  aiLevels: false,
+  candlePatterns: false,
+  aiSignals: false,
   forecast: false,
 };
 

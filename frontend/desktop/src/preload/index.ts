@@ -304,9 +304,15 @@ const systemAPI = {
         ipcRenderer.invoke('system:setUpdateChannel', channel),
     checkForUpdates: (params?: { feedUrl?: string; entries?: any[] }) =>
         ipcRenderer.invoke('system:checkForUpdates', params),
+    isPackaged: Boolean(ipcRenderer.sendSync('system:isPackagedSync')),
     consumePendingDeepLink: () => ipcRenderer.invoke('system:consumePendingDeepLink'),
     getRuntimePorts: (): Promise<{ terminalWsPort: number; backendHttpPort: number; updatedAt: number }> =>
         ipcRenderer.invoke('system:getRuntimePorts'),
+    onRuntimePortsChanged: (cb: (ports: { terminalWsPort: number; backendHttpPort: number; updatedAt: number }) => void): (() => void) => {
+        const handler = (_: any, ports: { terminalWsPort: number; backendHttpPort: number; updatedAt: number }) => cb(ports)
+        ipcRenderer.on('system:runtimePortsChanged', handler)
+        return () => ipcRenderer.removeListener('system:runtimePortsChanged', handler)
+    },
     loadWorkbenchState: (): Promise<{ projectPages?: any[]; activeProjectPageId?: string; chatsByKey?: Record<string, any>; updatedAt?: number }> =>
         ipcRenderer.invoke('system:loadWorkbenchState'),
     saveWorkbenchState: (patch: { projectPages?: any[]; activeProjectPageId?: string; chatsByKey?: Record<string, any> }): Promise<{ ok: boolean; error?: string }> =>

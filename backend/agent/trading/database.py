@@ -281,10 +281,74 @@ class TradingDatabase:
             );
             CREATE INDEX IF NOT EXISTS idx_llm_spend_date
                 ON llm_spend (date);
+
+            -- Long-Term Equity Screener & LLM Research Theses
+            CREATE TABLE IF NOT EXISTS long_term_theses (
+                symbol TEXT PRIMARY KEY,
+                market TEXT DEFAULT 'USA',
+                growth_score REAL DEFAULT 0.0,
+                tech_score REAL DEFAULT 0.0,
+                fundamental_score REAL DEFAULT 0.0,
+                conviction REAL DEFAULT 0.0,
+                stance TEXT DEFAULT 'HOLD',
+                horizon_months INTEGER DEFAULT 12,
+                ideal_buy_zone TEXT DEFAULT '',
+                invalidation_price REAL DEFAULT 0.0,
+                bull_case TEXT DEFAULT '',
+                bear_case TEXT DEFAULT '',
+                fundamentals_json TEXT DEFAULT '{}',
+                thesis_json TEXT DEFAULT '{}',
+                updated_at REAL NOT NULL
+            );
+
+            -- Live Forecast Calibration & Brier-Score Outcome Log (Orallexa-inspired)
+            CREATE TABLE IF NOT EXISTS forecast_calibration (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                bar_time INTEGER NOT NULL,
+                predicted_action TEXT NOT NULL,
+                lean_side TEXT NOT NULL,
+                p_buy REAL DEFAULT 0.33,
+                p_hold REAL DEFAULT 0.34,
+                p_sell REAL DEFAULT 0.33,
+                confluence_score REAL DEFAULT 0.5,
+                vision_score REAL DEFAULT 0.5,
+                ta_score REAL DEFAULT 0.5,
+                ml_score REAL DEFAULT 0.5,
+                entry_price REAL NOT NULL,
+                stop_price REAL DEFAULT 0.0,
+                target_price REAL DEFAULT 0.0,
+                lookforward INTEGER DEFAULT 10,
+                graded INTEGER DEFAULT 0,
+                outcome_win INTEGER,
+                outcome_source TEXT DEFAULT '',
+                graded_at REAL,
+                created_at REAL DEFAULT (strftime('%s', 'now')),
+                UNIQUE(symbol, timeframe, bar_time)
+            );
+            CREATE INDEX IF NOT EXISTS idx_forecast_cal_sym_tf
+                ON forecast_calibration (symbol, timeframe, graded, bar_time DESC);
         """)
+
+        self._ensure_column("positions", "book_type", "TEXT DEFAULT 'intraday'")
+        self._ensure_column("positions", "stop_price", "REAL DEFAULT 0.0")
+        self._ensure_column("positions", "target_price", "REAL DEFAULT 0.0")
+        self._ensure_column("positions", "initial_stop", "REAL DEFAULT 0.0")
+        self._ensure_column("positions", "partial_taken", "INTEGER DEFAULT 0")
+        self._ensure_column("positions", "strategy_name", "TEXT DEFAULT ''")
+        self._ensure_column("trades_history", "book_type", "TEXT DEFAULT 'intraday'")
 
         self.conn.commit()
         self.logger.debug("All tables created/verified.")
+
+    def _ensure_column(self, table: str, column: str, ddl: str) -> None:
+        """Add missing columns idempotently on existing SQLite databases."""
+        cursor = self.conn.cursor()
+        cursor.execute(f"PRAGMA table_info({table})")
+        existing = {row["name"] for row in cursor.fetchall()}
+        if column not in existing:
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     # ══════════════════════════════════════════════════════════════
     # INSTRUMENTS
@@ -465,25 +529,36 @@ class TradingDatabase:
     # ══════════════════════════════════════════════════════════════
 
     def save_position(self, position: Dict[str, Any]) -> None:
-        """Upsert a position by symbol."""
+        """Upsert a position by symbol while preserving metadata defaults if omitted."""
         now = time.time()
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM positions WHERE symbol = ?", (position["symbol"],))
+        existing_row = cursor.fetchone()
+        prev = dict(existing_row) if existing_row else {}
         self.conn.execute(
             """INSERT OR REPLACE INTO positions
                (instrument_id, symbol, side, quantity, avg_entry_price,
                 current_price, unrealized_pnl, realized_pnl, sector,
-                opened_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                book_type, stop_price, target_price, initial_stop,
+                partial_taken, strategy_name, opened_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                position.get("instrument_id", 0),
+                position.get("instrument_id", prev.get("instrument_id", 0)),
                 position["symbol"],
-                position.get("side", "LONG"),
-                position.get("quantity", 0.0),
-                position.get("avg_entry_price", 0.0),
-                position.get("current_price", 0.0),
-                position.get("unrealized_pnl", 0.0),
-                position.get("realized_pnl", 0.0),
-                position.get("sector", ""),
-                position.get("opened_at", now),
+                position.get("side", prev.get("side", "LONG")),
+                position.get("quantity", prev.get("quantity", 0.0)),
+                position.get("avg_entry_price", prev.get("avg_entry_price", 0.0)),
+                position.get("current_price", prev.get("current_price", 0.0)),
+                position.get("unrealized_pnl", prev.get("unrealized_pnl", 0.0)),
+                position.get("realized_pnl", prev.get("realized_pnl", 0.0)),
+                position.get("sector", prev.get("sector", "")),
+                position.get("book_type", prev.get("book_type", "intraday")),
+                position.get("stop_price", prev.get("stop_price", 0.0)),
+                position.get("target_price", prev.get("target_price", 0.0)),
+                position.get("initial_stop", prev.get("initial_stop", 0.0)),
+                int(bool(position.get("partial_taken", prev.get("partial_taken", 0)))),
+                position.get("strategy_name", prev.get("strategy_name", "")),
+                position.get("opened_at", prev.get("opened_at", now)),
                 now,
             ),
         )
@@ -515,8 +590,8 @@ class TradingDatabase:
             """INSERT OR REPLACE INTO trades_history
                (trade_id, instrument_id, symbol, direction, entry_price, exit_price,
                 quantity, gross_pnl, pnl_pct, commission_total, net_pnl, net_pnl_pct,
-                r_achieved, regime, strategy_name, signal_id, opened_at, closed_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                r_achieved, regime, strategy_name, signal_id, book_type, opened_at, closed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 trade["trade_id"],
                 trade.get("instrument_id", 0),
@@ -534,6 +609,7 @@ class TradingDatabase:
                 trade.get("regime", ""),
                 trade.get("strategy_name", ""),
                 trade.get("signal_id", ""),
+                trade.get("book_type", "intraday"),
                 trade["opened_at"],
                 trade["closed_at"],
             ),
@@ -870,11 +946,46 @@ class TradingDatabase:
         row = cursor.fetchone()
         if row:
             result = dict(row)
-            # Parse JSON fields
             try:
-                result["analyst_reports"] = _json.loads(result.get("analyst_reports", "{}"))
+                reports = _json.loads(result.get("analyst_reports", "{}"))
             except Exception:
-                result["analyst_reports"] = {}
+                reports = {}
+            result["analyst_reports"] = reports if isinstance(reports, dict) else {}
+            if "risk_assessment" not in result and isinstance(result["analyst_reports"], dict):
+                result["risk_assessment"] = result["analyst_reports"].get("_risk_assessment", "")
+            return result
+        return None
+
+    def get_ta_analysis_cache(self, symbol: str, analysis_date: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Get latest non-fallback TradingAgents/Analyze debate entry for `symbol`."""
+        import json as _json
+        sym_u = str(symbol or "").strip().upper()
+        if analysis_date:
+            return self.get_ta_cache(sym_u, analysis_date)
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT * FROM ta_analysis_cache WHERE symbol = ? ORDER BY analysis_date DESC, created_at DESC LIMIT 5",
+            (sym_u,),
+        )
+        rows = cursor.fetchall()
+        for row in rows:
+            result = dict(row)
+            try:
+                reports = _json.loads(result.get("analyst_reports", "{}"))
+            except Exception:
+                reports = {}
+            reports = reports if isinstance(reports, dict) else {}
+            if reports.get("_is_fallback"):
+                continue
+            has_analysts = any(
+                isinstance(reports.get(k), str) and reports.get(k).strip()
+                for k in ("technical", "news", "sentiment", "fundamentals")
+            )
+            if not has_analysts and "exceeded" in str(result.get("debate_summary", "")).lower():
+                continue
+            result["analyst_reports"] = reports
+            result["risk_assessment"] = reports.get("_risk_assessment", "")
+            result["cached_at"] = result.get("analysis_date")
             return result
         return None
 
@@ -907,3 +1018,249 @@ class TradingDatabase:
             (date_str,),
         )
         return cursor.fetchone()["total"]
+
+    # ══════════════════════════════════════════════════════════════
+    # LONG-TERM THESES & DUAL-BOOK SUMMARIES
+    # ══════════════════════════════════════════════════════════════
+
+    def save_long_term_thesis(self, thesis: Dict[str, Any]) -> None:
+        """Upsert a long-term stock screener score + deep LLM research thesis."""
+        import json as _json
+        self.conn.execute(
+            """INSERT OR REPLACE INTO long_term_theses
+               (symbol, market, growth_score, tech_score, fundamental_score,
+                conviction, stance, horizon_months, ideal_buy_zone,
+                invalidation_price, bull_case, bear_case,
+                fundamentals_json, thesis_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                str(thesis["symbol"]).upper(),
+                str(thesis.get("market", "USA")).upper(),
+                float(thesis.get("growth_score", 0.0)),
+                float(thesis.get("tech_score", 0.0)),
+                float(thesis.get("fundamental_score", 0.0)),
+                float(thesis.get("conviction", 0.0)),
+                str(thesis.get("stance", "HOLD")).upper(),
+                int(thesis.get("horizon_months", 12)),
+                str(thesis.get("ideal_buy_zone", "")),
+                float(thesis.get("invalidation_price", 0.0)),
+                str(thesis.get("bull_case", "")),
+                str(thesis.get("bear_case", "")),
+                _json.dumps(thesis.get("fundamentals", {})),
+                _json.dumps(thesis.get("thesis", {})),
+                float(thesis.get("updated_at", time.time())),
+            ),
+        )
+        self.conn.commit()
+
+    def _hydrate_thesis_row(self, row: Any) -> Dict[str, Any]:
+        import json as _json
+        item = dict(row)
+        for jcol, out_key in (("fundamentals_json", "fundamentals"), ("thesis_json", "thesis")):
+            try:
+                item[out_key] = _json.loads(item.get(jcol) or "{}")
+            except Exception:
+                item[out_key] = {}
+        return item
+
+    def get_long_term_theses(self, market: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        """List stored long-term screener + research theses ordered by growth/conviction."""
+        cursor = self.conn.cursor()
+        if market:
+            cursor.execute(
+                """SELECT * FROM long_term_theses
+                   WHERE market = ?
+                   ORDER BY MAX(conviction, growth_score) DESC, updated_at DESC
+                   LIMIT ?""",
+                (market.upper(), limit),
+            )
+        else:
+            cursor.execute(
+                """SELECT * FROM long_term_theses
+                   ORDER BY MAX(conviction, growth_score) DESC, updated_at DESC
+                   LIMIT ?""",
+                (limit,),
+            )
+        return [self._hydrate_thesis_row(r) for r in cursor.fetchall()]
+
+    def get_long_term_thesis(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Fetch the latest stored long-term thesis for one symbol."""
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM long_term_theses WHERE symbol = ?", (symbol.upper(),))
+        row = cursor.fetchone()
+        return self._hydrate_thesis_row(row) if row else None
+
+    def get_book_positions(self, book_type: str) -> List[Dict[str, Any]]:
+        """Get open positions filtered by portfolio book ('intraday' or 'long_term')."""
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "SELECT * FROM positions WHERE quantity > 0 AND COALESCE(book_type, 'intraday') = ? ORDER BY opened_at",
+            (book_type,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+    # ══════════════════════════════════════════════════════════════
+    # FORECAST CALIBRATION & TRADE JOURNAL DIAGNOSTICS
+    # ══════════════════════════════════════════════════════════════
+
+    def record_forecast_observation(self, obs: Dict[str, Any]) -> None:
+        """Persist a causal live forecast snapshot (idempotent per symbol, timeframe, bar_time)."""
+        self.conn.execute(
+            """INSERT OR IGNORE INTO forecast_calibration
+               (symbol, timeframe, bar_time, predicted_action, lean_side,
+                p_buy, p_hold, p_sell, confluence_score, vision_score,
+                ta_score, ml_score, entry_price, stop_price, target_price, lookforward)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                str(obs["symbol"]).upper(),
+                str(obs.get("timeframe", "15m")).lower(),
+                int(obs["bar_time"]),
+                str(obs.get("predicted_action", "HOLD")).upper(),
+                str(obs.get("lean_side", "BUY")).upper(),
+                float(obs.get("p_buy", 0.33)),
+                float(obs.get("p_hold", 0.34)),
+                float(obs.get("p_sell", 0.33)),
+                float(obs.get("confluence_score", 0.5)),
+                float(obs.get("vision_score", 0.5)),
+                float(obs.get("ta_score", 0.5)),
+                float(obs.get("ml_score", 0.5)),
+                float(obs["entry_price"]),
+                float(obs.get("stop_price", 0.0)),
+                float(obs.get("target_price", 0.0)),
+                int(obs.get("lookforward", 10)),
+            ),
+        )
+        self.conn.commit()
+
+    def get_pending_forecasts(self, symbol: str, timeframe: str, limit: int = 100) -> List[Dict[str, Any]]:
+        """Fetch ungraded forecast observations ordered oldest-first."""
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """SELECT * FROM forecast_calibration
+               WHERE symbol = ? AND timeframe = ? AND graded = 0
+               ORDER BY bar_time ASC LIMIT ?""",
+            (str(symbol).upper(), str(timeframe).lower(), limit),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+    def mark_forecast_graded(self, obs_id: int, outcome_win: int, outcome_source: str) -> None:
+        """Record actual out-of-sample outcome (`1=win`, `0=loss`) for a past forecast."""
+        self.conn.execute(
+            """UPDATE forecast_calibration
+               SET graded = 1, outcome_win = ?, outcome_source = ?, graded_at = ?
+               WHERE id = ?""",
+            (int(outcome_win), str(outcome_source), time.time(), int(obs_id)),
+        )
+        self.conn.commit()
+
+    def get_graded_forecasts(
+        self, symbol: Optional[str] = None, timeframe: Optional[str] = None, limit: int = 250
+    ) -> List[Dict[str, Any]]:
+        """Fetch recently graded forecasts for rolling Brier-score calculation."""
+        query = "SELECT * FROM forecast_calibration WHERE graded = 1"
+        params: List[Any] = []
+        if symbol:
+            query += " AND symbol = ?"
+            params.append(str(symbol).upper())
+        if timeframe:
+            query += " AND timeframe = ?"
+            params.append(str(timeframe).lower())
+        query += " ORDER BY bar_time DESC LIMIT ?"
+        params.append(limit)
+        cursor = self.conn.cursor()
+        cursor.execute(query, params)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def count_forecasts(self, symbol: Optional[str] = None, timeframe: Optional[str] = None) -> Dict[str, int]:
+        """Count total, graded, and pending forecast observations."""
+        query = "SELECT COUNT(*) as total, COALESCE(SUM(graded), 0) as graded FROM forecast_calibration WHERE 1=1"
+        params: List[Any] = []
+        if symbol:
+            query += " AND symbol = ?"
+            params.append(str(symbol).upper())
+        if timeframe:
+            query += " AND timeframe = ?"
+            params.append(str(timeframe).lower())
+        row = self.conn.cursor().execute(query, params).fetchone()
+        total = int(row["total"] or 0) if row else 0
+        graded = int(row["graded"] or 0) if row else 0
+        return {"total": total, "graded": graded, "pending": max(0, total - graded)}
+
+    def get_trade_journal_summary(self, limit: int = 200) -> Dict[str, Any]:
+        """Aggregate closed trades & lessons for Shadow-Strategy / Trade-Journal diagnostics."""
+        trades = self.get_trade_history(limit=limit)
+        if not trades:
+            return {
+                "total_trades": 0,
+                "wins": 0,
+                "losses": 0,
+                "win_rate": 0.0,
+                "net_pnl": 0.0,
+                "best_strategy": None,
+                "worst_strategy": None,
+                "by_strategy": [],
+                "by_symbol": [],
+                "recent_trades": [],
+            }
+
+        strat_buckets: Dict[str, Dict[str, Any]] = {}
+        sym_buckets: Dict[str, Dict[str, Any]] = {}
+        wins = 0
+        net_pnl = 0.0
+
+        for t in trades:
+            pnl = float(t.get("net_pnl") or 0.0)
+            net_pnl += pnl
+            is_win = pnl > 0
+            if is_win:
+                wins += 1
+            strat = str(t.get("strategy_name") or "manual_or_unspecified")
+            sym = str(t.get("symbol") or "UNKNOWN").upper()
+
+            sb = strat_buckets.setdefault(strat, {"strategy": strat, "trades": 0, "wins": 0, "net_pnl": 0.0})
+            sb["trades"] += 1
+            sb["wins"] += 1 if is_win else 0
+            sb["net_pnl"] += pnl
+
+            yb = sym_buckets.setdefault(sym, {"symbol": sym, "trades": 0, "wins": 0, "net_pnl": 0.0})
+            yb["trades"] += 1
+            yb["wins"] += 1 if is_win else 0
+            yb["net_pnl"] += pnl
+
+        by_strategy = sorted(
+            (
+                {
+                    **v,
+                    "win_rate": round(v["wins"] / max(1, v["trades"]), 3),
+                    "net_pnl": round(v["net_pnl"], 2),
+                }
+                for v in strat_buckets.values()
+            ),
+            key=lambda x: x["net_pnl"],
+            reverse=True,
+        )
+        by_symbol = sorted(
+            (
+                {
+                    **v,
+                    "win_rate": round(v["wins"] / max(1, v["trades"]), 3),
+                    "net_pnl": round(v["net_pnl"], 2),
+                }
+                for v in sym_buckets.values()
+            ),
+            key=lambda x: x["net_pnl"],
+            reverse=True,
+        )
+        total = len(trades)
+        return {
+            "total_trades": total,
+            "wins": wins,
+            "losses": total - wins,
+            "win_rate": round(wins / max(1, total), 3),
+            "net_pnl": round(net_pnl, 2),
+            "best_strategy": by_strategy[0] if by_strategy else None,
+            "worst_strategy": by_strategy[-1] if by_strategy else None,
+            "by_strategy": by_strategy[:6],
+            "by_symbol": by_symbol[:6],
+            "recent_trades": trades[:5],
+        }

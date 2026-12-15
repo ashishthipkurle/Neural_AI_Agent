@@ -80,6 +80,15 @@ export async function initDynamicBackendPort(): Promise<number> {
     initPromise = (async () => {
         try {
             const electronAPI = typeof window !== 'undefined' ? (window as any).electronAPI : undefined;
+            electronAPI?.system?.onRuntimePortsChanged?.((ports: { backendHttpPort?: number }) => {
+                const updated = normalizeValidPort(ports?.backendHttpPort);
+                if (updated !== null) {
+                    setBackendHttpPort(updated);
+                }
+                if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('sutra:backend-connected'));
+                }
+            });
             const ports = await electronAPI?.system?.getRuntimePorts?.();
             const valid = normalizeValidPort(ports?.backendHttpPort);
             if (valid !== null) {

@@ -230,14 +230,15 @@ export function ExtensionsPanel({
                 } else if (api?.extensions?.list) {
                     // Fallback to local list filtering if search endpoint unavailable
                     const all = await api.extensions.list(rootPath || undefined);
+                    const safeAll = Array.isArray(all) ? all : [];
                     const qLower = query.toLowerCase();
                     setExtensions(
-                        all.filter(
+                        safeAll.filter(
                             (e) =>
-                                e.name.toLowerCase().includes(qLower) ||
-                                e.displayName.toLowerCase().includes(qLower) ||
-                                e.publisher.toLowerCase().includes(qLower) ||
-                                e.description.toLowerCase().includes(qLower)
+                                (e.name || '').toLowerCase().includes(qLower) ||
+                                (e.displayName || '').toLowerCase().includes(qLower) ||
+                                (e.publisher || '').toLowerCase().includes(qLower) ||
+                                (e.description || '').toLowerCase().includes(qLower)
                         )
                     );
                 }

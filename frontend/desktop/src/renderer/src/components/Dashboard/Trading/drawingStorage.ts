@@ -2,7 +2,7 @@ import { Drawing, IndicatorsConfig, DEFAULT_ML_INDICATORS, DEFAULT_BB_INDICATORS
 import { safeSet } from '../../../lib/safeStorage';
 
 const DRAWINGS_STORAGE_KEY = 'neural_chart_drawings_v1';
-const INDICATORS_STORAGE_KEY = 'neural_chart_indicators_v1';
+const INDICATORS_STORAGE_KEY = 'neural_chart_indicators_v2';
 
 interface DrawingsStorageV1 {
   version: 1;
@@ -152,7 +152,7 @@ export function loadIndicatorsConfig(panelId: string): IndicatorsConfig {
   const defaultConf = panelId === 'BB' ? DEFAULT_BB_INDICATORS : DEFAULT_ML_INDICATORS;
 
   if (indicatorsCache && indicatorsCache[panelId]) {
-    return { ...indicatorsCache[panelId] };
+    return { ...defaultConf, ...indicatorsCache[panelId] };
   }
 
   try {

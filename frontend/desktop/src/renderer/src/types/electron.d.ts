@@ -1149,6 +1149,7 @@ export interface ElectronAPI {
         }>
         setUpdateChannel?: (channel: 'stable' | 'beta' | 'nightly') => Promise<{ ok: boolean; channel: string }>
         checkForUpdates?: (params?: { feedUrl?: string; entries?: any[] }) => Promise<any>
+        isPackaged?: boolean
         consumePendingDeepLink?: () => Promise<any>
         getRuntimePorts?: () => Promise<{ terminalWsPort: number; backendHttpPort: number; updatedAt: number }>
         loadWorkbenchState?: () => Promise<{

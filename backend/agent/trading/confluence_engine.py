@@ -290,8 +290,8 @@ def _evaluate_structure_and_rr(
     safe_atr = atr if atr > 0 else max(last_close * 0.005, 0.01)
     e = entry_price if entry_price > 0 else last_close
 
-    below_sups = [s for s in supports if s <= e * 1.003]
-    above_res = [r for r in resistances if r >= e * 0.997]
+    below_sups = [s for s in supports if 0 < s < e]
+    above_res = [r for r in resistances if r > e]
     nearest_sup = max(below_sups) if below_sups else 0.0
     nearest_res = min(above_res) if above_res else 0.0
 
@@ -377,6 +377,7 @@ def _evaluate_structure_and_rr(
         rr_score,
         rr_status,
         rr_detail,
+        effective_rr,
         round(e, 4),
         round(s_px, 4),
         round(t_px, 4),
@@ -394,6 +395,7 @@ def _evaluate_direction(
     entry_price: float = 0.0,
     stop_price: float = 0.0,
     target_price: float = 0.0,
+    intraday_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     closes = [float(x) for x in (ohlcv.get("closes") or [])]
     highs = [float(x) for x in (ohlcv.get("highs") or [])]
@@ -409,6 +411,11 @@ def _evaluate_direction(
     yolo_sups = [float(x) for x in ((chart_vision or {}).get("support_prices") or []) if x > 0]
     yolo_res = [float(x) for x in ((chart_vision or {}).get("resistance_prices") or []) if x > 0]
     piv_sups, piv_res = _compute_pivot_levels(highs, lows, closes)
+    if intraday_context and (intraday_context.get("available") or intraday_context.get("pdh") or intraday_context.get("pdl") or intraday_context.get("orb_high")):
+        for lv_key, is_sup in (("pdl", True), ("orb_low", True), ("pdh", False), ("orb_high", False)):
+            lv_val = float(intraday_context.get(lv_key) or 0.0)
+            if lv_val > 0:
+                (piv_sups if is_sup else piv_res).append(lv_val)
     supports = sorted(set(yolo_sups + piv_sups))
     resistances = sorted(set(yolo_res + piv_res))
 
@@ -420,7 +427,7 @@ def _evaluate_direction(
     # 2. Candlestick Pattern Confluence
     pat_score, pat_status, pat_conflict, pat_detail = _evaluate_pattern_pillar(side, chart_vision)
 
-    # 3 + 7. S/R Structure & Risk/Reward
+    # 3 + 7. S/R Structure & Risk/Reward (kept strictly unified)
     (
         sr_score,
         sr_status,
@@ -428,6 +435,7 @@ def _evaluate_direction(
         rr_score,
         rr_status,
         rr_detail,
+        rr_ratio,
         e_px,
         s_px,
         t_px,
@@ -441,17 +449,6 @@ def _evaluate_direction(
         stop_price=stop_price,
         target_price=target_price,
     )
-    risk = abs(e_px - s_px)
-    reward = abs(t_px - e_px)
-    rr_ratio = round(reward / max(risk, 1e-9), 2)
-    if side == "LONG":
-        above = [r for r in resistances if r > e_px]
-        if above:
-            rr_ratio = min(rr_ratio, round((min(above) - e_px) / max(risk, 1e-9), 2))
-    else:
-        below = [s for s in supports if 0 < s < e_px]
-        if below:
-            rr_ratio = min(rr_ratio, round((e_px - max(below)) / max(risk, 1e-9), 2))
 
     # 4. Momentum (RSI + MACD)
     if side == "LONG":
@@ -497,6 +494,8 @@ def _evaluate_direction(
     ml_conflict = False
     if not ml_prediction or not ml_prediction.get("direction"):
         ml_score, ml_status, ml_detail = 0.5, "neutral", "ML predictor warming up — neutral"
+    elif ml_prediction.get("abstained") or str(ml_prediction.get("action") or "").upper() == "HOLD":
+        ml_score, ml_status, ml_detail = 0.5, "neutral", "ML abstained (low-conviction / chop)"
     else:
         ml_dir = _normalize_side(ml_prediction.get("direction"))
         ml_conf = float(ml_prediction.get("confidence", 0.5))
@@ -531,8 +530,30 @@ def _evaluate_direction(
         ta_aligned = float(ta_conviction) if side == "LONG" else (1.0 - float(ta_conviction))
         weighted = max(0.0, min(1.0, weighted + (ta_aligned - 0.5) * 0.10))
 
+    session_blocked = False
+    session_block_reason = ""
+    if intraday_context and (intraday_context.get("available") or intraday_context.get("session_phase") or intraday_context.get("vwap")):
+        vwap_val = float(intraday_context.get("vwap") or 0.0)
+        if vwap_val > 0:
+            with_vwap = (last_close >= vwap_val) if side == "LONG" else (last_close <= vwap_val)
+            weighted = max(0.0, min(1.0, weighted + (0.04 if with_vwap else -0.04)))
+        raw_idx = intraday_context.get("index_bias")
+        idx_bias = str(raw_idx.get("bias") if isinstance(raw_idx, dict) else (raw_idx or "NEUTRAL")).upper()
+        if idx_bias in ("BULLISH", "BEARISH"):
+            aligned_idx = (idx_bias == "BULLISH" and side == "LONG") or (idx_bias == "BEARISH" and side == "SHORT")
+            weighted = max(0.0, min(1.0, weighted + (0.04 if aligned_idx else -0.05)))
+        phase = str(intraday_context.get("session_phase") or "")
+        if phase == "MIDDAY_CHOP":
+            weighted = max(0.0, weighted - 0.05)
+        elif phase == "NEAR_CLOSE":
+            session_blocked = True
+            session_block_reason = "Intraday session near close (blocking new entries)"
+
     passed_count = sum(1 for c in checks if c["status"] == "pass")
     failed_checks = [c for c in checks if c["status"] == "fail"]
+    blockers_out = [c["detail"] for c in failed_checks]
+    if session_blocked and session_block_reason:
+        blockers_out.insert(0, session_block_reason)
 
     return {
         "side": side,
@@ -543,12 +564,13 @@ def _evaluate_direction(
         "failed_count": len(failed_checks),
         "pattern_conflict": pat_conflict,
         "ml_conflict": ml_conflict,
+        "session_blocked": session_blocked,
         "rr_ratio": rr_ratio,
         "entry_price": e_px,
         "stop_price": s_px,
         "target_price": t_px,
         "checks": checks,
-        "blockers": [c["detail"] for c in failed_checks],
+        "blockers": blockers_out,
     }
 
 
@@ -563,6 +585,7 @@ def evaluate_trade_confluence(
     entry_price: float = 0.0,
     stop_price: float = 0.0,
     target_price: float = 0.0,
+    intraday_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Evaluate multi-factor confluence for a candidate direction (or compare BUY vs SELL).
@@ -603,6 +626,7 @@ def evaluate_trade_confluence(
         entry_price=entry_price if req_side == "LONG" else 0.0,
         stop_price=stop_price if req_side == "LONG" else 0.0,
         target_price=target_price if req_side == "LONG" else 0.0,
+        intraday_context=intraday_context,
     )
     short_eval = _evaluate_direction(
         "SHORT",
@@ -615,6 +639,7 @@ def evaluate_trade_confluence(
         entry_price=entry_price if req_side == "SHORT" else 0.0,
         stop_price=stop_price if req_side == "SHORT" else 0.0,
         target_price=target_price if req_side == "SHORT" else 0.0,
+        intraday_context=intraday_context,
     )
 
     if req_side == "LONG":
@@ -640,6 +665,7 @@ def evaluate_trade_confluence(
 
     has_hard_block = bool(
         pattern_conflict
+        or chosen.get("session_blocked")
         or rr_ratio < 1.50
         or (req_side is None and margin < 0.12)
         or (chosen["ml_conflict"] and passed < 4)

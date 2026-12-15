@@ -433,3 +433,71 @@ export function computeVWAP(candles: CandleData[]): (number | null)[] {
   }
   return vwap;
 }
+
+export interface ViewRange {
+  startIdx: number;
+  endIdx: number;
+}
+
+/**
+ * Reconcile chart X viewport across live candle appends, rolling window shifts,
+ * or full dataset switches without breaking user zoom, historical pan, or Y-axis scale.
+ */
+export function reconcileViewportOnCandlesUpdate(
+  prevRange: ViewRange,
+  prevCandles: CandleData[],
+  nextCandles: CandleData[],
+  forceReset = false
+): { range: ViewRange; isNewSeries: boolean } {
+  const nextLen = nextCandles.length;
+  if (nextLen === 0) {
+    return { range: { startIdx: 0, endIdx: 0 }, isNewSeries: forceReset };
+  }
+
+  const prevLen = prevCandles.length;
+  const uninitialized =
+    prevLen === 0 || (prevRange.startIdx === 0 && prevRange.endIdx === 0 && nextLen > 1);
+  if (forceReset || uninitialized) {
+    return { range: { startIdx: 0, endIdx: nextLen - 1 }, isNewSeries: true };
+  }
+
+  const nextTimeToIdx = new Map<number, number>();
+  for (let i = 0; i < nextLen; i++) {
+    nextTimeToIdx.set(nextCandles[i].time, i);
+  }
+
+  let matchedPrevIdx = -1;
+  let matchedNextIdx = -1;
+  for (let i = 0; i < prevLen; i++) {
+    const ni = nextTimeToIdx.get(prevCandles[i].time);
+    if (ni !== undefined) {
+      matchedPrevIdx = i;
+      matchedNextIdx = ni;
+      break;
+    }
+  }
+
+  if (matchedPrevIdx === -1) {
+    return { range: { startIdx: 0, endIdx: nextLen - 1 }, isNewSeries: true };
+  }
+
+  const indexShift = matchedNextIdx - matchedPrevIdx;
+  const span = Math.max(10, prevRange.endIdx - prevRange.startIdx);
+  const wasFullView =
+    prevRange.startIdx <= 0 && prevRange.endIdx >= prevLen - 1 && prevRange.endIdx <= prevLen + 1;
+  if (wasFullView && span >= prevLen - 1) {
+    return { range: { startIdx: 0, endIdx: nextLen - 1 }, isNewSeries: false };
+  }
+
+  const wasAtLiveEdge = prevRange.endIdx >= prevLen - 2;
+  if (wasAtLiveEdge) {
+    const rightPadding = Math.min(20, prevRange.endIdx - (prevLen - 1));
+    const newEnd = Math.min(nextLen + 20, nextLen - 1 + rightPadding);
+    const newStart = Math.max(-20, newEnd - span);
+    return { range: { startIdx: newStart, endIdx: newEnd }, isNewSeries: false };
+  }
+
+  const shiftedStart = Math.max(-20, Math.min(nextLen - 10, prevRange.startIdx + indexShift));
+  const shiftedEnd = Math.min(nextLen + 20, Math.max(shiftedStart + 10, shiftedStart + span));
+  return { range: { startIdx: shiftedStart, endIdx: shiftedEnd }, isNewSeries: false };
+}

@@ -164,6 +164,8 @@ class ConfidenceAggregatorV2:
         setup_grade: Optional[str] = None,
         confluence_blocked: bool = False,
         block_reason: str = "",
+        adaptive_weights: Optional[Dict[str, float]] = None,
+        calibration_gate_passed: bool = True,
     ) -> Dict[str, Any]:
         """
         Aggregate independent confidence sources into a single score.
@@ -192,6 +194,10 @@ class ConfidenceAggregatorV2:
                 "historical":    0.15,
                 "confluence":    0.30,
             }
+            if isinstance(adaptive_weights, dict) and adaptive_weights:
+                merged = {k: max(0.05, float(adaptive_weights.get(k, active_weights[k]))) for k in active_weights}
+                total_w = sum(merged.values()) or 1.0
+                active_weights = {k: round(v / total_w, 4) for k, v in merged.items()}
             final = self._clamp(sum(scores[k] * active_weights[k] for k in active_weights))
             if confluence_blocked or conf_val < self.CONFLUENCE_BLOCK_THRESHOLD or final < self.CONFLUENCE_BLOCK_THRESHOLD:
                 action = "BLOCK"
@@ -199,6 +205,13 @@ class ConfidenceAggregatorV2:
                     f"Blocked by Multi-Confluence A+ Gate "
                     f"(grade={setup_grade or 'C'}, confluence={conf_val:.2f}, final={final:.2f})"
                 )
+            elif not calibration_gate_passed:
+                if final < 0.72:
+                    action = "BLOCK"
+                    reason = "Blocked by live Brier calibration drift guard"
+                else:
+                    action = "REDUCE"
+                    reason = "Size reduced by live Brier calibration drift guard"
             elif final < self.CONFLUENCE_ALLOW_THRESHOLD:
                 action = "REDUCE"
                 reason = "Grade B moderate confluence — size reduced"
@@ -293,6 +306,8 @@ class ConfidenceEngine:
                     setup_grade=signal.get("setup_grade"),
                     confluence_blocked=bool(signal.get("confluence_blocked", False)),
                     block_reason=signal.get("confluence_block_reason", ""),
+                    adaptive_weights=signal.get("calibration_weights"),
+                    calibration_gate_passed=bool(signal.get("calibration_gate_passed", True)),
                 )
 
             # Fall back to simple threshold check for v1

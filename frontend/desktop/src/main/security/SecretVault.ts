@@ -66,8 +66,10 @@ export class SecretVault {
         const store = this.readStore();
         const trimmed = (plainValue || '').trim();
         if (!trimmed) {
-            delete store[cleanKey];
-            this.writeStore(store);
+            if (cleanKey in store) {
+                delete store[cleanKey];
+                this.writeStore(store);
+            }
             return { key: cleanKey, masked: '', encrypted: this.isOsKeyringAvailable(), updatedAt: Date.now() };
         }
 

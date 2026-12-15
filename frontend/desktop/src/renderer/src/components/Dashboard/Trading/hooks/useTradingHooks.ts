@@ -59,6 +59,163 @@ export function useCandles() {
   };
 }
 
+export interface ResolvedChartProjection {
+  hasData: boolean;
+  isActionable: boolean;
+  tradeAction: 'BUY' | 'SELL' | 'HOLD';
+  leanAction: 'BUY' | 'SELL' | null;
+  isBullish: boolean;
+  confidence: number;
+  entryPrice: number;
+  stopPrice: number;
+  targetPrice: number;
+  rrRatio: number;
+  lookforward: number;
+  rawProbabilities?: { SELL: number; HOLD: number; BUY: number };
+  source: 'confluence' | 'ml' | 'none';
+}
+
+function isValidBracket(side: 'BUY' | 'SELL', entry?: number, stop?: number, target?: number): boolean {
+  if (
+    typeof entry !== 'number' ||
+    typeof stop !== 'number' ||
+    typeof target !== 'number' ||
+    !Number.isFinite(entry) ||
+    !Number.isFinite(stop) ||
+    !Number.isFinite(target) ||
+    entry <= 0 ||
+    stop <= 0 ||
+    target <= 0
+  ) {
+    return false;
+  }
+  return side === 'BUY' ? stop < entry && target > entry : stop > entry && target < entry;
+}
+
+/**
+ * Shared projection resolver used identically by AiPredictionStrip and CandleChart.
+ * Keeps trade execution gating strictly honest (HOLD stays HOLD when thresholds aren't met)
+ * while still exposing accurate directional lean, brackets, and forecast path.
+ */
+export function resolveChartProjection(indicators?: IndicatorData | null): ResolvedChartProjection {
+  const ml = indicators?.ml_prediction ?? null;
+  const chartVision = indicators?.chart_vision ?? null;
+  const confluence = indicators?.confluence ?? chartVision?.confluence ?? null;
+
+  const confActionable = Boolean(confluence?.available && confluence.recommended_action !== 'HOLD');
+  const mlActionable = Boolean(ml && !ml.abstained && ml.action !== 'HOLD' && ml.confidence > 0.5);
+  const mlSide: 'BUY' | 'SELL' | null = ml ? (ml.direction === 'UP' ? 'BUY' : 'SELL') : null;
+  const confSide: 'BUY' | 'SELL' | null = confluence?.available
+    ? confluence.candidate_direction === 'LONG'
+      ? 'BUY'
+      : confluence.candidate_direction === 'SHORT'
+      ? 'SELL'
+      : confluence.recommended_action === 'BUY' || confluence.recommended_action === 'SELL'
+      ? confluence.recommended_action
+      : null
+    : null;
+
+  const pBuy = ml?.raw_probabilities?.BUY ?? 0;
+  const pSell = ml?.raw_probabilities?.SELL ?? 0;
+  const mlEdge = Math.abs(pBuy - pSell);
+
+  let leanAction: 'BUY' | 'SELL' | null = null;
+  if (confActionable) {
+    leanAction = confluence!.recommended_action === 'BUY' ? 'BUY' : 'SELL';
+  } else if (mlActionable) {
+    leanAction = ml!.action === 'BUY' ? 'BUY' : 'SELL';
+  } else if (confSide && ((confluence?.edge_margin ?? 0) >= 0.04 || mlEdge < 0.015)) {
+    leanAction = confSide;
+  } else if (mlSide) {
+    leanAction = mlSide;
+  } else if (confSide) {
+    leanAction = confSide;
+  }
+
+  let entryPrice = 0;
+  let stopPrice = 0;
+  let targetPrice = 0;
+  let rrRatio = 0;
+  let source: 'confluence' | 'ml' | 'none' = 'none';
+
+  const tryConfluence = (side: 'BUY' | 'SELL') => {
+    if (
+      confluence?.available &&
+      confSide === side &&
+      isValidBracket(side, confluence.entry_price, confluence.stop_price, confluence.target_price)
+    ) {
+      entryPrice = confluence.entry_price!;
+      stopPrice = confluence.stop_price!;
+      targetPrice = confluence.target_price!;
+      rrRatio = confluence.rr_ratio > 0
+        ? confluence.rr_ratio
+        : Number((Math.abs(targetPrice - entryPrice) / Math.max(Math.abs(entryPrice - stopPrice), 1e-9)).toFixed(2));
+      source = 'confluence';
+      return true;
+    }
+    return false;
+  };
+
+  const tryMl = (side: 'BUY' | 'SELL') => {
+    if (ml && mlSide === side && isValidBracket(side, ml.entry_price, ml.stop_price, ml.target_price)) {
+      entryPrice = ml.entry_price;
+      stopPrice = ml.stop_price;
+      targetPrice = ml.target_price;
+      rrRatio = Number((Math.abs(targetPrice - entryPrice) / Math.max(Math.abs(entryPrice - stopPrice), 1e-9)).toFixed(2));
+      source = 'ml';
+      return true;
+    }
+    return false;
+  };
+
+  if (leanAction) {
+    if (mlActionable && !confActionable) {
+      if (!tryMl(leanAction)) tryConfluence(leanAction);
+    } else {
+      if (!tryConfluence(leanAction)) {
+        if (!tryMl(leanAction) && mlSide && mlSide !== leanAction) {
+          if (tryMl(mlSide)) {
+            leanAction = mlSide;
+          }
+        }
+      }
+    }
+  }
+
+  const isActionable = confActionable || mlActionable;
+  const tradeAction: 'BUY' | 'SELL' | 'HOLD' = confActionable
+    ? (confluence!.recommended_action === 'BUY' ? 'BUY' : 'SELL')
+    : mlActionable
+    ? (ml!.action === 'BUY' ? 'BUY' : 'SELL')
+    : 'HOLD';
+
+  const confidence = mlActionable && confluence?.available
+    ? Number(((ml!.confidence * 0.35) + (confluence.confluence_score * 0.65)).toFixed(3))
+    : confluence?.available
+    ? confluence.confluence_score
+    : mlActionable
+    ? ml!.confidence
+    : ml
+    ? Math.max(pBuy, pSell, ml.confidence)
+    : 0.5;
+
+  return {
+    hasData: Boolean(ml || chartVision?.available || confluence?.available),
+    isActionable,
+    tradeAction,
+    leanAction,
+    isBullish: (leanAction || 'BUY') === 'BUY',
+    confidence,
+    entryPrice,
+    stopPrice,
+    targetPrice,
+    rrRatio,
+    lookforward: ml?.lookforward || 10,
+    rawProbabilities: ml?.raw_probabilities,
+    source,
+  };
+}
+
 export function useAiPrediction() {
   const indicators = useTradingStore((s) => s.indicators);
   const ml = indicators?.ml_prediction;
@@ -68,46 +225,67 @@ export function useAiPrediction() {
   return useMemo(() => {
     const hasVision = Boolean(chartVision?.available);
     const hasConfluence = Boolean(confluence?.available);
+    const proj = resolveChartProjection(indicators);
+
     if (!ml) {
-      const actionable = Boolean(confluence?.available && confluence?.recommended_action !== 'HOLD');
       return {
-        hasPrediction: false,
+        hasPrediction: proj.isActionable,
+        abstained: !proj.isActionable,
         hasVision,
         hasConfluence,
         chartVision,
         confluence,
-        direction: 'UP' as const,
+        direction: proj.isBullish ? ('UP' as const) : ('DOWN' as const),
+        leanAction: proj.leanAction,
         confidence: hasConfluence && confluence ? confluence.confluence_score : 0,
         accuracy: 0,
-        entryPrice: actionable ? (confluence?.entry_price || 0) : 0,
-        targetPrice: actionable ? (confluence?.target_price || 0) : 0,
-        stopPrice: actionable ? (confluence?.stop_price || 0) : 0,
-        isBullish: (confluence?.recommended_action || chartVision?.dominant_signal) === 'BUY',
+        holdoutAccuracy: 0,
+        setupPrecision: 0,
+        directionalWinRate: 0,
+        metaWinProbability: null as number | null,
+        signalCoverage: 0,
+        mlEngine: '',
+        entryPrice: proj.entryPrice,
+        targetPrice: proj.targetPrice,
+        stopPrice: proj.stopPrice,
+        rrRatio: proj.rrRatio,
+        isBullish: proj.isBullish,
+        rawProbabilities: undefined,
+        topFeatures: [] as { name: string; importance: number }[],
       };
     }
 
-    const blendedConfidence = hasConfluence && confluence
-      ? Number(((ml.confidence * 0.35) + (confluence.confluence_score * 0.65)).toFixed(3))
-      : ml.confidence;
+    const abstained = Boolean(ml.abstained || ml.action === 'HOLD' || ml.confidence <= 0.5);
+    const setupPrec = ml.setup_precision ?? 0;
+    const dirWin = ml.directional_win_rate ?? 0;
+    const holdoutAcc = ml.holdout_accuracy ?? ml.model_accuracy ?? 0;
 
     return {
-      hasPrediction: ml.confidence > 0.5,
+      hasPrediction: !abstained,
+      abstained,
       hasVision,
       hasConfluence,
       chartVision,
       confluence,
       direction: ml.direction,
-      confidence: blendedConfidence,
-      accuracy: ml.model_accuracy || 0.68,
-      entryPrice: ml.entry_price || confluence?.entry_price || 0,
-      targetPrice: ml.target_price || confluence?.target_price || 0,
-      stopPrice: ml.stop_price || confluence?.stop_price || 0,
-      isBullish: hasConfluence && confluence
-        ? confluence.recommended_action === 'BUY'
-        : ml.direction === 'UP',
+      leanAction: proj.leanAction,
+      confidence: proj.confidence,
+      accuracy: (dirWin >= setupPrec && dirWin > 0 ? dirWin : (setupPrec > 0 ? setupPrec : ml.model_accuracy)) || 0,
+      holdoutAccuracy: holdoutAcc,
+      setupPrecision: setupPrec,
+      directionalWinRate: dirWin,
+      metaWinProbability: ml.meta_win_probability ?? null,
+      signalCoverage: ml.signal_coverage ?? 0,
+      mlEngine: ml.engine || '',
+      entryPrice: proj.entryPrice,
+      targetPrice: proj.targetPrice,
+      stopPrice: proj.stopPrice,
+      rrRatio: proj.rrRatio,
+      isBullish: proj.isBullish,
+      rawProbabilities: ml.raw_probabilities,
       topFeatures: ml.top_features || [],
     };
-  }, [ml, chartVision, confluence]);
+  }, [indicators, ml, chartVision, confluence]);
 }
 
 export function useRiskState() {
@@ -180,7 +358,9 @@ export function useSystemHealth() {
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => {
+      if (!document.hidden) setNow(Date.now());
+    }, 5000);
     return () => clearInterval(timer);
   }, []);
 
@@ -188,7 +368,8 @@ export function useSystemHealth() {
   const isStale = secondsAgo > 30;
 
   return {
-    running: Boolean(system?.running || wsConnected),
+    running: Boolean(system?.running),
+    wsConnected,
     mode: system?.mode?.toUpperCase() || 'PAPER',
     market: system?.market || 'USA',
     barCounter: system?.bar_counter || 0,
@@ -197,7 +378,6 @@ export function useSystemHealth() {
     circuitBreakerClosed: !risk?.circuit_breaker?.is_open,
     secondsAgo,
     isStale,
-    wsConnected,
   };
 }
 

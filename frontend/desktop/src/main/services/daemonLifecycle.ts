@@ -403,6 +403,7 @@ export async function ensureManagedPythonBackend(options?: {
     }
 
     const freePort = await findFreeLocalPort(resolveBackendHttpPort())
+    setRuntimePort('backendHttpPort', freePort)
     const spawnImpl = options?.spawnFn || spawn
     const child = spawnImpl(launchSpec.command, launchSpec.args, {
         cwd: launchSpec.cwd,
@@ -423,12 +424,14 @@ export async function ensureManagedPythonBackend(options?: {
         }
     })
 
-    const deadline = Date.now() + (options?.timeoutMs ?? 8_000)
+    const waitMs = options?.timeoutMs ?? (launchSpec.mode === 'bundled_binary' ? 45_000 : 8_000)
+    const deadline = Date.now() + waitMs
     while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 400))
         const foundPort = await discoverAndSetBackendPort({ candidatePorts: [freePort] })
         const check = await probeBackendHealth(foundPort, 700)
         if (check.ok) {
+            setRuntimePort('backendHttpPort', check.port)
             return { started: true, alreadyRunning: false, port: check.port, pid: child.pid ?? null, mode: launchSpec.mode }
         }
     }

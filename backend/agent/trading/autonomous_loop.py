@@ -37,7 +37,16 @@ class AutonomousTradingLoop:
         "usa_symbols": ["AAPL", "MSFT", "GOOGL", "AMZN", "TSLA", "SPY", "QQQ"],
         "ind_symbols": ["NIFTY 50", "RELIANCE", "TCS", "HDFCBANK", "INFY", "SBIN"],
         "timeframes": ["15m"],
+        "book_mode": "dual",  # "dual", "intraday", or "long_term"
+        "intraday_timeframe": "5m",
+        "intraday_allocation_pct": 0.30,
+        "long_term_allocation_pct": 0.70,
         "max_positions": 3,
+        "max_intraday_positions": 3,
+        "max_long_term_positions": 5,
+        "long_term_scan_interval_bars": 24,  # ~2 hours on 5m loop + daily close
+        "min_long_term_conviction": 72.0,
+        "min_long_term_growth": 65.0,
         "max_risk_per_trade": 0.02,
         "max_portfolio_exposure": 0.25,
         "initial_capital": 10000,
@@ -49,6 +58,7 @@ class AutonomousTradingLoop:
     def __init__(self, config: Dict[str, Any] = None) -> None:
         self.logger = logging.getLogger("AutonomousLoop")
         self.config = {**self.DEFAULT_CONFIG, **(config or {})}
+        self._load_prefs()
 
         self._shutdown = False
         self._thread: Optional[threading.Thread] = None
@@ -62,6 +72,57 @@ class AutonomousTradingLoop:
 
         self.logger.info(f"AutonomousTradingLoop initialized | Mode: {self.config['mode']} | Market: {self.config['market']}")
 
+    def _prefs_path(self) -> Path:
+        try:
+            from agent.core.data_paths import get_runtime_data_root
+            return get_runtime_data_root() / "trading_prefs.json"
+        except Exception:
+            return Path("data") / "runtime" / "trading_prefs.json"
+
+    def _load_prefs(self) -> None:
+        """Restore persisted market, book_mode, and timeframe across restarts."""
+        try:
+            import json
+            p = self._prefs_path()
+            if not p.exists():
+                return
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            mkt = str(data.get("market") or "").upper()
+            if mkt in ("USA", "IND"):
+                self.config["market"] = mkt
+                self.config["symbols"] = list(self.config.get(f"{mkt.lower()}_symbols") or self.config["symbols"])
+            book_mode = str(data.get("book_mode") or "").lower()
+            if book_mode in ("dual", "intraday", "long_term"):
+                self.config["book_mode"] = book_mode
+            tf = str(data.get("intraday_timeframe") or "").lower()
+            if tf in ("1m", "5m", "15m", "30m", "1h", "1d"):
+                self.config["intraday_timeframe"] = tf
+        except Exception as exc:
+            self.logger.debug(f"Could not load trading prefs: {exc}")
+
+    def save_prefs(self, **updates: Any) -> None:
+        """Persist trading UI/loop preferences to disk."""
+        try:
+            import json
+            p = self._prefs_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            cur: Dict[str, Any] = {}
+            if p.exists():
+                try:
+                    loaded = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cur = loaded
+                except Exception:
+                    cur = {}
+            for k, v in updates.items():
+                if v is not None:
+                    cur[k] = v
+            p.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        except Exception as exc:
+            self.logger.debug(f"Could not save trading prefs: {exc}")
+
     def set_market(self, market: str) -> None:
         """Switch the active market and symbol list."""
         market = market.upper()
@@ -70,6 +131,7 @@ class AutonomousTradingLoop:
         
         self.config["market"] = market
         self.config["symbols"] = self.config[f"{market.lower()}_symbols"]
+        self.save_prefs(market=market)
         self.logger.info(f"Market switched to {market}. Tracking {len(self.config['symbols'])} symbols.")
         
         # Sync market context to data feed for proper routing
@@ -80,8 +142,10 @@ class AutonomousTradingLoop:
         if hasattr(self, 'data_feed'):
             import threading
             def bg_backfill():
+                intraday_tf = str(self.config.get("intraday_timeframe", "5m"))
                 for sym in self.config["symbols"]:
-                    self.data_feed.backfill_historical(sym, self.config["timeframes"][0], days=30)
+                    self.data_feed.backfill_historical(sym, intraday_tf, days=58)
+                    self.data_feed.backfill_historical(sym, "1d", days=365)
             threading.Thread(target=bg_backfill, daemon=True).start()
 
     def _setup_file_logging(self) -> None:
@@ -185,7 +249,11 @@ class AutonomousTradingLoop:
         self.llm_budget = None
         self.llm_reviewer = None
         self.report_generator = None
+        self.intraday_trader = None
+        self.long_term_research = None
         self._latest_vision_by_symbol: Dict[str, Dict[str, Any]] = {}
+        self._latest_intraday_context: Dict[str, Dict[str, Any]] = {}
+        self._latest_index_bias: Dict[str, Any] = {}
 
         try:
             from agent.trading.feature_engine import FeatureEngine
@@ -244,6 +312,14 @@ class AutonomousTradingLoop:
             self.logger.warning(f"LearningEngine init failed: {e}")
 
         try:
+            from agent.trading.calibration_engine import ForecastCalibrationEngine
+            self.calibration_engine = ForecastCalibrationEngine(database=self.database)
+            self.logger.info("ForecastCalibrationEngine initialized")
+        except Exception as e:
+            self.calibration_engine = None
+            self.logger.warning(f"ForecastCalibrationEngine init failed: {e}")
+
+        try:
             from agent.trading.earnings_guard import EarningsGuard
             self.earnings_guard = EarningsGuard()
             self.logger.info("EarningsGuard initialized")
@@ -281,6 +357,24 @@ class AutonomousTradingLoop:
             self.logger.info("ReportGenerator initialized")
         except Exception as e:
             self.logger.warning(f"ReportGenerator init failed: {e}")
+
+        try:
+            from agent.trading.intraday_engine import IntradayDayTrader
+            self.intraday_trader = IntradayDayTrader()
+            self.logger.info("IntradayDayTrader initialized (5m VWAP/ORB/PDH-PDL)")
+        except Exception as e:
+            self.logger.warning(f"IntradayDayTrader init failed: {e}")
+
+        try:
+            from agent.trading.long_term_research import LongTermResearchEngine
+            self.long_term_research = LongTermResearchEngine(
+                data_feed=self.data_feed,
+                database=self.database,
+                earnings_guard=self.earnings_guard,
+            )
+            self.logger.info("LongTermResearchEngine initialized (1d Screener + LLM Research)")
+        except Exception as e:
+            self.logger.warning(f"LongTermResearchEngine init failed: {e}")
 
         # Phase 3: Strategy Engine
         from agent.trading.strategy_engine import StrategyEngine
@@ -335,6 +429,13 @@ class AutonomousTradingLoop:
 
         # Wire order manager back into telegram
         self.telegram.order_manager = self.order_manager
+
+        if self.config.get("book_mode", "dual") == "dual" and hasattr(self.order_manager, "MAX_CONCURRENT_POSITIONS"):
+            dual_cap = int(self.config.get("max_intraday_positions", 3)) + int(self.config.get("max_long_term_positions", 5))
+            self.order_manager.MAX_CONCURRENT_POSITIONS = max(
+                int(self.order_manager.MAX_CONCURRENT_POSITIONS),
+                dual_cap,
+            )
 
     # ══════════════════════════════════════════════════════════════
     # PRE-FLIGHT CHECKS
@@ -411,7 +512,7 @@ class AutonomousTradingLoop:
         """Initialize state before entering the main loop."""
         self.logger.info("═══ STARTUP SEQUENCE ═══")
 
-        # 1. Load portfolio state
+        # 1. Load portfolio state & ensure an initial equity snapshot exists for Performance chart
         state = self.database.get_portfolio_state()
         if not state or state.get("equity", 0) == 0:
             self.database.save_portfolio_state({
@@ -420,7 +521,34 @@ class AutonomousTradingLoop:
                 "peak_equity": self.config["initial_capital"],
                 "risk_mode": "NORMAL",
             })
+            state = self.database.get_portfolio_state() or {}
             self.logger.info(f"Initialized portfolio: ${self.config['initial_capital']}")
+
+        try:
+            existing_curve = self.database.get_equity_curve(limit=2)
+            if len(existing_curve) < 2 and state:
+                now_ts = time.time()
+                eq = float(state.get("equity", self.config["initial_capital"]))
+                cash = float(state.get("cash", eq))
+                if not existing_curve:
+                    self.database.save_equity_snapshot({
+                        "timestamp": now_ts - 60,
+                        "equity": eq,
+                        "cash": cash,
+                        "drawdown_pct": float(state.get("drawdown_pct", 0.0)),
+                        "open_positions": int(state.get("open_positions_count", 0)),
+                        "risk_mode": state.get("risk_mode", "NORMAL"),
+                    })
+                self.database.save_equity_snapshot({
+                    "timestamp": now_ts,
+                    "equity": eq,
+                    "cash": cash,
+                    "drawdown_pct": float(state.get("drawdown_pct", 0.0)),
+                    "open_positions": int(state.get("open_positions_count", 0)),
+                    "risk_mode": state.get("risk_mode", "NORMAL"),
+                })
+        except Exception as eq_err:
+            self.logger.debug(f"Initial equity snapshot skipped: {eq_err}")
 
         # 2. Sync + reconcile positions
         self.order_manager.sync_positions()
@@ -452,8 +580,13 @@ class AutonomousTradingLoop:
 
         self.logger.info("=== STARTUP COMPLETE ===")
 
-        # 7. Pre-market analysis (runs TradingAgents on all symbols if available)
-        self._pre_market_analysis()
+        # 7. Pre-market TradingAgents analysis (runs asynchronously so 5m engine starts immediately)
+        if getattr(self, "ta_adapter", None) and self.ta_adapter.is_available:
+            threading.Thread(
+                target=self._pre_market_analysis,
+                name="ta-premarket",
+                daemon=True,
+            ).start()
 
     # ══════════════════════════════════════════════════════════════
     # PRE-MARKET ANALYSIS
@@ -467,14 +600,16 @@ class AutonomousTradingLoop:
         If TA adapter is not available (TradingAgents not installed), this
         is a no-op and signals will use default neutral conviction.
         """
-        if not self.ta_adapter:
+        if not self.ta_adapter or not self.ta_adapter.is_available:
             self.logger.info("Pre-market analysis: TA adapter not available, skipping")
             return
 
-        symbols = self.config.get("symbols", [])
+        symbols = list(self.config.get("symbols", []))
         self.logger.info(f"Pre-market analysis: analyzing {len(symbols)} symbols via TradingAgents...")
 
         for symbol in symbols:
+            if self._shutdown:
+                break
             try:
                 result = self.ta_adapter.analyze(symbol)
                 if result:
@@ -497,28 +632,32 @@ class AutonomousTradingLoop:
     def _main_loop(self) -> None:
         """
         Infinite trading loop, aligned to candle close times.
+        Runs first evaluation immediately upon Start so signals/scans respond right away.
         """
         self.logger.info("Entering main trading loop...")
+        first_cycle = True
 
         while not self._shutdown:
             try:
-                # Sleep until next candle close
-                sleep_s = self.data_feed.seconds_until_next_candle_close("15m")
-                # Demo mode: fast loop (30s) for live demonstrations only
-                if self.config.get("demo_mode"):
-                    sleep_s = 30
+                intraday_on = self._book_enabled("intraday")
+                loop_tf = str(self.config.get("intraday_timeframe", "5m") if intraday_on else "15m")
+                if first_cycle:
+                    first_cycle = False
                 else:
-                    # Both paper and live use proper candle-close alignment
-                    sleep_s = max(sleep_s, 5)  # Minimum 5 seconds
-                    sleep_s = min(sleep_s, 900)  # Maximum 15 minutes
+                    sleep_s = self.data_feed.seconds_until_next_candle_close(loop_tf)
+                    if self.config.get("demo_mode"):
+                        sleep_s = 30
+                    else:
+                        sleep_s = max(sleep_s, 5)
+                        sleep_s = min(sleep_s, 300 if loop_tf == "5m" else 900)
 
-                self.logger.debug(f"Sleeping {sleep_s}s until next candle close")
+                    self.logger.debug(f"Sleeping {sleep_s}s until next {loop_tf} candle close")
 
-                # Interruptible sleep
-                for _ in range(sleep_s):
-                    if self._shutdown:
-                        return
-                    time.sleep(1)
+                    # Interruptible sleep
+                    for _ in range(sleep_s):
+                        if self._shutdown:
+                            return
+                        time.sleep(1)
 
                 # Memory guard
                 if self.performance_monitor:
@@ -531,8 +670,17 @@ class AutonomousTradingLoop:
                 # Increment bar counter
                 self._bar_counter += 1
 
-                # Process each symbol
-                self._process_symbols()
+                # Manage open intraday & long-term positions (breakeven, partials, trail, EOD exit)
+                self._manage_open_positions()
+
+                # Evaluate intraday book on 5m/15m bars
+                if intraday_on:
+                    self._process_symbols()
+
+                # Evaluate long-term investment book periodically
+                lt_interval = max(1, int(self.config.get("long_term_scan_interval_bars", 24)))
+                if self._book_enabled("long_term") and (self._bar_counter == 1 or self._bar_counter % lt_interval == 0):
+                    self._process_long_term_book()
 
                 # Sync positions with broker
                 self.order_manager.sync_positions()
@@ -541,8 +689,9 @@ class AutonomousTradingLoop:
                 if self._bar_counter % 5 == 0:
                     self.order_manager.reconcile_positions()
 
-                # Periodic tasks
-                if self._bar_counter % 4 == 0:  # Every hour (4 × 15min)
+                # Hourly tasks (12 × 5m or 4 × 15m)
+                hourly_mod = 12 if loop_tf == "5m" else 4
+                if self._bar_counter % hourly_mod == 0:
                     self._hourly_tasks()
 
                 if self._is_daily_close():
@@ -552,29 +701,117 @@ class AutonomousTradingLoop:
                 self.logger.error(f"Main loop error: {e}", exc_info=True)
                 time.sleep(30)  # Backoff on error
 
+    def _book_enabled(self, book_type: str) -> bool:
+        mode = str(self.config.get("book_mode", "dual")).lower()
+        return mode == "dual" or mode == str(book_type).lower()
+
+    def _get_book_positions(self, book_type: str) -> List[Dict[str, Any]]:
+        if not self.database:
+            return []
+        if hasattr(self.database, "get_book_positions"):
+            return self.database.get_book_positions(book_type)
+        all_pos = self.database.get_positions() or []
+        return [p for p in all_pos if str(p.get("book_type") or "intraday").lower() == book_type]
+
+    def _can_open_book_position(self, book_type: str, symbol: str) -> bool:
+        existing = self._get_book_positions(book_type)
+        sym_u = str(symbol).upper()
+        if any(str(p.get("symbol", "")).upper() == sym_u for p in existing):
+            return False
+        cap = int(
+            self.config.get("max_intraday_positions", 3)
+            if book_type == "intraday"
+            else self.config.get("max_long_term_positions", 5)
+        )
+        return len(existing) < cap
+
+    def _get_benchmark_index_bias(self, market: str) -> tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        bench_sym = "NIFTY 50" if str(market).upper() == "IND" else "SPY"
+        intraday_tf = str(self.config.get("intraday_timeframe", "5m"))
+        bench_bars = self.data_feed.get_latest_bars(bench_sym, intraday_tf, limit=400) or []
+        if len(bench_bars) < 20:
+            bench_bars = self.data_feed.get_latest_bars(bench_sym, "15m", limit=400) or bench_bars
+        bias: Dict[str, Any] = {"bias": "NEUTRAL", "symbol": bench_sym}
+        if getattr(self, "intraday_trader", None) and bench_bars:
+            try:
+                bias = self.intraday_trader.assess_index_bias(bench_bars[-120:], market=market)
+            except Exception as exc:
+                self.logger.debug(f"Index bias calculation skipped ({bench_sym}): {exc}")
+        self._latest_index_bias = bias
+        return bias, bench_bars
+
+    def _manage_open_positions(self) -> None:
+        """Apply active intraday management (+1R BE, partial profit, trailing stop, EOD exit) and long-term stops."""
+        if not self.database or not self.order_manager:
+            return
+        positions = self.database.get_positions() or []
+        if not positions:
+            return
+
+        market = str(self.config.get("market", "USA")).upper()
+        intraday_tf = str(self.config.get("intraday_timeframe", "5m"))
+
+        for pos in positions:
+            symbol = str(pos.get("symbol", "")).strip()
+            if not symbol:
+                continue
+            book_type = str(pos.get("book_type") or "intraday").lower()
+            try:
+                if book_type == "intraday" and getattr(self, "intraday_trader", None):
+                    bars = self.data_feed.get_latest_bars(symbol, intraday_tf, limit=120) or []
+                    if not bars:
+                        bars = self.data_feed.get_latest_bars(symbol, "15m", limit=120) or []
+                    if not bars:
+                        continue
+                    plan = self.intraday_trader.evaluate_position_management(pos, bars, market=market)
+                    if plan.get("action") and plan["action"] != "HOLD":
+                        res = self.order_manager.apply_position_management_action(pos, plan, regime="INTRADAY")
+                        self.logger.info(f"Intraday PM {symbol}: {plan['action']} -> {res.get('status')}")
+                        if res.get("status") == "CLOSED" and _trading_events:
+                            _trading_events.trade_closed(res)
+                elif book_type == "long_term":
+                    daily_bars = self.data_feed.get_latest_bars(symbol, "1d", limit=30) or []
+                    stop_px = float(pos.get("stop_price") or 0.0)
+                    if daily_bars and stop_px > 0:
+                        last_close = float(daily_bars[-1].get("close") or 0.0)
+                        side = str(pos.get("side") or "LONG").upper()
+                        hit_stop = (last_close <= stop_px) if side == "LONG" else (last_close >= stop_px)
+                        if hit_stop:
+                            res = self.order_manager.apply_position_management_action(
+                                pos,
+                                {"action": "CLOSE_STOP", "exit_price": last_close, "reason": "Long-term thesis stop hit"},
+                                regime="LONG_TERM",
+                            )
+                            self.logger.info(f"Long-term stop triggered for {symbol} @ {last_close:.2f}")
+                            if res.get("status") == "CLOSED" and _trading_events:
+                                _trading_events.trade_closed(res)
+            except Exception as exc:
+                self.logger.warning(f"Position management failed for {symbol}: {exc}")
+
     def _process_symbols(self) -> None:
-        """Evaluate all symbols through the strategy+OMS pipeline."""
+        """Evaluate all symbols through the Pro Intraday 5m + strategy + 16-gate OMS pipeline."""
+        market = str(self.config.get("market", "USA")).upper()
+        intraday_tf = str(self.config.get("intraday_timeframe", "5m"))
+        index_bias, bench_bars = self._get_benchmark_index_bias(market)
+
         for symbol in self.config["symbols"]:
             try:
-                # Asset type detection
                 asset_type = "CRYPTO" if "/" in symbol else "EQUITY"
-
-                # Market hours check (paper mode bypasses market hours)
                 if not self.data_feed.should_trade(symbol, asset_type, mode=self.config.get("mode", "paper")):
                     continue
 
-                # Data freshness check
-                # First try to get fresh bars
-                bars = self.data_feed.get_latest_bars(symbol, "15m", limit=200)
-                if not bars or len(bars) < 50:
+                active_tf = intraday_tf
+                bars = self.data_feed.get_latest_bars(symbol, active_tf, limit=200)
+                if not bars or len(bars) < 30:
+                    active_tf = "15m"
+                    bars = self.data_feed.get_latest_bars(symbol, active_tf, limit=200)
+                if not bars or len(bars) < 30:
                     continue
 
-                # Build OHLCV arrays
-                ohlcv = self.data_feed.get_ohlcv_arrays(symbol, "15m", limit=200)
-                if not ohlcv.get("closes") or len(ohlcv["closes"]) < 50:
+                ohlcv = self.data_feed.get_ohlcv_arrays(symbol, active_tf, limit=200)
+                if not ohlcv.get("closes") or len(ohlcv["closes"]) < 30:
                     continue
 
-                # Detect regime
                 regime = "QUIET"
                 try:
                     regime = self.regime_switcher.detect_regime(
@@ -585,21 +822,49 @@ class AutonomousTradingLoop:
                 except Exception:
                     pass
 
-                # Evaluate ML Predictor once per symbol so Chart Vision + OMS share it
-                ml_prediction = None
-                if self.ml_predictor and len(ohlcv.get("closes") or []) >= 100:
+                intraday_ctx = None
+                if getattr(self, "intraday_trader", None):
                     try:
-                        ml_prediction = self.ml_predictor.predict(
-                            ohlcv["closes"],
-                            ohlcv["highs"],
-                            ohlcv["lows"],
-                            ohlcv.get("volumes", []),
-                            ohlcv.get("opens", ohlcv["closes"]),
-                        )
+                        intraday_ctx = self.intraday_trader.compute_intraday_levels(bars, market=market)
+                        intraday_ctx["index_bias"] = index_bias
+                        self._latest_intraday_context[symbol] = intraday_ctx
+                    except Exception as ic_err:
+                        self.logger.debug(f"Intraday context skipped for {symbol}: {ic_err}")
+
+                ml_prediction = None
+                if self.ml_predictor:
+                    try:
+                        ml_bars = self.data_feed.get_latest_bars(symbol, active_tf, limit=1500) or bars
+                        if len(ml_bars) >= 60:
+                            ml_ohlcv = self.data_feed.get_ohlcv_arrays(symbol, active_tf, limit=len(ml_bars))
+                            if len(ml_ohlcv.get("closes") or []) != len(ml_bars):
+                                ml_ohlcv = {
+                                    "opens": [b["open"] for b in ml_bars],
+                                    "highs": [b["high"] for b in ml_bars],
+                                    "lows": [b["low"] for b in ml_bars],
+                                    "closes": [b["close"] for b in ml_bars],
+                                    "volumes": [b.get("volume", 0.0) for b in ml_bars],
+                                }
+                            htf_tf = "1h" if active_tf in ("1m", "5m", "15m") else ("1d" if active_tf in ("30m", "1h") else None)
+                            htf_bars = self.data_feed.get_latest_bars(symbol, htf_tf, limit=240) if htf_tf else None
+                            ml_ts = [int(b.get("timestamp", b.get("time", 0))) for b in ml_bars]
+                            ml_prediction = self.ml_predictor.predict(
+                                ml_ohlcv["closes"],
+                                ml_ohlcv["highs"],
+                                ml_ohlcv["lows"],
+                                ml_ohlcv.get("volumes", []),
+                                ml_ohlcv.get("opens", ml_ohlcv["closes"]),
+                                symbol=symbol,
+                                timeframe=active_tf,
+                                timestamps=ml_ts,
+                                market="INDIA" if market == "IND" else "USA",
+                                index_bars=bench_bars,
+                                htf_bars=htf_bars,
+                                intraday_context=intraday_ctx,
+                            )
                     except Exception as ml_err:
                         self.logger.debug(f"ML prediction skipped for {symbol}: {ml_err}")
 
-                # Evaluate trained Chart Vision (EfficientNet-B0 + YOLOv8s + Confluence)
                 chart_vision = None
                 try:
                     from agent.trading.chart_vision_bridge import evaluate_ohlcv_chart_vision
@@ -608,28 +873,75 @@ class AutonomousTradingLoop:
                     chart_vision = evaluate_ohlcv_chart_vision(
                         ohlcv,
                         symbol=symbol,
-                        timeframe="15m",
+                        timeframe=active_tf,
                         timestamps=ts_list,
                         ml_prediction=ml_prediction,
                         regime=regime,
+                        intraday_context=intraday_ctx,
                     )
                     if chart_vision and chart_vision.get("available"):
                         self._latest_vision_by_symbol[symbol] = chart_vision
                 except Exception as cv_err:
                     self.logger.debug(f"Chart vision evaluation skipped for {symbol}: {cv_err}")
 
-                # Evaluate strategies
-                signals = self.strategy_engine.evaluate_all_strategies(
-                    symbol=symbol,
-                    ohlcv=ohlcv,
-                    regime=regime,
-                    current_bar_index=self._bar_counter,
-                    strategies_enabled=self.config["strategies_enabled"],
+                # Grade previous forecasts & log current live forecast for rolling Brier calibration
+                if getattr(self, "calibration_engine", None) and bars:
+                    try:
+                        self.calibration_engine.grade_against_bars(symbol, active_tf, bars)
+                        last_bar = bars[-1]
+                        bar_ts = int(last_bar.get("timestamp", last_bar.get("time", 0)))
+                        conf_res = (chart_vision or {}).get("confluence") or {}
+                        e_px = float(conf_res.get("entry_price") or (ml_prediction or {}).get("entry_price") or last_bar.get("close") or 0.0)
+                        s_px = float(conf_res.get("stop_price") or (ml_prediction or {}).get("stop_price") or 0.0)
+                        t_px = float(conf_res.get("target_price") or (ml_prediction or {}).get("target_price") or 0.0)
+                        ta_cached = self.ta_adapter.get_cached_analysis(symbol) if getattr(self, "ta_adapter", None) else None
+                        self.calibration_engine.record_prediction(
+                            symbol=symbol,
+                            timeframe=active_tf,
+                            bar_time=bar_ts,
+                            entry_price=e_px,
+                            stop_price=s_px,
+                            target_price=t_px,
+                            ml_prediction=ml_prediction,
+                            confluence=conf_res,
+                            chart_vision=chart_vision,
+                            ta_conviction=ta_cached.get("conviction") if ta_cached else None,
+                            lookforward=int((ml_prediction or {}).get("lookforward") or 10),
+                        )
+                    except Exception as cal_err:
+                        self.logger.debug(f"Calibration tracking skipped for {symbol}: {cal_err}")
+
+                signals = list(
+                    self.strategy_engine.evaluate_all_strategies(
+                        symbol=symbol,
+                        ohlcv=ohlcv,
+                        regime=regime,
+                        current_bar_index=self._bar_counter,
+                        strategies_enabled=self.config["strategies_enabled"],
+                    )
+                    or []
                 )
 
-                # Process signals through 16-gate OMS
+                if getattr(self, "intraday_trader", None):
+                    try:
+                        id_setup = self.intraday_trader.generate_daytrade_setup(
+                            symbol=symbol,
+                            bars=bars,
+                            regime=regime,
+                            market=market,
+                            index_bars=bench_bars,
+                            chart_vision=chart_vision,
+                        )
+                        if id_setup:
+                            signals.append(id_setup)
+                    except Exception as id_err:
+                        self.logger.debug(f"Intraday setup skipped for {symbol}: {id_err}")
+
                 for signal in signals:
-                    # Enrich signal with multi-source data including Chart Vision & A+ Confluence
+                    if not self._can_open_book_position("intraday", symbol):
+                        break
+                    signal.setdefault("book_type", "intraday")
+                    signal.setdefault("timeframe", active_tf)
                     signal = self._enrich_signal(
                         signal,
                         symbol,
@@ -637,17 +949,53 @@ class AutonomousTradingLoop:
                         chart_vision=chart_vision,
                         ohlcv=ohlcv,
                         ml_prediction=ml_prediction,
+                        intraday_context=intraday_ctx,
                     )
 
                     result = self.order_manager.process_signal(signal)
                     if result.get("status") == "EXECUTED":
-                        self.logger.info(f"Trade executed: {symbol} {signal['direction']}")
+                        self.logger.info(f"Intraday trade executed: {symbol} {signal['direction']} ({signal.get('strategy_name')})")
                         if _trading_events:
                             _trading_events.signal_fired(signal)
                             _trading_events.trade_executed(result)
 
             except Exception as e:
                 self.logger.error(f"Error processing {symbol}: {e}")
+
+    def _process_long_term_book(self) -> None:
+        """Scan broad market + run Big-LLM investment thesis research + execute qualified long-term entries."""
+        if not getattr(self, "long_term_research", None) or not self._book_enabled("long_term"):
+            return
+        market = str(self.config.get("market", "USA")).upper()
+        try:
+            min_conv = float(self.config.get("min_long_term_conviction", 72.0))
+            min_growth = float(self.config.get("min_long_term_growth", 65.0))
+            lt_signals = self.long_term_research.generate_long_term_signals(
+                market=market,
+                min_conviction=min_conv,
+                min_growth_score=min_growth,
+            )
+            for sig in lt_signals:
+                sym = str(sig.get("symbol", "")).upper()
+                if not sym or not self._can_open_book_position("long_term", sym):
+                    continue
+                sig["book_type"] = "long_term"
+                sig.setdefault("timeframe", "1d")
+                daily_ohlcv = self.data_feed.get_ohlcv_arrays(sym, "1d", limit=120) if self.data_feed else None
+                enriched = self._enrich_signal(
+                    sig,
+                    sym,
+                    "TRENDING_UP",
+                    ohlcv=daily_ohlcv if (daily_ohlcv and len(daily_ohlcv.get("closes") or []) >= 20) else None,
+                )
+                result = self.order_manager.process_signal(enriched)
+                if result.get("status") == "EXECUTED":
+                    self.logger.info(f"Long-term investment executed: {sym} (conviction={sig.get('conviction')})")
+                    if _trading_events:
+                        _trading_events.signal_fired(enriched)
+                        _trading_events.trade_executed(result)
+        except Exception as exc:
+            self.logger.error(f"Long-term book processing failed: {exc}")
 
     def _hourly_tasks(self) -> None:
         """Tasks that run every hour."""
@@ -734,14 +1082,26 @@ class AutonomousTradingLoop:
         except Exception as e:
             self.logger.error(f"Earnings alert error: {e}")
 
+        # Refresh long-term stock research at market close
+        if self._book_enabled("long_term"):
+            self._process_long_term_book()
+
     def _is_daily_close(self) -> bool:
-        """Check if it's near US market close (4 PM ET)."""
+        """Check if it's near market close for active market (4:00 PM ET or 3:30 PM IST)."""
         try:
-            now = datetime.now(timezone.utc)
-            # US market close is ~20:00 UTC (4 PM ET during EDT)
-            return now.hour == 20 and now.minute < 15
+            from zoneinfo import ZoneInfo
+            market = str(self.config.get("market", "USA")).upper()
+            if market == "IND":
+                now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+                return now_ist.weekday() < 5 and now_ist.hour == 15 and 30 <= now_ist.minute < 45
+            now_et = datetime.now(ZoneInfo("America/New_York"))
+            return now_et.weekday() < 5 and now_et.hour == 16 and now_et.minute < 15
         except Exception:
-            return False
+            try:
+                now = datetime.now(timezone.utc)
+                return now.hour == 20 and now.minute < 15
+            except Exception:
+                return False
 
     # ══════════════════════════════════════════════════════════════
     # SHUTDOWN
@@ -774,16 +1134,34 @@ class AutonomousTradingLoop:
 
     def get_status(self) -> Dict[str, Any]:
         """Get current system status."""
+        intraday_pos = self._get_book_positions("intraday")
+        long_term_pos = self._get_book_positions("long_term")
         status = {
             "running": self._thread.is_alive() if self._thread else False,
             "shutdown_requested": self._shutdown,
             "mode": self.config["mode"],
+            "market": self.config.get("market", "USA"),
+            "book_mode": self.config.get("book_mode", "dual"),
+            "intraday_timeframe": self.config.get("intraday_timeframe", "5m"),
             "bar_counter": self._bar_counter,
             "symbols": self.config["symbols"],
             "strategies": self.config["strategies_enabled"],
             "broker": self.broker.get_status() if self.broker else {},
             "portfolio": self.database.get_portfolio_state() if self.database else {},
             "db_stats": self.database.get_db_stats() if self.database else {},
+            "index_bias": self._latest_index_bias,
+            "books": {
+                "intraday": {
+                    "allocation_pct": float(self.config.get("intraday_allocation_pct", 0.30)),
+                    "open_positions": len(intraday_pos),
+                    "max_positions": int(self.config.get("max_intraday_positions", 3)),
+                },
+                "long_term": {
+                    "allocation_pct": float(self.config.get("long_term_allocation_pct", 0.70)),
+                    "open_positions": len(long_term_pos),
+                    "max_positions": int(self.config.get("max_long_term_positions", 5)),
+                },
+            },
         }
 
         # Add new engine statuses
@@ -808,6 +1186,7 @@ class AutonomousTradingLoop:
         chart_vision: Optional[Dict[str, Any]] = None,
         ohlcv: Optional[Dict[str, Any]] = None,
         ml_prediction: Optional[Dict[str, Any]] = None,
+        intraday_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Enrich a raw strategy signal with:
@@ -820,22 +1199,45 @@ class AutonomousTradingLoop:
         direction = signal.get("direction", "LONG")
         strategy = signal.get("strategy_name", "")
 
-        # 1. TradingAgents conviction
+        # 1. TradingAgents conviction (cache-first so fast 5m execution is never stalled)
         if getattr(self, "ta_adapter", None) and self.ta_adapter.is_available:
             try:
-                ta_result = self.ta_adapter.analyze(symbol)
-                signal["ta_conviction"] = ta_result.get("conviction", 0.5)
-                signal["ta_direction"] = ta_result.get("direction", "HOLD")
+                is_long_term = str(signal.get("book_type") or "").lower() == "long_term"
+                ta_result = self.ta_adapter.get_cached_analysis(symbol)
+                if ta_result is None and is_long_term:
+                    ta_result = self.ta_adapter.analyze(symbol)
+                elif ta_result is None and not getattr(self, "_ta_bg_pending", set()).__contains__(symbol):
+                    pending = getattr(self, "_ta_bg_pending", set())
+                    self._ta_bg_pending = pending
+                    pending.add(symbol)
+                    def _bg_refresh(sym=symbol):
+                        try:
+                            self.ta_adapter.analyze(sym)
+                        finally:
+                            pending.discard(sym)
+                    threading.Thread(target=_bg_refresh, daemon=True).start()
+                if ta_result:
+                    signal["ta_conviction"] = ta_result.get("conviction", 0.5)
+                    signal["ta_direction"] = ta_result.get("direction", "HOLD")
             except Exception as e:
                 self.logger.debug(f"TA enrichment failed: {e}")
 
-        # 2. Historical win rate from Learning Engine
+        # 2. Historical win rate & live Brier calibration weights
         if getattr(self, "learning_engine", None):
             try:
                 win_rate = self.learning_engine.get_historical_win_rate(strategy, regime)
                 signal["historical_win_rate"] = win_rate
             except Exception as e:
                 self.logger.debug(f"Learning engine lookup failed: {e}")
+
+        if getattr(self, "calibration_engine", None):
+            try:
+                cal_summary = self.calibration_engine.get_summary(symbol=symbol, timeframe=signal.get("timeframe"))
+                signal["calibration_weights"] = cal_summary.get("adaptive_weights")
+                signal["calibration_gate_passed"] = bool(cal_summary.get("calibration_gate_passed", True))
+                signal["calibration_brier"] = cal_summary.get("brier_score")
+            except Exception as cal_exc:
+                self.logger.debug(f"Calibration enrichment skipped: {cal_exc}")
 
         # 3. Chart Vision confirmation (YOLOv8s + EfficientNet-B0)
         if chart_vision and chart_vision.get("available"):
@@ -870,6 +1272,7 @@ class AutonomousTradingLoop:
                     entry_price=float(signal.get("entry_price") or 0.0),
                     stop_price=float(signal.get("stop_price") or 0.0),
                     target_price=float(signal.get("target_price") or 0.0),
+                    intraday_context=intraday_context,
                 )
                 if conf_res.get("available"):
                     signal["confluence_score"] = conf_res["confluence_score"]

@@ -9,6 +9,7 @@ import {
   computeEMA,
   computeBollinger,
   computeVWAP,
+  reconcileViewportOnCandlesUpdate,
 } from '../drawingMath';
 import {
   Pt,
@@ -340,6 +341,54 @@ console.log('Test 7: Undo stack and Delete logic...');
   assert.equal(list.length, 0);
 
   console.log('✓ Undo and Delete operations verified');
+}
+
+// 8. ZOOM & PAN VIEWPORT PRESERVATION ACROSS NEW CANDLES
+console.log('Test 8: Viewport zoom & pan preservation across new candles...');
+{
+  const mkSeries = (startSec: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      time: startSec + i * 300,
+      open: 100 + i,
+      high: 102 + i,
+      low: 99 + i,
+      close: 101 + i,
+      volume: 1000,
+    }));
+
+  const prev200 = mkSeries(1700000000, 200);
+  // Rolling 200-bar window where oldest bar drops and 1 new candle starts at end
+  const rolling200 = mkSeries(1700000000 + 300, 200);
+
+  // Case A: User zoomed in on last 25 candles (175..199) -> must keep 25-bar zoom, NOT zoom out to 200!
+  const zoomedLive = reconcileViewportOnCandlesUpdate({ startIdx: 175, endIdx: 199 }, prev200, rolling200, false);
+  assert.equal(zoomedLive.isNewSeries, false);
+  assert.equal(zoomedLive.range.endIdx - zoomedLive.range.startIdx, 24);
+  assert.equal(zoomedLive.range.endIdx, 199);
+
+  // Case B: User zoomed & panned back into history (80..104) -> rolling drop shifts indices -1 to lock same timestamps!
+  const zoomedHist = reconcileViewportOnCandlesUpdate({ startIdx: 80, endIdx: 104 }, prev200, rolling200, false);
+  assert.equal(zoomedHist.isNewSeries, false);
+  assert.equal(zoomedHist.range.startIdx, 79);
+  assert.equal(zoomedHist.range.endIdx, 103);
+  assert.equal(rolling200[zoomedHist.range.startIdx].time, prev200[80].time);
+
+  // Case C: Symbol/timeframe switch resets to full dataset
+  const otherSeries = mkSeries(1800000000, 120);
+  const switched = reconcileViewportOnCandlesUpdate({ startIdx: 175, endIdx: 199 }, prev200, otherSeries, true);
+  assert.equal(switched.isNewSeries, true);
+  assert.equal(switched.range.startIdx, 0);
+  assert.equal(switched.range.endIdx, 119);
+
+  // Separate level toggles exist independently of aiLevels
+  assert.equal('pdhPdl' in DEFAULT_BB_INDICATORS, true);
+  assert.equal('orbLevels' in DEFAULT_BB_INDICATORS, true);
+  assert.equal('rekhaSr' in DEFAULT_BB_INDICATORS, true);
+  assert.equal('candlePatterns' in DEFAULT_BB_INDICATORS, true);
+  assert.equal(DEFAULT_ML_INDICATORS.pdhPdl, true);
+  assert.equal(DEFAULT_BB_INDICATORS.pdhPdl, false);
+
+  console.log('✓ Zoom span, historical timestamps, and series switch verified');
 }
 
 console.log('\n========================================');

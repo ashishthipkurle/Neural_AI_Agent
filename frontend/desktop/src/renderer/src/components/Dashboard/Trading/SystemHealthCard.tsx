@@ -19,7 +19,12 @@ export default function SystemHealthCard() {
         {health.running ? (
           <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-emerald-50 text-[#0f9d74] border border-emerald-200">
             <span className="w-1.5 h-1.5 rounded-full bg-[#0f9d74] animate-pulse" />
-            Online
+            Running
+          </span>
+        ) : health.wsConnected ? (
+          <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-sky-50 text-[#0369a1] border border-sky-200">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#0369a1]" />
+            Standby
           </span>
         ) : (
           <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-rose-50 text-[#e5484d] border border-rose-200">

@@ -15,13 +15,31 @@ def get_repo_root() -> Path:
     return get_backend_root().parent
 
 
+def _is_writable_dir(dir_path: Path) -> bool:
+    """Return True if `dir_path` can be created and written to on disk."""
+    try:
+        dir_path.mkdir(parents=True, exist_ok=True)
+        probe = dir_path / f".write_probe_{os.getpid()}"
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def get_runtime_data_root() -> Path:
     """Return the canonical runtime data folder (`backend/data/runtime` or `%LOCALAPPDATA%/Shilpi/data`)."""
     if getattr(sys, "frozen", False):
+        candidates = []
         local_app = os.environ.get("LOCALAPPDATA")
         if local_app:
-            return Path(local_app) / "Shilpi" / "data"
-        return Path(tempfile.gettempdir()) / "Shilpi" / "data"
+            candidates.append(Path(local_app) / "Shilpi" / "data")
+        candidates.append(Path(tempfile.gettempdir()) / "Shilpi" / "data")
+        for cand in candidates:
+            if _is_writable_dir(cand):
+                return cand
+        return candidates[-1]
     return get_backend_root() / "data" / "runtime"
 
 
@@ -80,10 +98,7 @@ def resolve_writable_data_file(rel_path: str, unpacked_default: Path | str | Non
     candidates.append(Path(tempfile.gettempdir()) / "Shilpi" / "data")
 
     for base in candidates:
-        try:
-            target = base / clean_rel
-            target.parent.mkdir(parents=True, exist_ok=True)
+        target = base / clean_rel
+        if _is_writable_dir(target.parent):
             return str(target)
-        except OSError:
-            continue
     return str(runtime_default)

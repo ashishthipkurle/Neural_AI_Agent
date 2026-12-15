@@ -4,10 +4,19 @@
  */
 import { WebSocketServer, WebSocket } from 'ws'
 import * as pty from 'node-pty'
+import { app } from 'electron'
+import { existsSync } from 'fs'
 import os from 'os'
 import { findFreeLocalPort, setRuntimePort } from '../services/daemonLifecycle'
 
-const DEFAULT_CWD = 'D:\\All Projects\\My AI Agent\\generated'
+const DEV_DEFAULT_CWD = 'D:\\All Projects\\My AI Agent\\generated'
+
+function resolveDefaultTerminalCwd(): string {
+    if (!app.isPackaged && existsSync(DEV_DEFAULT_CWD)) {
+        return DEV_DEFAULT_CWD
+    }
+    return os.homedir()
+}
 
 interface TerminalSession {
     ws: WebSocket
@@ -48,7 +57,7 @@ export class TerminalWebSocketServer {
 
             const ptyProcess = pty.spawn(shell, ['-NoLogo', '-NoExit'], {
                 name: 'xterm-256color',
-                cwd: DEFAULT_CWD,
+                cwd: resolveDefaultTerminalCwd(),
                 env: {
                     ...process.env,
                     TERM: 'xterm-256color',

@@ -2,6 +2,7 @@ import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { TrendingUp } from 'lucide-react';
 import EmptyState from './EmptyState';
 import { getBackendBaseUrl } from '../../../lib/backendUrl';
+import { useTradingStore } from '../../../store/tradingStore';
 
 // ── Types ────────────────────────────────────────────────────
 interface EquityPoint {
@@ -26,25 +27,31 @@ const API_REM = true; void API_REM;
 
 // ── Component ────────────────────────────────────────────────
 export default function EquityCurveChart({ className = '' }: EquityCurveChartProps) {
+  const market = useTradingStore((s) => s.market);
+  const currency = market === 'IND' ? '₹' : '$';
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [data, setData] = useState<EquityPoint[]>([]);
   const [benchmarkData, setBenchmarkData] = useState<BenchmarkPoint[]>([]);
   const [range, setRange] = useState<TimeRange>('ALL');
-  const [showBenchmark, setShowBenchmark] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [showBenchmark] = useState(false);
+  const [sizeRev, setSizeRev] = useState(0);
 
   // Fetch equity curve data
   const fetchData = useCallback(async () => {
-    setLoading(true);
+    if (document.hidden) return;
     try {
-      const res = await fetch(`${getBackendBaseUrl()}/api/trading/equity-curve?limit=500`);
+      const res = await fetch(`${getBackendBaseUrl()}/api/trading/equity-curve?limit=500`, {
+        signal: AbortSignal.timeout(4500),
+      });
       if (res.ok) {
         const json = await res.json();
         setData(json.data || []);
       }
       try {
-        const bRes = await fetch(`${getBackendBaseUrl()}/api/trading/benchmark?symbol=SPY&limit=500`);
+        const bRes = await fetch(`${getBackendBaseUrl()}/api/trading/benchmark?symbol=SPY&limit=500`, {
+          signal: AbortSignal.timeout(4500),
+        });
         if (bRes.ok) {
           const bJson = await bRes.json();
           setBenchmarkData(bJson.data || []);
@@ -54,9 +61,15 @@ export default function EquityCurveChart({ className = '' }: EquityCurveChartPro
       }
     } catch (e) {
       console.error('Failed to fetch equity curve:', e);
-    } finally {
-      setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setSizeRev((v) => v + 1));
+    ro.observe(el);
+    return () => ro.disconnect();
   }, []);
 
   useEffect(() => {
@@ -132,7 +145,7 @@ export default function EquityCurveChart({ className = '' }: EquityCurveChartPro
       ctx.fillStyle = '#8a879c';
       ctx.font = '10px "Geist Mono", monospace';
       ctx.textAlign = 'right';
-      ctx.fillText(`$${val.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, PAD_LEFT - 6, y + 3);
+      ctx.fillText(`${currency}${val.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, PAD_LEFT - 6, y + 3);
     }
 
     // Soft gradient fill
@@ -177,7 +190,7 @@ export default function EquityCurveChart({ className = '' }: EquityCurveChartPro
       ctx.stroke();
       ctx.restore();
     }
-  }, [filteredData, benchmarkData, showBenchmark]);
+  }, [filteredData, benchmarkData, showBenchmark, currency, sizeRev]);
 
   const ranges: TimeRange[] = ['1D', '1W', '1M', '3M', 'YTD', 'ALL'];
 

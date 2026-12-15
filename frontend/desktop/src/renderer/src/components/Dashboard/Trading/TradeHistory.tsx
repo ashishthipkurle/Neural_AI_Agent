@@ -1,6 +1,6 @@
 import React from 'react';
 import { History, TrendingUp, TrendingDown } from 'lucide-react';
-import { TradeRecord } from '../../../store/tradingStore';
+import { TradeRecord, useTradingStore } from '../../../store/tradingStore';
 
 interface Props {
   trades: TradeRecord[];
@@ -8,6 +8,8 @@ interface Props {
 }
 
 const TradeHistory: React.FC<Props> = ({ trades, stats }) => {
+  const market = useTradingStore((s) => s.market);
+  const currency = market === 'IND' ? '₹' : '$';
   return (
     <div className="glass-surface border border-[rgba(22,21,40,0.08)] rounded-[18px] p-3.5 shadow-glass flex flex-col select-none">
       {/* Header */}
@@ -18,7 +20,7 @@ const TradeHistory: React.FC<Props> = ({ trades, stats }) => {
           <span className="text-[#6d6b80]">{stats.total} trades</span>
           <span className="text-[#0f9d74] font-semibold">{stats.win_rate}% win</span>
           <span className={`font-semibold tabular-nums ${stats.total_net_pnl >= 0 ? 'text-[#0f9d74]' : 'text-[#e5484d]'}`}>
-            {stats.total_net_pnl >= 0 ? '+' : ''}${stats.total_net_pnl.toFixed(2)}
+            {stats.total_net_pnl >= 0 ? '+' : '-'}{currency}{Math.abs(stats.total_net_pnl).toFixed(2)}
           </span>
         </div>
       </div>
@@ -53,10 +55,10 @@ const TradeHistory: React.FC<Props> = ({ trades, stats }) => {
                         {t.direction}
                       </span>
                     </td>
-                    <td className="py-1.5 px-1 text-right text-[#6d6b80]">${t.entry_price.toFixed(2)}</td>
-                    <td className="py-1.5 px-1 text-right text-[#6d6b80]">${t.exit_price.toFixed(2)}</td>
+                    <td className="py-1.5 px-1 text-right text-[#6d6b80]">{currency}{t.entry_price.toFixed(2)}</td>
+                    <td className="py-1.5 px-1 text-right text-[#6d6b80]">{currency}{t.exit_price.toFixed(2)}</td>
                     <td className={`py-1.5 px-1 text-right font-bold tabular-nums ${isWin ? 'text-[#0f9d74]' : 'text-[#e5484d]'}`}>
-                      {isWin ? '+' : ''}${t.net_pnl.toFixed(2)}
+                      {isWin ? '+' : '-'}{currency}{Math.abs(t.net_pnl).toFixed(2)}
                     </td>
                     <td className={`py-1.5 px-1 text-right tabular-nums ${t.r_achieved >= 0 ? 'text-[#0f9d74]' : 'text-[#e5484d]'}`}>
                       {t.r_achieved.toFixed(2)}R

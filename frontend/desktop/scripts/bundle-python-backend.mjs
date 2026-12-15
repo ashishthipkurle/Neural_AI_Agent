@@ -66,11 +66,40 @@ export function buildPyInstallerArgs({
         'sqlite3',
         'websockets',
         'httpx',
+        'numpy',
+        'pandas',
+        'scipy',
+        'scipy.stats',
+        'sklearn',
+        'sklearn.ensemble',
+        'sklearn.preprocessing',
+        'matplotlib',
+        'matplotlib.backends.backend_agg',
+        'PIL',
+        'PIL.Image',
+        'onnxruntime',
+        'yfinance',
+        'curl_cffi',
+        'bs4',
+        'lxml',
+        'requests',
+        'psutil',
+        'pytz',
+        'dotenv',
+        'markdown_it',
+        'pydantic',
+        'tradingagents',
+        'langchain_core',
+        'langchain_openai',
+        'langchain_anthropic',
+        'langchain_google_genai',
+        'langgraph',
     ];
     const fullMl = process.env.SHILPI_BUNDLE_FULL_ML === '1';
+    // Keep UI-toolkit/notebook/heavy-DL packages out unless SHILPI_BUNDLE_FULL_ML=1,
+    // but retain scientific/ML/vision runtime packages imported by `agent.trading`.
     const excludes = [
         'tkinter',
-        'matplotlib',
         'PyQt5',
         'PyQt6',
         'PySide2',
@@ -87,6 +116,23 @@ export function buildPyInstallerArgs({
         'traitlets',
         'tornado',
         'zmq',
+        'sphinx',
+        'docutils',
+        'babel',
+        'tables',
+        'h5py',
+        'qtpy',
+        'fsspec',
+        'distributed',
+        'lz4',
+        'numexpr',
+        'opentelemetry',
+        'seaborn',
+        'spyder',
+        'pylint',
+        'mypy',
+        'black',
+        'bottleneck',
         ...(fullMl
             ? []
             : [
@@ -97,13 +143,10 @@ export function buildPyInstallerArgs({
                   'tensorboard',
                   'keras',
                   'jax',
-                  'scipy',
-                  'pandas',
                   'pyarrow',
                   'numba',
                   'llvmlite',
                   'sympy',
-                  'sklearn',
                   'statsmodels',
                   'patsy',
                   'skimage',
@@ -130,7 +173,6 @@ export function buildPyInstallerArgs({
                   'astropy',
                   'dask',
                   'xarray',
-                  'lxml',
                   'jieba',
                   'grpc',
                   'mistune',
@@ -140,7 +182,6 @@ export function buildPyInstallerArgs({
                   'chromadb',
                   'playwright',
                   'selenium',
-                  'numexpr',
                   'agent.tests',
                   'agent.vision',
                   'agent.voice',
@@ -151,12 +192,17 @@ export function buildPyInstallerArgs({
     ];
 
     const collectStaticPyModules = (pkgName) => {
-        const pkgDir = path.join(rootDir, ...pkgName.split('.'));
+        const pkgDir = path.join(backendRoot, ...pkgName.split('.'));
         if (!fs.existsSync(pkgDir)) return [];
         const out = [pkgName];
         const walk = (dir, prefix) => {
             for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-                if (entry.name.startsWith('.') || entry.name === '__pycache__' || entry.name === 'tests') {
+                if (
+                    entry.name.startsWith('.') ||
+                    entry.name === '__pycache__' ||
+                    entry.name === 'tests' ||
+                    entry.name === 'training'
+                ) {
                     continue;
                 }
                 const full = path.join(dir, entry.name);
@@ -185,6 +231,7 @@ export function buildPyInstallerArgs({
         'agent.learning',
         'agent.graph',
         'agent.api',
+        'agent.trading',
     ];
 
     if (!fullMl) {
@@ -210,11 +257,12 @@ export function buildPyInstallerArgs({
         }
     }
 
+    const cleanCache = process.argv.includes('--clean') || process.env.SHILPI_PYINSTALLER_CLEAN === '1';
     const args = [
         '-m',
         'PyInstaller',
         '--noconfirm',
-        '--clean',
+        ...(cleanCache ? ['--clean'] : []),
         '--onedir',
         '--console',
         '--noupx',
@@ -229,12 +277,29 @@ export function buildPyInstallerArgs({
         '--paths',
         backendRoot,
     ];
+    const localTaDir = path.join(backendRoot, 'libs', 'TradingAgents');
+    if (fs.existsSync(localTaDir)) {
+        args.push('--paths', localTaDir);
+        const taPkgDir = path.join(localTaDir, 'tradingagents');
+        if (fs.existsSync(taPkgDir)) {
+            args.push('--add-data', `${taPkgDir}${path.delimiter}tradingagents`);
+            args.push('--collect-submodules', 'tradingagents');
+        }
+    }
     if (fullMl) {
         args.push('--collect-submodules', 'agent');
     }
     const agentConfigDir = path.join(backendRoot, 'agent', 'config');
     if (fs.existsSync(agentConfigDir)) {
         args.push('--add-data', `${agentConfigDir}${path.delimiter}agent/config`);
+    }
+    const tradingModelsDir = path.join(backendRoot, 'agent', 'trading', 'models');
+    if (fs.existsSync(tradingModelsDir)) {
+        for (const f of fs.readdirSync(tradingModelsDir)) {
+            if (/\.(onnx|json|ya?ml)$/i.test(f)) {
+                args.push('--add-data', `${path.join(tradingModelsDir, f)}${path.delimiter}agent/trading/models`);
+            }
+        }
     }
     for (const metaPkg of installedMetadataPackages) {
         args.push('--copy-metadata', metaPkg);
@@ -249,7 +314,25 @@ export function buildPyInstallerArgs({
     return args;
 }
 
-export function detectInstalledMetadataPackages(pythonBin, candidates = ['fastapi', 'uvicorn', 'pydantic', 'litellm', 'httpx']) {
+export function detectInstalledMetadataPackages(
+    pythonBin,
+    candidates = [
+        'fastapi',
+        'uvicorn',
+        'pydantic',
+        'litellm',
+        'httpx',
+        'yfinance',
+        'curl_cffi',
+        'onnxruntime',
+        'pandas',
+        'scikit-learn',
+        'scipy',
+        'matplotlib',
+        'langgraph',
+        'langchain-core',
+    ]
+) {
     try {
         const probeCode = [
             'import importlib.metadata, json',

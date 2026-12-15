@@ -1,6 +1,6 @@
 import { IpcMain, dialog, shell, BrowserWindow, Notification, app } from 'electron'
 import { exec } from 'child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, promises as fsPromises, readFileSync, renameSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { promisify } from 'util'
 import { safeSendToWindow } from '../utils/safeIpcSend'
@@ -327,32 +327,66 @@ export function registerSystemHandlers(
     })
 
     const workbenchStatePath = (): string => join(app.getPath('userData'), 'shilpi-workbench-state.json')
-
-    const readWorkbenchState = (): {
+    type WorkbenchStateSnapshot = {
         projectPages?: unknown[]
         activeProjectPageId?: string
         chatsByKey?: Record<string, unknown>
         updatedAt?: number
-    } => {
+    }
+    let workbenchStateCache: WorkbenchStateSnapshot | null = null
+    let workbenchSaveQueue: Promise<void> = Promise.resolve()
+
+    const readWorkbenchStateAsync = async (): Promise<WorkbenchStateSnapshot> => {
+        if (workbenchStateCache) return workbenchStateCache
         try {
             const p = workbenchStatePath()
-            if (!existsSync(p)) return {}
-            const raw = JSON.parse(readFileSync(p, 'utf8'))
-            return raw && typeof raw === 'object' ? raw : {}
+            if (!existsSync(p)) {
+                workbenchStateCache = {}
+                return workbenchStateCache
+            }
+            const rawText = await fsPromises.readFile(p, 'utf8')
+            const raw = JSON.parse(rawText)
+            const resolved: WorkbenchStateSnapshot = raw && typeof raw === 'object' ? raw : {}
+            workbenchStateCache = resolved
+            return resolved
         } catch {
-            return {}
+            const empty: WorkbenchStateSnapshot = {}
+            workbenchStateCache = empty
+            return empty
         }
     }
 
+    const readWorkbenchState = (): WorkbenchStateSnapshot => {
+        if (workbenchStateCache) return workbenchStateCache
+        try {
+            const p = workbenchStatePath()
+            if (!existsSync(p)) {
+                workbenchStateCache = {}
+                return workbenchStateCache
+            }
+            const raw = JSON.parse(readFileSync(p, 'utf8'))
+            const resolved: WorkbenchStateSnapshot = raw && typeof raw === 'object' ? raw : {}
+            workbenchStateCache = resolved
+            return resolved
+        } catch {
+            const empty: WorkbenchStateSnapshot = {}
+            workbenchStateCache = empty
+            return empty
+        }
+    }
+
+    // Pre-warm cache off the sync IPC path right after handlers register
+    void readWorkbenchStateAsync().catch(() => undefined)
+
     ipcMain.removeHandler('system:loadWorkbenchState')
-    ipcMain.handle('system:loadWorkbenchState', () => {
-        return readWorkbenchState()
+    ipcMain.handle('system:loadWorkbenchState', async () => {
+        return await readWorkbenchStateAsync()
     })
 
     ipcMain.removeHandler('system:saveWorkbenchState')
     ipcMain.handle(
         'system:saveWorkbenchState',
-        (
+        async (
             _,
             patch: {
                 projectPages?: unknown[]
@@ -362,13 +396,12 @@ export function registerSystemHandlers(
         ) => {
             try {
                 const p = workbenchStatePath()
-                mkdirSync(app.getPath('userData'), { recursive: true })
                 const existing = readWorkbenchState()
                 const mergedChats: Record<string, unknown> = {
                     ...(existing.chatsByKey && typeof existing.chatsByKey === 'object' ? existing.chatsByKey : {}),
                     ...(patch?.chatsByKey && typeof patch.chatsByKey === 'object' ? patch.chatsByKey : {}),
                 }
-                const next = {
+                const next: WorkbenchStateSnapshot = {
                     projectPages:
                         Array.isArray(patch?.projectPages) && patch.projectPages.length > 0
                             ? patch.projectPages
@@ -380,9 +413,17 @@ export function registerSystemHandlers(
                     chatsByKey: mergedChats,
                     updatedAt: Date.now(),
                 }
-                const tmp = `${p}.tmp`
-                writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
-                renameSync(tmp, p)
+                workbenchStateCache = next
+                const serialized = JSON.stringify(next)
+                workbenchSaveQueue = workbenchSaveQueue
+                    .catch(() => undefined)
+                    .then(async () => {
+                        await fsPromises.mkdir(app.getPath('userData'), { recursive: true })
+                        const tmp = `${p}.tmp`
+                        await fsPromises.writeFile(tmp, serialized, 'utf8')
+                        await fsPromises.rename(tmp, p)
+                    })
+                await workbenchSaveQueue
                 return { ok: true }
             } catch (err: any) {
                 return { ok: false, error: err?.message || String(err) }

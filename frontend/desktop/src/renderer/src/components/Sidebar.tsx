@@ -4,7 +4,6 @@ import {
   Search,
   ChevronDown,
   Trash2,
-  X,
   PanelLeftClose,
   PanelLeftOpen,
   MessageSquare,
@@ -219,15 +218,6 @@ export default function Sidebar({
             <PanelLeftClose size={17} />
           </button>
         )}
-
-        {/* Mobile close button */}
-        <button
-          onClick={onCloseMobile}
-          className="md:hidden sidebar-collapse-btn"
-          aria-label="Close drawer"
-        >
-          <X size={17} />
-        </button>
       </div>
 
       {/* 2. Search chats with Ctrl+K keycap */}

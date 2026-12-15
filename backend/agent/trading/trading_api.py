@@ -23,7 +23,7 @@ import threading
 from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel
 
 logger = logging.getLogger("TradingAPI")
@@ -40,7 +40,16 @@ def set_trading_loop(loop):
 
 
 def _get_loop():
-    """Get the trading loop, raise 503 if not initialized."""
+    """Get the trading loop, initializing lazily if startup warmup is still in progress."""
+    global _trading_loop
+    if _trading_loop is None:
+        with _trading_lock:
+            if _trading_loop is None:
+                try:
+                    from agent.api_server import _get_autonomous_loop
+                    _trading_loop = _get_autonomous_loop()
+                except Exception:
+                    _trading_loop = None
     if _trading_loop is None:
         raise HTTPException(status_code=503, detail="Trading system not initialized")
     return _trading_loop
@@ -144,19 +153,30 @@ async def get_trades(limit: int = 100):
 
 @router.get("/equity-curve")
 async def get_equity_curve(limit: int = 500):
-    """Get equity curve data points for charting."""
+    """Get equity curve data points for charting (seeds baseline points if empty)."""
     loop = _get_loop()
     db = loop.database
     if not db:
         raise HTTPException(status_code=503, detail="Database not available")
-    return {"data": db.get_equity_curve(limit=limit)}
+    points = db.get_equity_curve(limit=limit) or []
+    if len(points) < 2:
+        state = db.get_portfolio_state() or {}
+        eq = float(state.get("equity") or loop.config.get("initial_capital", 10000.0))
+        cash = float(state.get("cash") or eq)
+        dd = float(state.get("drawdown_pct") or 0.0)
+        import time as _t
+        now = _t.time()
+        if not points:
+            points = [{"timestamp": now - 300, "equity": eq, "cash": cash, "drawdown_pct": dd}]
+        points.append({"timestamp": now, "equity": eq, "cash": cash, "drawdown_pct": dd})
+    return {"data": points}
 
 
 # ── Strategy Stats ────────────────────────────────────────────
 
 @router.get("/strategy-stats")
 async def get_strategy_stats():
-    """Get strategy × regime aggregated statistics (for heatmap)."""
+    """Get strategy × regime aggregated statistics (with trade-history fallback)."""
     loop = _get_loop()
     if loop.learning_engine:
         stats = loop.learning_engine.get_strategy_regime_stats_list()
@@ -164,6 +184,21 @@ async def get_strategy_stats():
         stats = loop.database.get_strategy_regime_stats()
     else:
         stats = []
+    if not stats and loop.database:
+        agg: Dict[tuple, Dict[str, Any]] = {}
+        for tr in loop.database.get_trade_history(limit=500) or []:
+            strat = str(tr.get("strategy_name") or "intraday_vwap_pullback")
+            reg = str(tr.get("regime") or "INTRADAY")
+            key = (strat, reg)
+            bucket = agg.setdefault(key, {"strategy": strat, "regime": reg, "total_trades": 0, "wins": 0, "losses": 0, "avg_pnl": 0.0, "_sum": 0.0})
+            bucket["total_trades"] += 1
+            pnl = float(tr.get("net_pnl") or 0.0)
+            bucket["_sum"] += pnl
+            if pnl > 0:
+                bucket["wins"] += 1
+            else:
+                bucket["losses"] += 1
+        stats = [{k: v for k, v in b.items() if k != "_sum"} | {"avg_pnl": round(b["_sum"] / b["total_trades"], 2)} for b in agg.values()]
     return {"stats": stats}
 
 
@@ -192,53 +227,147 @@ async def get_llm_budget():
 # ── Start / Stop ──────────────────────────────────────────────
 
 @router.post("/start")
-async def start_trading(request: StartRequest):
-    """Start the autonomous trading loop."""
+async def start_trading(request: StartRequest = None):
+    """Start the autonomous trading loop (idempotent)."""
     loop = _get_loop()
 
     with _trading_lock:
         if loop._thread and loop._thread.is_alive():
-            raise HTTPException(status_code=409, detail="Trading loop already running")
+            return {
+                "status": "already_running",
+                "running": True,
+                "mode": loop.config.get("mode", "paper"),
+                "symbols": loop.config.get("symbols", []),
+            }
 
-        # Update config
-        if request.symbols:
-            loop.config["symbols"] = request.symbols
-        loop.config["mode"] = request.mode
-        loop.config["initial_capital"] = request.initial_capital
+        if request is not None:
+            if request.symbols:
+                loop.config["symbols"] = request.symbols
+            if request.mode:
+                loop.config["mode"] = request.mode
+            if request.initial_capital:
+                loop.config["initial_capital"] = request.initial_capital
 
         loop.start()
 
     return {
         "status": "started",
-        "mode": request.mode,
-        "symbols": loop.config["symbols"],
+        "running": True,
+        "mode": loop.config.get("mode", "paper"),
+        "symbols": loop.config.get("symbols", []),
     }
 
 
 @router.post("/stop")
 async def stop_trading():
-    """Stop the autonomous trading loop gracefully."""
+    """Stop the autonomous trading loop gracefully (idempotent)."""
     loop = _get_loop()
 
     with _trading_lock:
         if not loop._thread or not loop._thread.is_alive():
-            raise HTTPException(status_code=409, detail="Trading loop not running")
+            return {"status": "already_stopped", "running": False}
         loop.stop()
 
-    return {"status": "stopped"}
+    return {"status": "stopped", "running": False}
 
 
-# ── TradingAgents Analysis ────────────────────────────────────
+# ── TradingAgents / Multi-Factor Quantitative & LLM Debate Analysis ───
 
 @router.post("/analyze/{symbol}")
-async def analyze_symbol(symbol: str):
-    """Run TradingAgents multi-agent research for a symbol."""
-    loop = _get_loop()
-    if not loop.ta_adapter:
-        raise HTTPException(status_code=503, detail="TradingAgents adapter not initialized")
+async def analyze_symbol(
+    symbol: str,
+    force: bool = False,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+):
+    """Run TradingAgents debate if installed, or synthesize live Quant + Chart Vision + LLM thesis."""
+    import asyncio
+    from datetime import datetime, timezone
 
-    result = loop.ta_adapter.analyze(symbol.upper())
-    return {"analysis": result}
+    body_data = payload or {}
+    eff_force = bool(body_data.get("force", force))
+    eff_model = body_data.get("model") or model
+    eff_provider = body_data.get("provider") or provider
+
+    loop = _get_loop()
+    sym = symbol.strip().upper()
+    ta_note = ""
+    if loop.ta_adapter and loop.ta_adapter.is_available:
+        try:
+            result = await asyncio.wait_for(
+                asyncio.to_thread(
+                    loop.ta_adapter.analyze,
+                    sym,
+                    None,
+                    eff_force,
+                    eff_model,
+                    eff_provider,
+                ),
+                timeout=180.0,
+            )
+            if not result.get("unavailable_reason"):
+                return {"analysis": result}
+            ta_note = f"Kubera Council skipped ({result.get('unavailable_reason')}). "
+        except asyncio.TimeoutError:
+            ta_note = "Kubera Council multi-analyst LLM exceeded 180s limit — live Quant & Vision synthesis shown. "
+        except Exception as exc:
+            ta_note = f"Kubera Council fallback ({str(exc)[:80]}). "
+
+    # Built-in fallback: Chart Vision + Confluence + Intraday + Technicals + optional LLM summary
+    tf = str(loop.config.get("intraday_timeframe", "5m"))
+    bars = loop.data_feed.get_latest_bars(sym, tf, limit=200) or loop.data_feed.get_latest_bars(sym, "15m", limit=200) or []
+    if len(bars) < 20:
+        try:
+            await asyncio.to_thread(loop.data_feed.backfill_historical, sym, tf, 30)
+            bars = loop.data_feed.get_latest_bars(sym, tf, limit=200) or []
+        except Exception:
+            pass
+
+    direction = "HOLD"
+    conviction = 0.5
+    summary_parts = []
+    risk_note = "Drawdown within normal risk parameters."
+    if len(bars) >= 20:
+        ohlcv = {
+            "opens": [float(b["open"]) for b in bars],
+            "highs": [float(b["high"]) for b in bars],
+            "lows": [float(b["low"]) for b in bars],
+            "closes": [float(b["close"]) for b in bars],
+            "volumes": [float(b.get("volume", 0.0)) for b in bars],
+        }
+        try:
+            from agent.trading.chart_vision_bridge import evaluate_ohlcv_chart_vision
+            intraday_ctx = loop.intraday_trader.compute_intraday_levels(bars, market=loop.config.get("market", "USA")) if getattr(loop, "intraday_trader", None) else None
+            cv = await asyncio.to_thread(evaluate_ohlcv_chart_vision, ohlcv, symbol=sym, timeframe=tf, intraday_context=intraday_ctx)
+            conf = (cv or {}).get("confluence") or {}
+            if conf.get("available"):
+                action = str(conf.get("recommended_action") or "HOLD").upper()
+                direction = "BULLISH" if action == "BUY" else ("BEARISH" if action == "SELL" else "HOLD")
+                conviction = round(float(conf.get("confluence_score") or 0.5), 3)
+                summary_parts.append(f"Confluence Grade {conf.get('setup_grade')} ({conf.get('passed_count')}/{conf.get('total_checks')} checks, R:R {conf.get('rr_ratio')}:1).")
+                if conf.get("summary"):
+                    summary_parts.append(str(conf["summary"]))
+                if conf.get("blockers"):
+                    risk_note = f"Cautions: {', '.join(conf['blockers'][:2])}"
+            if cv and cv.get("summary"):
+                summary_parts.append(f"Vision: {cv['summary']}")
+        except Exception as exc:
+            summary_parts.append(f"Quantitative scan evaluated on {len(bars)} {tf} bars ({exc}).")
+    else:
+        summary_parts.append(f"Insufficient live bars ({len(bars)}) for {sym}; run market backfill or connect feed.")
+
+    analysis = {
+        "symbol": sym,
+        "conviction": conviction,
+        "direction": direction,
+        "debate_summary": (ta_note + " ".join(summary_parts)).strip() or f"Live scan complete for {sym}.",
+        "risk_assessment": risk_note,
+        "analyst_reports": {"bars_evaluated": len(bars), "timeframe": tf, "_is_fallback": True},
+        "cost_usd": 0.0,
+        "cached": False,
+    }
+    return {"analysis": analysis}
 
 
 @router.get("/analyze/{symbol}/cached")
@@ -353,7 +482,7 @@ async def get_debate_summary(symbol: str):
         "symbol": symbol,
         "conviction": 0.5,
         "direction": "HOLD",
-        "debate_summary": "No TradingAgents analysis available. Run pre-market analysis first.",
+        "debate_summary": "No Kubera Council analysis available. Run pre-market analysis or click Run Council first.",
         "risk_assessment": "",
         "analyst_reports": {},
         "cached_at": None,

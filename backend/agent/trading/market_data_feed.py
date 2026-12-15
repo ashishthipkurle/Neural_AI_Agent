@@ -213,11 +213,13 @@ class MarketDataFeed:
             return []
 
         try:
-            # yfinance period mapping
+            # yfinance period mapping (clamp 5m/15m/30m to 60d max supported by yfinance)
             if days <= 7:
                 period = "7d"
             elif days <= 30:
                 period = "1mo"
+            elif days <= 60:
+                period = "60d"
             elif days <= 90:
                 period = "3mo"
             elif days <= 180:

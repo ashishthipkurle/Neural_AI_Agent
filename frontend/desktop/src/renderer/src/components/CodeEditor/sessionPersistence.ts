@@ -396,6 +396,16 @@ export function loadProjectChatSessions(
     return { sessions: [def], activeSessionId: def.id };
 }
 
+const lastSavedChatPayloadByKey = new Map<string, string>();
+let lastDiskSyncedChatSignature = '';
+
+function writeChatKeyIfChanged(key: string, payload: string): void {
+    const prev = lastSavedChatPayloadByKey.get(key);
+    if (prev === payload && localStorage.getItem(key)) return;
+    lastSavedChatPayloadByKey.set(key, payload);
+    safeSet(key, payload);
+}
+
 export function saveProjectChatSessions(
     pageId: string,
     sessions: AgentChatSession[],
@@ -424,36 +434,45 @@ export function saveProjectChatSessions(
             }))
         }));
 
+        const canonicalBody = JSON.stringify({
+            sessions: boundedSessions,
+            activeSessionId,
+        });
+        const maxUpdatedAt = boundedSessions.reduce((mx, s) => Math.max(mx, s.updatedAt || 0), 0);
         const payload = JSON.stringify({
             sessions: boundedSessions,
             activeSessionId,
-            updatedAt: Date.now()
+            updatedAt: maxUpdatedAt || 0,
         });
 
         const chatsToMirror: Record<string, unknown> = {};
         const parsedForDisk = hasMeaningfulChatHistory(boundedSessions)
-            ? { sessions: boundedSessions, activeSessionId, updatedAt: Date.now() }
+            ? { sessions: boundedSessions, activeSessionId, updatedAt: maxUpdatedAt || 0 }
             : null;
 
         if (pageId && pageId.trim()) {
             const k = `neural_code_chat_sessions_${pageId}`;
-            safeSet(k, payload);
+            writeChatKeyIfChanged(k, payload);
             if (parsedForDisk) chatsToMirror[k] = parsedForDisk;
         }
         if (projectPath && projectPath.trim()) {
             const norm = normalizePathKey(projectPath);
             const k = `neural_code_chats_path_${norm}`;
-            safeSet(k, payload);
+            writeChatKeyIfChanged(k, payload);
             if (parsedForDisk) chatsToMirror[k] = parsedForDisk;
         }
         if (projectName && projectName.trim()) {
             const safeName = encodeURIComponent(projectName.trim().toLowerCase());
             const k = `neural_code_chats_name_${safeName}`;
-            safeSet(k, payload);
+            writeChatKeyIfChanged(k, payload);
             if (parsedForDisk) chatsToMirror[k] = parsedForDisk;
         }
         if (Object.keys(chatsToMirror).length > 0) {
-            scheduleWorkbenchDiskSync({ chatsByKey: chatsToMirror });
+            const diskSig = `${Object.keys(chatsToMirror).join('|')}::${canonicalBody}`;
+            if (diskSig !== lastDiskSyncedChatSignature) {
+                lastDiskSyncedChatSignature = diskSig;
+                scheduleWorkbenchDiskSync({ chatsByKey: chatsToMirror });
+            }
         }
     } catch (e) {
         console.warn('[sessions] Failed to persist chat sessions:', e);

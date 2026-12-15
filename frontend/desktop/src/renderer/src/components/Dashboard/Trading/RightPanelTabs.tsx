@@ -7,20 +7,16 @@ import {
   AlignEndHorizontal,
   Ruler,
   Crosshair,
-  MessageSquare,
-  Shield,
 } from 'lucide-react';
 
 export type RightTabId =
   | 'WATCHLIST'
   | 'POSITIONS'
   | 'ORDERS'
-  | 'HISTORY'
-  | 'PERFORMANCE'
-  | 'JOURNAL'
   | 'INTELLIGENCE'
-  | 'CHAT'
-  | 'SYSTEM';
+  | 'JOURNAL'
+  | 'PERFORMANCE'
+  | 'HISTORY';
 
 interface RightPanelTabsProps {
   activeTab: RightTabId;
@@ -30,27 +26,26 @@ interface RightPanelTabsProps {
 interface TabConfig {
   id: RightTabId;
   label: string;
+  title: string;
   icon: React.ReactNode;
 }
 
 export default function RightPanelTabs({ activeTab, onSelectTab }: RightPanelTabsProps) {
   const tabs: TabConfig[] = [
-    { id: 'WATCHLIST', label: 'Watchlist', icon: <List size={13} /> },
-    { id: 'POSITIONS', label: 'Positions', icon: <Layers size={13} /> },
-    { id: 'ORDERS', label: 'Orders', icon: <LayoutList size={13} /> },
-    { id: 'HISTORY', label: 'History', icon: <History size={13} /> },
-    { id: 'PERFORMANCE', label: 'Perf', icon: <AlignEndHorizontal size={13} /> },
-    { id: 'JOURNAL', label: 'Journal', icon: <Ruler size={13} /> },
-    { id: 'INTELLIGENCE', label: 'Intel', icon: <Crosshair size={13} /> },
-    { id: 'CHAT', label: 'AI Chat', icon: <MessageSquare size={13} /> },
-    { id: 'SYSTEM', label: 'System', icon: <Shield size={13} /> },
+    { id: 'WATCHLIST', label: 'Watch', title: 'Watchlist & Quick Search', icon: <List size={12} /> },
+    { id: 'POSITIONS', label: 'Pos', title: 'Open Positions', icon: <Layers size={12} /> },
+    { id: 'ORDERS', label: 'Orders', title: 'Orders & Manual Trade', icon: <LayoutList size={12} /> },
+    { id: 'INTELLIGENCE', label: 'Intel', title: 'Brier, Confluence, ML, Risk & System Intel', icon: <Crosshair size={12} /> },
+    { id: 'JOURNAL', label: 'Journal', title: 'Trade Journal & Lessons', icon: <Ruler size={12} /> },
+    { id: 'PERFORMANCE', label: 'Perf', title: 'Equity Curve & Heatmap', icon: <AlignEndHorizontal size={12} /> },
+    { id: 'HISTORY', label: 'History', title: 'Closed Trade History', icon: <History size={12} /> },
   ];
 
   return (
     <div
       role="tablist"
       aria-label="Trading terminal panels"
-      className="flex flex-wrap items-center gap-1 pb-2 border-b border-[rgba(22,21,40,0.08)] select-none shrink-0"
+      className="grid grid-cols-7 gap-0.5 p-1 rounded-[13px] bg-slate-100/80 border border-[rgba(22,21,40,0.06)] select-none shrink-0"
     >
       {tabs.map((tab) => {
         const isActive = activeTab === tab.id;
@@ -58,20 +53,20 @@ export default function RightPanelTabs({ activeTab, onSelectTab }: RightPanelTab
           <button
             key={tab.id}
             role="tab"
+            title={tab.title}
             aria-selected={isActive}
             onClick={() => onSelectTab(tab.id)}
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-sans rounded-full transition-all whitespace-nowrap ${
+            className={`flex flex-col items-center justify-center gap-0.5 py-1.5 px-0.5 text-[9.5px] font-sans rounded-[9px] transition-all whitespace-nowrap ${
               isActive
-                ? 'bg-[#0369a1] text-white font-medium shadow-xs'
-                : 'text-[#6d6b80] hover:text-[#16151f] hover:bg-white/70'
+                ? 'bg-[#0369a1] text-white font-semibold shadow-xs'
+                : 'text-[#5b596e] hover:text-[#16151f] hover:bg-white/80'
             }`}
           >
             {tab.icon}
-            <span>{tab.label}</span>
+            <span className="leading-none">{tab.label}</span>
           </button>
         );
       })}
     </div>
   );
 }
-

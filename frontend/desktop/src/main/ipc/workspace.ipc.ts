@@ -72,7 +72,7 @@ export function shouldIgnoreWatchFilename(filename: string | Buffer | null | und
     const norm = String(filename).replace(/\\/g, '/').replace(/^\/+/, '')
     if (!norm) return false
     const parts = norm.split('/')
-    if (parts[0] === '.git' || parts[0] === '.dart_tool' || parts[0] === '__pycache__') {
+    if (parts.some((p) => p === '.git' || p === '.dart_tool' || p === '__pycache__' || p === '.venv' || p === 'dist' || p === '.next')) {
         return true
     }
     // Let top-level `node_modules` creation/removal through while suppressing deep package churn

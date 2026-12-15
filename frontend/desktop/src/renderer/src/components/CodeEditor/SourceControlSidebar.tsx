@@ -172,12 +172,27 @@ export const SourceControlSidebar: React.FC<SourceControlSidebarProps> = ({
         setErrorMessage(null);
         try {
             const res = await api.git.status(rootPath);
+            if (!res) {
+                setStatus({
+                    isRepo: false,
+                    branch: '',
+                    ahead: 0,
+                    behind: 0,
+                    staged: [],
+                    unstaged: [],
+                    untracked: []
+                });
+                onBranchChangeRef.current?.('');
+                setRemotes([]);
+                setWorktrees([]);
+                return;
+            }
             setStatus(res);
             if (res.isRepo) {
                 onBranchChangeRef.current?.(res.branch || 'main');
                 if (api.git.branches) {
                     const bRes = await api.git.branches(rootPath);
-                    setBranches(bRes);
+                    if (bRes) setBranches(bRes);
                 }
                 if (api.git.remotes) {
                     const rRes = await api.git.remotes(rootPath);

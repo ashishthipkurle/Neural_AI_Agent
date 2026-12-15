@@ -99,6 +99,8 @@ def test_overhead_resistance_trap_blocks_long():
     )
     assert res["recommended_action"] == "HOLD"
     assert res["rr_ratio"] < 1.5
+    rr_check = next(c for c in res["checks"] if c["key"] == "risk_reward_ok")
+    assert rr_check["status"] == "fail"
 
 
 def test_autonomous_enrich_and_oms_block_weak_setup():

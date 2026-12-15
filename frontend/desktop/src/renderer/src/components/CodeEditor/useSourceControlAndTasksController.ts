@@ -55,7 +55,7 @@ export function useSourceControlAndTasksController({
         }
         try {
             const res = await api.git.status(pathToCheck);
-            if (!res.isRepo) {
+            if (!res?.isRepo) {
                 clearGitState();
                 return;
             }
@@ -107,7 +107,7 @@ export function useSourceControlAndTasksController({
         if (!rootPath || !api?.git?.init) return;
         try {
             const res = await api.git.init(rootPath);
-            if (res.success) {
+            if (res?.success) {
                 setGitBranch(res.branch || 'master');
                 void refreshGitStatus();
             }
@@ -125,6 +125,7 @@ export function useSourceControlAndTasksController({
         if (!effectiveRoot || !api?.git?.diff) return;
         try {
             const diffData = await api.git.diff({ rootPath: effectiveRoot, filePath, staged });
+            if (!diffData) return;
             const sep = effectiveRoot.includes('\\') ? '\\' : '/';
             const absPath =
                 /^[a-zA-Z]:[\\/]/.test(filePath) || filePath.startsWith('/')
@@ -181,7 +182,7 @@ export function useSourceControlAndTasksController({
         if (!rootPath || !api?.tasks?.detect) return;
         try {
             const list = await api.tasks.detect(rootPath);
-            setDetectedTasks(list);
+            setDetectedTasks(Array.isArray(list) ? list : []);
         } catch (err) {
             console.error('Failed to detect tasks:', err);
         }

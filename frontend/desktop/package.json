@@ -88,6 +88,19 @@
             "icon": "build/icon.ico",
             "sign": "./scripts/sign-windows.mjs"
         },
+        "nsis": {
+            "oneClick": false,
+            "perMachine": false,
+            "allowElevation": true,
+            "allowToChangeInstallationDirectory": true,
+            "createDesktopShortcut": true,
+            "createStartMenuShortcut": true,
+            "runAfterFinish": true,
+            "shortcutName": "Sutra",
+            "installerIcon": "build/icon.ico",
+            "uninstallerIcon": "build/icon.ico",
+            "artifactName": "${productName} Setup ${version}.${ext}"
+        },
         "directories": {
             "output": "dist"
         },

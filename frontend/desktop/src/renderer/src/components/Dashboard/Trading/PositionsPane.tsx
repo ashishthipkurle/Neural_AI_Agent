@@ -1,10 +1,12 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useTradingStore, Position, Signal } from '../../../store/tradingStore';
-import { Layers, TrendingUp, TrendingDown } from 'lucide-react';
+import { Layers, TrendingUp, TrendingDown, X } from 'lucide-react';
 import EmptyState from './EmptyState';
 
 export default function PositionsPane() {
-  const { portfolio, activeSignals } = useTradingStore();
+  const { portfolio, activeSignals, market, closePosition } = useTradingStore();
+  const [closingSym, setClosingSym] = useState<string | null>(null);
+  const currency = market === 'IND' ? '₹' : '$';
 
   const positions = portfolio?.positions || [];
 
@@ -42,16 +44,39 @@ export default function PositionsPane() {
                   <span className="font-mono text-xs font-bold text-[#16151f]">
                     {pos.symbol}
                   </span>
-                </div>
-                <div
-                  className={`flex items-center gap-0.5 font-mono text-xs font-bold tabular-nums ${
-                    pnlPositive ? 'text-[#0f9d74]' : 'text-[#e5484d]'
-                  }`}
-                >
-                  {pnlPositive ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
-                  <span>
-                    {pnlPositive ? '+' : '-'}${Math.abs(pos.unrealized_pnl).toFixed(2)}
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[9px] font-mono font-semibold border ${
+                      (pos.book_type || 'intraday').toLowerCase() === 'long_term'
+                        ? 'bg-emerald-50/70 text-[#0f9d74] border-emerald-200'
+                        : 'bg-sky-50/70 text-[#0369a1] border-sky-200'
+                    }`}
+                  >
+                    {(pos.book_type || 'intraday').toLowerCase() === 'long_term' ? 'GROWTH' : 'INTRA'}
                   </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div
+                    className={`flex items-center gap-0.5 font-mono text-xs font-bold tabular-nums ${
+                      pnlPositive ? 'text-[#0f9d74]' : 'text-[#e5484d]'
+                    }`}
+                  >
+                    {pnlPositive ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
+                    <span>
+                      {pnlPositive ? '+' : '-'}{currency}{Math.abs(pos.unrealized_pnl).toFixed(2)}
+                    </span>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      setClosingSym(pos.symbol);
+                      await closePosition(pos.symbol);
+                      setClosingSym(null);
+                    }}
+                    disabled={closingSym === pos.symbol}
+                    title={`Close ${pos.symbol} position`}
+                    className="p-1 rounded-md hover:bg-rose-50 text-[#8a879c] hover:text-[#e5484d] transition-colors disabled:opacity-40"
+                  >
+                    <X size={12} />
+                  </button>
                 </div>
               </div>
 
@@ -62,13 +87,30 @@ export default function PositionsPane() {
                 </div>
                 <div>
                   <div className="text-[10px] font-sans text-[#8a879c]">Avg entry</div>
-                  <div className="text-[#16151f] font-medium">${pos.avg_entry_price.toFixed(2)}</div>
+                  <div className="text-[#16151f] font-medium">{currency}{pos.avg_entry_price.toFixed(2)}</div>
                 </div>
                 <div className="text-right">
                   <div className="text-[10px] font-sans text-[#8a879c]">Current</div>
-                  <div className="text-[#16151f] font-medium">${pos.current_price.toFixed(2)}</div>
+                  <div className="text-[#16151f] font-medium">{currency}{pos.current_price.toFixed(2)}</div>
                 </div>
               </div>
+
+              {(typeof pos.stop_price === 'number' && pos.stop_price > 0) || (typeof pos.target_price === 'number' && pos.target_price > 0) ? (
+                <div className="flex items-center justify-between text-[10px] font-mono pt-1 border-t border-[rgba(22,21,40,0.04)] text-[#6d6b80]">
+                  <span>
+                    Stop:{' '}
+                    <strong className="text-[#e5484d]">
+                      {pos.stop_price ? `${currency}${pos.stop_price.toFixed(2)}` : '—'}
+                    </strong>
+                  </span>
+                  <span>
+                    Target:{' '}
+                    <strong className="text-[#0369a1]">
+                      {pos.target_price ? `${currency}${pos.target_price.toFixed(2)}` : '—'}
+                    </strong>
+                  </span>
+                </div>
+              ) : null}
             </div>
           );
         })

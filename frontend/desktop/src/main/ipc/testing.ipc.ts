@@ -392,6 +392,103 @@ export function discoverTestsForRoot(rootPath: string): {
     return { suites, frameworks: Array.from(foundFrameworks) };
 }
 
+export async function discoverTestsForRootAsync(rootPath: string): Promise<{
+    suites: DiscoveredTestSuite[];
+    frameworks: TestFrameworkId[];
+}> {
+    if (!rootPath || !fs.existsSync(rootPath)) {
+        return { suites: [], frameworks: [] };
+    }
+
+    const suites: DiscoveredTestSuite[] = [];
+    const foundFrameworks = new Set<TestFrameworkId>();
+    const jsFramework = detectJsFramework(rootPath);
+    const hasCargo = fs.existsSync(path.join(rootPath, 'Cargo.toml'));
+    const hasGoMod = fs.existsSync(path.join(rootPath, 'go.mod'));
+
+    let visitedFiles = 0;
+    const maxVisitedFiles = 2500;
+
+    const walk = async (dir: string, depth: number): Promise<void> => {
+        if (depth > 8 || visitedFiles >= maxVisitedFiles) return;
+        let entries: fs.Dirent[];
+        try {
+            entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+
+        for (const entry of entries) {
+            if (visitedFiles >= maxVisitedFiles) break;
+            if (entry.isDirectory()) {
+                if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) {
+                    if (entry.name !== '__tests__') continue;
+                }
+                await walk(path.join(dir, entry.name), depth + 1);
+                continue;
+            }
+
+            if (!entry.isFile()) continue;
+            visitedFiles++;
+            if (visitedFiles % 40 === 0) {
+                await new Promise<void>((r) => setImmediate(r));
+            }
+            const fullPath = path.join(dir, entry.name);
+            const relPath = path.relative(rootPath, fullPath).replace(/\\/g, '/');
+
+            let framework: TestFrameworkId | null = null;
+            if (isPythonTestFile(entry.name)) {
+                framework = 'pytest';
+            } else if (isJsTestFile(entry.name, fullPath)) {
+                framework = jsFramework;
+            } else if (hasCargo && entry.name.toLowerCase().endsWith('.rs')) {
+                framework = 'cargo';
+            } else if ((hasGoMod || entry.name.toLowerCase().endsWith('_test.go')) && entry.name.toLowerCase().endsWith('_test.go')) {
+                framework = 'go';
+            }
+
+            if (!framework) continue;
+
+            let content = '';
+            try {
+                const st = await fs.promises.stat(fullPath);
+                if (st.size > 1024 * 1024) continue;
+                content = await fs.promises.readFile(fullPath, 'utf-8');
+            } catch {
+                continue;
+            }
+
+            let tests: DiscoveredTestCase[] = [];
+            if (framework === 'pytest') {
+                tests = parsePythonTests(fullPath, rootPath, content);
+            } else if (framework === 'cargo') {
+                tests = parseRustTests(fullPath, rootPath, content);
+            } else if (framework === 'go') {
+                tests = parseGoTests(fullPath, rootPath, content);
+            } else {
+                tests = parseJsTests(fullPath, rootPath, content, framework);
+            }
+
+            if (tests.length > 0) {
+                foundFrameworks.add(framework);
+                suites.push({
+                    id: fullPath,
+                    name: relPath || entry.name,
+                    filePath: fullPath,
+                    rootPath,
+                    framework,
+                    tests,
+                });
+            }
+        }
+    };
+
+    await walk(rootPath, 0);
+
+    suites.sort((a, b) => a.name.localeCompare(b.name));
+    return { suites, frameworks: Array.from(foundFrameworks) };
+}
+
 const PYTEST_INLINE_RUNNER = [
     'import sys, json, pytest',
     'class SutraPlugin:',
@@ -951,7 +1048,7 @@ export function registerTestingHandlers(ipcMain: IpcMain, getMainWindow: Browser
         const suites: DiscoveredTestSuite[] = [];
         const frameworks = new Set<TestFrameworkId>();
         for (const root of list) {
-            const res = discoverTestsForRoot(root);
+            const res = await discoverTestsForRootAsync(root);
             suites.push(...res.suites);
             res.frameworks.forEach((f) => frameworks.add(f));
         }

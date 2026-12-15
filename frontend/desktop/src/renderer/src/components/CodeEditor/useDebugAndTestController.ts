@@ -168,7 +168,8 @@ export function useDebugAndTestController({
         if (!api.debug?.detectConfigs) return;
         const roots = workspaceRoots;
         try {
-            const detected = await api.debug.detectConfigs({ roots, activeFile });
+            const detectedRaw = await api.debug.detectConfigs({ roots, activeFile });
+            const detected = Array.isArray(detectedRaw) ? detectedRaw : [];
             setDebugConfigs(detected);
             setSelectedDebugConfigId((prev) => (prev && detected.some((c) => c.id === prev) ? prev : detected[0]?.id || ''));
         } catch {

@@ -5,15 +5,21 @@ import { safeSendToWindow } from './utils/safeIpcSend'
 
 if (process.env.SHILPI_SMOKE_USER_DATA) {
     app.setPath('userData', process.env.SHILPI_SMOKE_USER_DATA)
+} else if (process.env.SUTRA_USER_DATA_DIR) {
+    app.setPath('userData', process.env.SUTRA_USER_DATA_DIR)
+} else if (app.isPackaged) {
+    // Isolate packaged Sutra userData from the neural-ai-agent dev profile
+    app.setPath('userData', join(app.getPath('appData'), 'Sutra'))
 }
+
+ipcMain.on('system:isPackagedSync', (event) => {
+    event.returnValue = app.isPackaged
+})
 
 // Allow Web Audio and autoplay without user gesture requirements
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
-// Prevent Windows Chromium window occlusion & background throttling freezes on minimize/restore
-app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,IntensiveWakeUpThrottling')
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
-app.commandLine.appendSwitch('disable-renderer-backgrounding')
-app.commandLine.appendSwitch('disable-background-timer-throttling')
+// Prevent Windows native window occlusion freeze on minimize/restore without blocking normal background timer throttling
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
 // import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 
 import { PtyManager } from './pty/ptyManager'
@@ -210,6 +216,9 @@ function sendOverlayLayoutVars(): void {
 }
 
 function ensureOverlayOnTop(updateBounds = false): void {
+    if ((!overlayWindow || overlayWindow.isDestroyed()) && (!overlayCardWindow || overlayCardWindow.isDestroyed())) {
+        createOverlayWindow()
+    }
     if (overlayWindow && !overlayWindow.isDestroyed()) {
         const wasVisible = overlayWindow.isVisible()
         if (updateBounds) {
@@ -741,10 +750,21 @@ app.whenReady().then(() => {
 
     // Start WebSocket terminal server with dynamic free-port negotiation
     void terminalServer.start()
+    const broadcastRuntimePorts = () => {
+        safeSendToWindow(mainWindow, 'system:runtimePortsChanged', getRuntimePortsSnapshot())
+    }
     if (!SMOKE_MAIN_EXIT && process.env.SHILPI_NO_AUTO_BACKEND !== '1') {
-        void ensureManagedPythonBackend().catch(() => undefined)
+        void ensureManagedPythonBackend()
+            .then(() => {
+                broadcastRuntimePorts()
+            })
+            .catch(() => undefined)
     } else {
-        void discoverAndSetBackendPort().catch(() => undefined)
+        void discoverAndSetBackendPort()
+            .then(() => {
+                broadcastRuntimePorts()
+            })
+            .catch(() => undefined)
     }
 
     // Non-locking build watcher in unpackaged mode so IDE can offer instant reload on rebuild
@@ -781,7 +801,6 @@ app.whenReady().then(() => {
     })
 
     createWindow()
-    createOverlayWindow()
 
     ipcMain.removeAllListeners('overlay:setIgnoreMouse')
     ipcMain.on('overlay:setIgnoreMouse', () => {
@@ -844,6 +863,7 @@ app.whenReady().then(() => {
         ws.on('open', () => {
             lastWsErrorLogMs = 0;
             console.log('✅ Connected to Python Sync WebSocket');
+            safeSendToWindow(mainWindow, 'system:runtimePortsChanged', getRuntimePortsSnapshot());
         });
 
         ws.on('message', (data: Buffer) => {
@@ -916,7 +936,13 @@ app.whenReady().then(() => {
             ws.removeAllListeners();
             if (isQuitting) return;
             if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
-            wsReconnectTimer = setTimeout(connectToPythonSync, 5000);
+            wsReconnectTimer = setTimeout(() => {
+                void discoverAndSetBackendPort()
+                    .catch(() => undefined)
+                    .finally(() => {
+                        if (!isQuitting) connectToPythonSync();
+                    });
+            }, 5000);
         });
 
         ws.on('error', (err: Error) => {

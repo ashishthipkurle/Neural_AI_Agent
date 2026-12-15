@@ -15,22 +15,38 @@ interface StrategyRegimeStat {
 
 // Resolved dynamically via getBackendBaseUrl()
 
-const STRATEGIES = ['trend_following', 'mean_reversion', 'breakout', 'faiss_pattern'];
-const REGIMES = ['TRENDING_VOLATILE', 'EXPANSION_BREAKOUT', 'MEAN_REVERTING', 'LOW_VOL_RANGE', 'QUIET'];
+const DEFAULT_STRATEGIES = [
+  'trend_following',
+  'mean_reversion',
+  'breakout',
+  'faiss_pattern',
+  'intraday_vwap_pullback',
+  'intraday_orb_breakout',
+  'long_term_growth_thesis',
+];
+const DEFAULT_REGIMES = ['TRENDING_VOLATILE', 'EXPANSION_BREAKOUT', 'MEAN_REVERTING', 'LOW_VOL_RANGE', 'QUIET', 'INTRADAY'];
 
 const STRATEGY_LABELS: Record<string, string> = {
   trend_following: 'Trend Following',
   mean_reversion: 'Mean Reversion',
   breakout: 'Breakout',
   faiss_pattern: 'FAISS Pattern',
+  intraday_vwap_pullback: 'VWAP Pullback',
+  intraday_orb_breakout: 'ORB Breakout',
+  intraday_floor_reclaim: 'PDL Reclaim',
+  long_term_growth_thesis: 'Growth Thesis',
+  manual_terminal: 'Manual Order',
 };
 
 const REGIME_LABELS: Record<string, string> = {
   TRENDING_VOLATILE: 'Trending',
+  TRENDING_UP: 'Trend Up',
   EXPANSION_BREAKOUT: 'Breakout',
   MEAN_REVERTING: 'Mean Rev',
   LOW_VOL_RANGE: 'Low Vol',
   QUIET: 'Quiet',
+  INTRADAY: '5m Intra',
+  LONG_TERM: '1d Growth',
 };
 
 function getWinRateBadge(winRate: number, trades: number) {
@@ -63,9 +79,12 @@ export default function StrategyHeatmap() {
   const [loading, setLoading] = useState(false);
 
   const fetchStats = useCallback(async () => {
+    if (document.hidden) return;
     setLoading(true);
     try {
-      const res = await fetch(`${getBackendBaseUrl()}/api/trading/strategy-stats`);
+      const res = await fetch(`${getBackendBaseUrl()}/api/trading/strategy-stats`, {
+        signal: AbortSignal.timeout(4500),
+      });
       if (res.ok) {
         const json = await res.json();
         setStats(json.stats || []);
@@ -83,11 +102,17 @@ export default function StrategyHeatmap() {
     return () => clearInterval(interval);
   }, [fetchStats]);
 
-  // Map stats to lookup
-  const statMap = React.useMemo(() => {
+  // Map stats & discover dynamic strategies/regimes from backend
+  const { statMap, strategies, regimes } = React.useMemo(() => {
     const map = new Map<string, StrategyRegimeStat>();
-    stats.forEach((s) => map.set(`${s.strategy}__${s.regime}`, s));
-    return map;
+    const sSet = new Set<string>(DEFAULT_STRATEGIES);
+    const rSet = new Set<string>(DEFAULT_REGIMES);
+    stats.forEach((s) => {
+      map.set(`${s.strategy}__${s.regime}`, s);
+      if (s.strategy) sSet.add(s.strategy);
+      if (s.regime) rSet.add(s.regime);
+    });
+    return { statMap: map, strategies: Array.from(sSet), regimes: Array.from(rSet) };
   }, [stats]);
 
   return (
@@ -102,20 +127,20 @@ export default function StrategyHeatmap() {
           <thead>
             <tr className="border-b border-[rgba(22,21,40,0.06)] text-[10px] font-sans text-[#8a879c]">
               <th className="py-1 px-1.5 text-left font-medium">Strategy</th>
-              {REGIMES.map((r) => (
-                <th key={r} className="py-1 px-1 text-center font-medium">
-                  {REGIME_LABELS[r]}
+              {regimes.map((r) => (
+                <th key={r} className="py-1 px-1 text-center font-medium whitespace-nowrap">
+                  {REGIME_LABELS[r] || r}
                 </th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {STRATEGIES.map((strat) => (
+            {strategies.map((strat) => (
               <tr key={strat} className="border-b border-[rgba(22,21,40,0.04)]">
                 <td className="py-2 px-1.5 font-sans text-[11px] font-medium text-[#16151f] whitespace-nowrap">
-                  {STRATEGY_LABELS[strat]}
+                  {STRATEGY_LABELS[strat] || strat.replace(/_/g, ' ')}
                 </td>
-                {REGIMES.map((regime) => {
+                {regimes.map((regime) => {
                   const s = statMap.get(`${strat}__${regime}`);
                   const trades = s ? s.total_trades : 0;
                   const winRate = trades > 0 ? Math.round((s!.wins / trades) * 100) : 0;

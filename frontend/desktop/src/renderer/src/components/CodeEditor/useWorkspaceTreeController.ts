@@ -177,7 +177,8 @@ export function useWorkspaceTreeController(params: UseWorkspaceTreeControllerPar
         }
 
         const mapDirEntries = (entries: any[]): FileNode[] => {
-            const items: FileNode[] = entries.map((entry: any) => ({
+            const safeEntries = Array.isArray(entries) ? entries : [];
+            const items: FileNode[] = safeEntries.map((entry: any) => ({
                 name: entry.name,
                 path: entry.path,
                 type: entry.type === 'directory' ? 'folder' : 'file',
@@ -317,8 +318,9 @@ export function useWorkspaceTreeController(params: UseWorkspaceTreeControllerPar
                         Promise.all(roots.map(async (rp) => {
                             try {
                                 const all = await window.electronAPI.fs.listFilesRecursive(rp);
+                                const safeAll = Array.isArray(all) ? all : [];
                                 const rootLabel = rp.split(/[\\/]/).filter(Boolean).pop() || rp;
-                                return all
+                                return safeAll
                                     .filter((f) => !f.isDirectory)
                                     .map((f) => ({
                                         ...f,
@@ -501,7 +503,7 @@ export function useWorkspaceTreeController(params: UseWorkspaceTreeControllerPar
                 : Promise.resolve().then(() => loadProjectHistory(folderPath, null));
 
             const gitPromise = api.git.status(folderPath).then((gitRes: any) => {
-                if (gitRes.isRepo) {
+                if (gitRes?.isRepo) {
                     setGitBranch(gitRes.branch || 'main');
                     setGitSyncCounts({ ahead: gitRes.ahead || 0, behind: gitRes.behind || 0 });
                     const totalChanges = (gitRes.staged?.length || 0) + (gitRes.unstaged?.length || 0) + (gitRes.untracked?.length || 0) + (gitRes.conflicts?.length || 0);
@@ -537,7 +539,8 @@ export function useWorkspaceTreeController(params: UseWorkspaceTreeControllerPar
         if (!window.electronAPI?.fs) return;
         try {
             const entries = await window.electronAPI.fs.listDir(dirPath);
-            const children: FileNode[] = entries.map((entry: any) => ({
+            const safeEntries = Array.isArray(entries) ? entries : [];
+            const children: FileNode[] = safeEntries.map((entry: any) => ({
                 name: entry.name,
                 path: entry.path,
                 type: entry.type === 'directory' ? 'folder' : 'file',
@@ -1124,7 +1127,8 @@ export function useWorkspaceTreeController(params: UseWorkspaceTreeControllerPar
             if (node.type !== 'folder') return [];
             try {
                 const entries = await window.electronAPI.fs.listDir(node.path);
-                const items: FileNode[] = entries.map(entry => ({
+                const safeEntries = Array.isArray(entries) ? entries : [];
+                const items: FileNode[] = safeEntries.map(entry => ({
                     name: entry.name,
                     path: entry.path,
                     type: entry.type === 'directory' ? 'folder' : 'file',
