@@ -65,7 +65,15 @@ def save_voice_settings(**updates: Any) -> Dict[str, Any]:
 
 
 class VoiceSession:
-    def __init__(self, broadcast_callback=None, device="auto", language: str = "auto", muted: bool = False):
+    def __init__(
+        self,
+        broadcast_callback=None,
+        device: str = "auto",
+        language: str = "auto",
+        muted: bool = False,
+        stt_model: str = "base",
+        stt_task: str = "transcribe",
+    ):
         self.events = VoiceEvents(broadcast_callback)
         self.audio = AudioStream()
         self.language = (language or "auto").strip().lower()
@@ -77,10 +85,10 @@ class VoiceSession:
             self.wake_word = WakeWordEngine(device="cpu", language=self.language)
             
         try:
-            self.stt = SpeechToText(device=device, language=self.language)
+            self.stt = SpeechToText(model_size=stt_model, device=device, language=self.language, task=stt_task)
         except Exception as e:
             logger.warning(f"SpeechToText init with {device} failed ({e}), falling back to CPU")
-            self.stt = SpeechToText(device="cpu", language=self.language)
+            self.stt = SpeechToText(model_size=stt_model, device="cpu", language=self.language, task=stt_task)
             
         self.tts = TextToSpeech()
         self.state = "IDLE"
@@ -122,6 +130,18 @@ class VoiceSession:
             self.wake_word.set_language(self.language)
         if hasattr(self.stt, "set_language"):
             self.stt.set_language(self.language)
+
+    def set_stt_model(self, model_size: str):
+        """Hot-swap the active Whisper STT model cleanly."""
+        if hasattr(self.stt, "set_model"):
+            return self.stt.set_model(model_size)
+        return False, "STT model hot-swap not supported"
+
+    def set_stt_task(self, task: str) -> str:
+        """Set Whisper STT task ('transcribe' or 'translate')."""
+        if hasattr(self.stt, "set_task"):
+            return self.stt.set_task(task)
+        return "transcribe"
 
     def _next_wake_greeting(self) -> str:
         now = time.time()

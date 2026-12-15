@@ -435,11 +435,15 @@ class NeuralAgent:
             cfg_voice = (self.config.get("voice") or self.config.get("voice_settings") or {})
             initial_lang = str(vs_cfg.get("language") or cfg_voice.get("language") or "auto").strip() or "auto"
             initial_muted = bool(vs_cfg.get("muted", cfg_voice.get("muted", False)))
+            initial_stt_model = str(vs_cfg.get("stt_model") or cfg_voice.get("stt_model") or "base").strip() or "base"
+            initial_stt_task = str(vs_cfg.get("stt_task") or cfg_voice.get("stt_task") or "transcribe").strip() or "transcribe"
             self._voice_session = VoiceSession(
                 broadcast_callback=self.sync_broadcast,
                 device="auto",
                 language=initial_lang,
                 muted=initial_muted,
+                stt_model=initial_stt_model,
+                stt_task=initial_stt_task,
             )
             
             # Wire up voice commands directly to agent.process_input

@@ -33,6 +33,11 @@ logger = logging.getLogger("WakeWord")
 
 def _cuda_available() -> bool:
     try:
+        import ctranslate2
+        return int(ctranslate2.get_cuda_device_count()) > 0
+    except Exception:
+        pass
+    try:
         import torch
         return bool(torch.cuda.is_available())
     except Exception:

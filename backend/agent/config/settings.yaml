@@ -32,6 +32,8 @@ security:
 
 voice_settings:
   language: "auto"
+  stt_model: "base"
+  stt_task: "transcribe"
   wake_words: ["hey indra", "hii indra", "hi indra", "hello indra", "indra", "hey sutra", "hi sutra", "hii sutra", "sutra", "hey bro", "hii bro", "hi bro", "hello bro", "bhava"]
   wake_response: "Ready."
 

@@ -563,10 +563,13 @@ async def lifespan(app: FastAPI):
                 from agent.voice.session import load_voice_settings
                 persisted_voice = load_voice_settings()
                 cfg_voice = (agent.config.get("voice") or agent.config.get("voice_settings") or {})
-                vs_lang = str(cfg_voice.get("language", "") or persisted_voice.get("language", "") or "auto").strip() or "auto"
+                vs_lang = str(persisted_voice.get("language") or cfg_voice.get("language") or "auto").strip() or "auto"
+                vs_task = str(persisted_voice.get("stt_task") or cfg_voice.get("stt_task") or "transcribe").strip() or "transcribe"
                 agent._voice_language = vs_lang
                 if hasattr(agent._voice_session, "set_language"):
                     agent._voice_session.set_language(vs_lang)
+                if hasattr(agent._voice_session, "set_stt_task"):
+                    agent._voice_session.set_stt_task(vs_task)
                 if _pending_mute_override is not None:
                     _apply_mute_to_agent(agent, _pending_mute_override)
                 elif "muted" in persisted_voice:
@@ -849,21 +852,56 @@ class VoiceWakeRequest(BaseModel):
 
 
 class VoiceConfigRequest(BaseModel):
-    language: str = "auto"
+    language: Optional[str] = None
+    stt_model: Optional[str] = None
+    stt_task: Optional[str] = None
+
+
+class VoiceTranscribeRequest(BaseModel):
+    file_path: Optional[str] = None
+    audio_base64: Optional[str] = None
+    filename: Optional[str] = None
+    language: Optional[str] = None
+    task: Optional[str] = None
 
 
 @app.get("/api/voice/status")
 async def get_voice_status():
-    """Return current voice session wake/mute/language configuration."""
+    """Return current voice session wake/mute/language and Whisper STT configuration."""
+    try:
+        from agent.voice.stt import WHISPER_STT_MODELS
+        models_catalog = WHISPER_STT_MODELS
+    except Exception:
+        models_catalog = []
+
     if agent is None or getattr(agent, "_voice_session", None) is None:
-        return {"available": False, "muted": True, "state": "IDLE", "language": "auto", "wake_words": []}
+        return {
+            "available": False,
+            "muted": True,
+            "state": "IDLE",
+            "language": "auto",
+            "wake_words": [],
+            "stt_available": False,
+            "stt_model": "base",
+            "stt_requested_model": "base",
+            "stt_task": "transcribe",
+            "stt_device": "cpu",
+            "available_stt_models": models_catalog,
+        }
     vs = agent._voice_session
+    stt = getattr(vs, "stt", None)
     return {
         "available": True,
         "muted": bool(vs.is_muted),
         "state": vs.state,
         "language": getattr(vs, "language", "auto"),
         "wake_words": list(getattr(vs.wake_word, "wake_words", [])),
+        "stt_available": bool(stt and getattr(stt, "model", None) is not None),
+        "stt_model": getattr(stt, "loaded_model_size", "") or getattr(stt, "model_size", "base"),
+        "stt_requested_model": getattr(stt, "model_size", "base"),
+        "stt_task": getattr(stt, "task", "transcribe"),
+        "stt_device": getattr(stt, "device", "cpu"),
+        "available_stt_models": models_catalog,
     }
 
 
@@ -882,19 +920,91 @@ async def trigger_voice_wake(request: VoiceWakeRequest = VoiceWakeRequest()):
 
 @app.post("/api/voice/config")
 async def update_voice_config(request: VoiceConfigRequest):
-    """Update voice STT/reply language preference dynamically and persist it cleanly."""
+    """Update voice language, Whisper STT model tier, and task mode ('transcribe'/'translate')."""
     if agent is None or getattr(agent, "_voice_session", None) is None:
         raise HTTPException(status_code=503, detail="Voice session not initialized")
-    lang = (request.language or "auto").strip() or "auto"
-    agent._voice_language = lang
-    if hasattr(agent._voice_session, "set_language"):
-        agent._voice_session.set_language(lang)
+
+    vs = agent._voice_session
+    persisted_updates: Dict[str, Any] = {}
+    model_switched = None
+    model_error = None
+
+    if request.language is not None:
+        lang = (request.language or "auto").strip() or "auto"
+        agent._voice_language = lang
+        if hasattr(vs, "set_language"):
+            vs.set_language(lang)
+        persisted_updates["language"] = lang
+
+    if request.stt_task is not None and hasattr(vs, "set_stt_task"):
+        eff_task = vs.set_stt_task(request.stt_task)
+        persisted_updates["stt_task"] = eff_task
+
+    if request.stt_model is not None and hasattr(vs, "set_stt_model"):
+        ok, detail = await asyncio.to_thread(vs.set_stt_model, request.stt_model)
+        model_switched = ok
+        if ok:
+            persisted_updates["stt_model"] = detail
+        else:
+            model_error = detail
+
+    if persisted_updates:
+        try:
+            from agent.voice.session import save_voice_settings
+            save_voice_settings(**persisted_updates)
+        except Exception:
+            pass
+
+    stt = getattr(vs, "stt", None)
+    return {
+        "status": "error" if (model_switched is False and not persisted_updates) else "updated",
+        "language": getattr(vs, "language", "auto"),
+        "stt_model": getattr(stt, "loaded_model_size", "") or getattr(stt, "model_size", "base"),
+        "stt_task": getattr(stt, "task", "transcribe"),
+        "stt_device": getattr(stt, "device", "cpu"),
+        "model_switched": model_switched,
+        "model_error": model_error,
+    }
+
+
+@app.post("/api/voice/transcribe")
+async def transcribe_audio_file(request: VoiceTranscribeRequest):
+    """Transcribe or translate an audio file on disk or base64 payload using Whisper."""
+    vs = getattr(agent, "_voice_session", None) if agent else None
+    stt = getattr(vs, "stt", None) if vs else None
+    if stt is None or not hasattr(stt, "transcribe_file_detailed"):
+        raise HTTPException(status_code=503, detail="Whisper STT engine not initialized")
+
+    tmp_path = None
+    target_path = (request.file_path or "").strip()
     try:
-        from agent.voice.session import save_voice_settings
-        save_voice_settings(language=lang)
-    except Exception:
-        pass
-    return {"status": "updated", "language": lang}
+        if not target_path and request.audio_base64:
+            import base64
+            raw_b64 = request.audio_base64.split(",", 1)[-1]
+            suffix = Path(request.filename or "audio.wav").suffix or ".wav"
+            fd, tmp_path = tempfile.mkstemp(prefix="sutra_stt_", suffix=suffix)
+            os.close(fd)
+            Path(tmp_path).write_bytes(base64.b64decode(raw_b64))
+            target_path = tmp_path
+
+        if not target_path:
+            raise HTTPException(status_code=400, detail="Provide file_path or audio_base64")
+
+        result = await asyncio.to_thread(
+            stt.transcribe_file_detailed,
+            target_path,
+            request.language,
+            request.task,
+        )
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error") or "Transcription failed")
+        return result
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 @app.get("/api/tts")

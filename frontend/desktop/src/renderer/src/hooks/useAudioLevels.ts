@@ -244,24 +244,30 @@ export function useAudioLevels(aiState: AIState, onStateChange?: (next: AIState,
   }, [isMuted]);
 
   useEffect(() => {
-    const pushLanguage = () => {
+    const pushVoiceConfig = () => {
       try {
         const savedLang = window.localStorage.getItem("sutra_voice_language") || "auto";
-        if (savedLang && savedLang !== "auto") {
+        const savedModel = window.localStorage.getItem("sutra_voice_stt_model") || "";
+        const savedTask = window.localStorage.getItem("sutra_voice_stt_task") || "";
+        const payload: Record<string, string> = {};
+        if (savedLang && savedLang !== "auto") payload.language = savedLang;
+        if (savedModel) payload.stt_model = savedModel;
+        if (savedTask && savedTask !== "transcribe") payload.stt_task = savedTask;
+        if (Object.keys(payload).length > 0) {
           fetch(backendUrl("/api/voice/config"), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ language: savedLang }),
+            body: JSON.stringify(payload),
           }).catch(() => {});
         }
       } catch {}
     };
-    pushLanguage();
-    window.addEventListener(BACKEND_PORT_CHANGED_EVENT, pushLanguage);
-    window.addEventListener("sutra:backend-connected", pushLanguage);
+    pushVoiceConfig();
+    window.addEventListener(BACKEND_PORT_CHANGED_EVENT, pushVoiceConfig);
+    window.addEventListener("sutra:backend-connected", pushVoiceConfig);
     return () => {
-      window.removeEventListener(BACKEND_PORT_CHANGED_EVENT, pushLanguage);
-      window.removeEventListener("sutra:backend-connected", pushLanguage);
+      window.removeEventListener(BACKEND_PORT_CHANGED_EVENT, pushVoiceConfig);
+      window.removeEventListener("sutra:backend-connected", pushVoiceConfig);
     };
   }, []);
 

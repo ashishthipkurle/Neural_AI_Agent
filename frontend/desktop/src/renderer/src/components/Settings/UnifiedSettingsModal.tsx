@@ -31,6 +31,9 @@ import {
     RotateCcw,
     ChevronDown,
     ChevronRight,
+    Mic,
+    Upload,
+    Copy,
 } from 'lucide-react';
 import { ProtocolsTab, ContextTab } from './ProtocolsContextTabs';
 import { SecurityTab } from './SecurityTab';
@@ -303,6 +306,34 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
     const [capturingCmdId, setCapturingCmdId] = useState<KeybindingCommandId | null>(null);
     const [cacheCostReportPreview, setCacheCostReportPreview] = useState<string | null>(null);
     const [loadingCacheReport, setLoadingCacheReport] = useState(false);
+    const [voiceLang, setVoiceLang] = useState<string>(() => {
+        try { return window.localStorage.getItem('sutra_voice_language') || 'auto'; } catch { return 'auto'; }
+    });
+    const [whisperModel, setWhisperModel] = useState<string>(() => {
+        try { return window.localStorage.getItem('sutra_voice_stt_model') || 'base'; } catch { return 'base'; }
+    });
+    const [whisperTask, setWhisperTask] = useState<'transcribe' | 'translate'>(() => {
+        try {
+            return window.localStorage.getItem('sutra_voice_stt_task') === 'translate' ? 'translate' : 'transcribe';
+        } catch {
+            return 'transcribe';
+        }
+    });
+    const [whisperRuntime, setWhisperRuntime] = useState<{
+        loadedModel: string;
+        device: string;
+        available: boolean;
+        switching: boolean;
+        error: string | null;
+    }>({ loadedModel: '', device: 'cpu', available: false, switching: false, error: null });
+    const [sttAudioResult, setSttAudioResult] = useState<{
+        loading: boolean;
+        text: string;
+        language?: string;
+        duration?: number;
+        error?: string;
+        copied?: boolean;
+    } | null>(null);
 
     const activeProfile = useMemo(() => getActiveProfile(profilesState), [profilesState]);
 
@@ -340,9 +371,12 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
         const loadAll = async () => {
             setLoadingInit(true);
             try {
-                const [loaded, modelsRes] = await Promise.all([
+                const [loaded, modelsRes, voiceRes] = await Promise.all([
                     fetchUnifiedLlmSettings(),
                     fetch(`${API_BASE}/api/coding/models`, { signal: AbortSignal.timeout(3000) })
+                        .then((r) => (r.ok ? r.json() : null))
+                        .catch(() => null),
+                    fetch(backendUrl('/api/voice/status'), { signal: AbortSignal.timeout(2500) })
                         .then((r) => (r.ok ? r.json() : null))
                         .catch(() => null),
                 ]);
@@ -350,6 +384,27 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                 setSettings(loaded);
                 if (modelsRes && Array.isArray(modelsRes.models)) {
                     setDiscoveredModels(modelsRes.models);
+                }
+                if (voiceRes) {
+                    if (voiceRes.language) {
+                        setVoiceLang(String(voiceRes.language));
+                        try { window.localStorage.setItem('sutra_voice_language', String(voiceRes.language)); } catch {}
+                    }
+                    if (voiceRes.stt_model) {
+                        setWhisperModel(String(voiceRes.stt_model));
+                        try { window.localStorage.setItem('sutra_voice_stt_model', String(voiceRes.stt_model)); } catch {}
+                    }
+                    if (voiceRes.stt_task === 'translate' || voiceRes.stt_task === 'transcribe') {
+                        setWhisperTask(voiceRes.stt_task);
+                        try { window.localStorage.setItem('sutra_voice_stt_task', voiceRes.stt_task); } catch {}
+                    }
+                    setWhisperRuntime({
+                        loadedModel: String(voiceRes.stt_model || ''),
+                        device: String(voiceRes.stt_device || 'cpu'),
+                        available: Boolean(voiceRes.stt_available),
+                        switching: false,
+                        error: null,
+                    });
                 }
             } finally {
                 if (!cancelled) setLoadingInit(false);
@@ -369,6 +424,81 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
     }, [open, onClose]);
+
+    const updateVoiceConfigRemote = async (patch: { language?: string; stt_model?: string; stt_task?: 'transcribe' | 'translate' }) => {
+        if (patch.language !== undefined) {
+            setVoiceLang(patch.language);
+            try { window.localStorage.setItem('sutra_voice_language', patch.language); } catch {}
+        }
+        if (patch.stt_model !== undefined) {
+            setWhisperModel(patch.stt_model);
+            try { window.localStorage.setItem('sutra_voice_stt_model', patch.stt_model); } catch {}
+            setWhisperRuntime((prev) => ({ ...prev, switching: true, error: null }));
+        }
+        if (patch.stt_task !== undefined) {
+            setWhisperTask(patch.stt_task);
+            try { window.localStorage.setItem('sutra_voice_stt_task', patch.stt_task); } catch {}
+        }
+        try {
+            const res = await fetch(backendUrl('/api/voice/config'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(patch),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (patch.stt_model !== undefined) {
+                setWhisperRuntime({
+                    loadedModel: String(data?.stt_model || patch.stt_model),
+                    device: String(data?.stt_device || 'cpu'),
+                    available: res.ok && data?.model_switched !== false,
+                    switching: false,
+                    error: data?.model_error ? String(data.model_error) : (!res.ok ? String(data?.detail || 'Backend offline') : null),
+                });
+            }
+        } catch (err: any) {
+            if (patch.stt_model !== undefined) {
+                setWhisperRuntime((prev) => ({
+                    ...prev,
+                    switching: false,
+                    error: String(err?.message || 'Backend offline (saved for next start)'),
+                }));
+            }
+        }
+    };
+
+    const handleTranscribeAudioFile = (file: File) => {
+        setSttAudioResult({ loading: true, text: '' });
+        const reader = new FileReader();
+        reader.onload = async (ev) => {
+            try {
+                const dataUrl = String(ev.target?.result || '');
+                const res = await fetch(backendUrl('/api/voice/transcribe'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        audio_base64: dataUrl,
+                        filename: file.name,
+                        language: voiceLang,
+                        task: whisperTask,
+                    }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    setSttAudioResult({ loading: false, text: '', error: String(data?.detail || 'Transcription failed') });
+                    return;
+                }
+                setSttAudioResult({
+                    loading: false,
+                    text: String(data?.text || ''),
+                    language: data?.language ? String(data.language) : undefined,
+                    duration: typeof data?.duration === 'number' ? data.duration : undefined,
+                });
+            } catch (err: any) {
+                setSttAudioResult({ loading: false, text: '', error: String(err?.message || 'Backend unreachable') });
+            }
+        };
+        reader.readAsDataURL(file);
+    };
 
     const updateProvider = (id: string, patch: Partial<LlmProviderEntry>) => {
         setSettings((prev) => ({
@@ -1881,17 +2011,9 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                                             <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">Controls Whisper STT &amp; Indra spoken/chat reply language (Auto matches spoken language)</div>
                                         </div>
                                         <select
-                                            defaultValue={(() => {
-                                                try { return window.localStorage.getItem('sutra_voice_language') || 'auto'; } catch { return 'auto'; }
-                                            })()}
+                                            value={voiceLang}
                                             onChange={(e) => {
-                                                const lang = e.target.value || 'auto';
-                                                try { window.localStorage.setItem('sutra_voice_language', lang); } catch {}
-                                                fetch(backendUrl('/api/voice/config'), {
-                                                    method: 'POST',
-                                                    headers: { 'Content-Type': 'application/json' },
-                                                    body: JSON.stringify({ language: lang }),
-                                                }).catch(() => {});
+                                                void updateVoiceConfigRemote({ language: e.target.value || 'auto' });
                                             }}
                                             className="px-2.5 py-1.5 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 bg-white dark:bg-[#141320] text-xs"
                                         >
@@ -1904,6 +2026,116 @@ export const UnifiedSettingsModal: React.FC<UnifiedSettingsModalProps> = ({
                                             <option value="de-DE">German (Deutsch)</option>
                                             <option value="ja-JP">Japanese (日本語)</option>
                                         </select>
+                                    </div>
+
+                                    <div className="flex items-center justify-between gap-3 pt-1">
+                                        <div>
+                                            <div className="flex items-center gap-1.5 text-xs font-medium text-[#16151f] dark:text-[#f3f2f8]">
+                                                <Mic size={12} className="text-[#5b46e8]" />
+                                                <span>Whisper STT Model (Local)</span>
+                                                {whisperRuntime.available && whisperRuntime.loadedModel && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono">
+                                                        {whisperRuntime.loadedModel} · {whisperRuntime.device}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">
+                                                Larger models improve accents &amp; noisy rooms; first switch downloads weights if not cached
+                                            </div>
+                                            {whisperRuntime.switching && (
+                                                <div className="text-[10.5px] text-[#5b46e8] mt-0.5">Loading Whisper model...</div>
+                                            )}
+                                            {whisperRuntime.error && (
+                                                <div className="text-[10.5px] text-amber-600 dark:text-amber-400 mt-0.5">{whisperRuntime.error}</div>
+                                            )}
+                                        </div>
+                                        <select
+                                            value={whisperModel}
+                                            disabled={whisperRuntime.switching}
+                                            onChange={(e) => {
+                                                void updateVoiceConfigRemote({ stt_model: e.target.value || 'base' });
+                                            }}
+                                            className="px-2.5 py-1.5 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 bg-white dark:bg-[#141320] text-xs disabled:opacity-60"
+                                        >
+                                            <option value="tiny">Tiny (39M · Fastest)</option>
+                                            <option value="base">Base (74M · Balanced)</option>
+                                            <option value="small">Small (244M · Recommended CPU)</option>
+                                            <option value="medium">Medium (769M · High Accuracy)</option>
+                                            <option value="turbo">Turbo (798M · Large-v3-Turbo)</option>
+                                            <option value="large-v3">Large-v3 (1.55B · Max Accuracy)</option>
+                                        </select>
+                                    </div>
+
+                                    <div className="flex items-center justify-between gap-3 pt-1">
+                                        <div>
+                                            <div className="text-xs font-medium text-[#16151f] dark:text-[#f3f2f8]">Whisper Output Mode</div>
+                                            <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">Transcribe in original spoken language or translate any language directly to English</div>
+                                        </div>
+                                        <select
+                                            value={whisperTask}
+                                            onChange={(e) => {
+                                                const nextTask = e.target.value === 'translate' ? 'translate' : 'transcribe';
+                                                void updateVoiceConfigRemote({ stt_task: nextTask });
+                                            }}
+                                            className="px-2.5 py-1.5 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 bg-white dark:bg-[#141320] text-xs"
+                                        >
+                                            <option value="transcribe">Transcribe (Keep Language)</option>
+                                            <option value="translate">Translate Speech → English</option>
+                                        </select>
+                                    </div>
+
+                                    <div className="pt-1 flex flex-col gap-2">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <div>
+                                                <div className="text-xs font-medium text-[#16151f] dark:text-[#f3f2f8]">Transcribe Audio File</div>
+                                                <div className="text-[11px] text-[#6d6b80] dark:text-[#9a97b0]">Run offline Whisper transcription/translation on `.wav`, `.mp3`, `.m4a`, `.ogg`, or `.webm`</div>
+                                            </div>
+                                            <label className="cursor-pointer inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[rgba(22,21,40,0.12)] dark:border-white/10 bg-white dark:bg-[#141320] hover:border-[#5b46e8]/50 text-xs font-medium">
+                                                <Upload size={12} />
+                                                <span>{sttAudioResult?.loading ? 'Processing...' : 'Choose Audio'}</span>
+                                                <input
+                                                    type="file"
+                                                    accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
+                                                    className="hidden"
+                                                    disabled={Boolean(sttAudioResult?.loading)}
+                                                    onChange={(e) => {
+                                                        const file = e.target.files?.[0];
+                                                        e.target.value = '';
+                                                        if (file) handleTranscribeAudioFile(file);
+                                                    }}
+                                                />
+                                            </label>
+                                        </div>
+                                        {sttAudioResult && !sttAudioResult.loading && (
+                                            <div className="rounded-lg border border-[rgba(22,21,40,0.10)] dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] p-2.5 text-[11.5px]">
+                                                {sttAudioResult.error ? (
+                                                    <span className="text-rose-600 dark:text-rose-400">{sttAudioResult.error}</span>
+                                                ) : (
+                                                    <div className="flex flex-col gap-1.5">
+                                                        <div className="flex items-center justify-between text-[10px] text-[#6d6b80] dark:text-[#9a97b0]">
+                                                            <span>
+                                                                Detected: {sttAudioResult.language || 'auto'}
+                                                                {sttAudioResult.duration ? ` · ${sttAudioResult.duration}s` : ''}
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    void navigator.clipboard?.writeText(sttAudioResult.text);
+                                                                    setSttAudioResult((prev) => (prev ? { ...prev, copied: true } : prev));
+                                                                }}
+                                                                className="inline-flex items-center gap-1 hover:text-[#5b46e8]"
+                                                            >
+                                                                {sttAudioResult.copied ? <Check size={10} /> : <Copy size={10} />}
+                                                                <span>{sttAudioResult.copied ? 'Copied' : 'Copy'}</span>
+                                                            </button>
+                                                        </div>
+                                                        <div className="text-[#16151f] dark:text-[#f3f2f8] whitespace-pre-wrap select-text">
+                                                            {sttAudioResult.text || '(No speech detected)'}
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
                                     </div>
 
                                     {(
