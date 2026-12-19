@@ -179,10 +179,10 @@ opencode:permissionDecision,handle,frontend/desktop/src/main/ipc/opencode.ipc.ts
 opencode:prewarm,handle,frontend/desktop/src/main/ipc/opencode.ipc.ts,57,true
 opencode:run,handle,frontend/desktop/src/main/ipc/opencode.ipc.ts,66,true
 opencode:setConfig,handle,frontend/desktop/src/main/ipc/opencode.ipc.ts,29,true
-overlay:setCardRect,on,frontend/desktop/src/main/index.ts,813,true
-overlay:setCardSize,on,frontend/desktop/src/main/index.ts,818,true
-overlay:setIgnoreMouse,on,frontend/desktop/src/main/index.ts,806,true
-overlay:setMotion,on,frontend/desktop/src/main/index.ts,835,true
+overlay:setCardRect,on,frontend/desktop/src/main/index.ts,957,true
+overlay:setCardSize,on,frontend/desktop/src/main/index.ts,962,true
+overlay:setIgnoreMouse,on,frontend/desktop/src/main/index.ts,950,true
+overlay:setMotion,on,frontend/desktop/src/main/index.ts,979,true
 plugins:catalog,handle,frontend/desktop/src/main/ipc/automationAndPlugins.ipc.ts,158,true
 plugins:install,handle,frontend/desktop/src/main/ipc/automationAndPlugins.ipc.ts,162,true
 plugins:installMcpFromRegistry,handle,frontend/desktop/src/main/ipc/automationAndPlugins.ipc.ts,185,true

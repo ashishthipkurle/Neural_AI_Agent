@@ -35,6 +35,8 @@ pygetwindow>=0.0.9
 pyperclip>=1.8.2
 pycaw>=20230407  # Windows volume control
 plyer>=2.1.0  # Cross-platform notifications
+dxcam>=0.3.0
+pynput>=1.8.0
 
 # Vision/OCR (Skills)
 pytesseract>=0.3.10
@@ -60,15 +62,18 @@ lxml_html_clean>=0.1.0
 # Chat & Messaging
 python-telegram-bot[all]>=20.0
 
-# LangGraph (Graph-based agent orchestration)
-langgraph>=0.4.0
-langchain-core>=0.3.0
+# LangGraph (Graph-based agent orchestration & TradingAgents compatibility)
+langgraph>=1.2.12
+langchain-core>=1.6.5
 langchain-ollama>=0.3.0
-langgraph-checkpoint-sqlite>=2.0.0
+langgraph-checkpoint-sqlite>=3.1.1
 aiosqlite>=0.20.0
 
-# Trading (Autonomous System)
-alpaca-trade-api>=3.0.0
-yfinance>=0.2.30
+# Trading (Autonomous System — compatible with editable lib/TradingAgents 0.7.0)
+# Note: alpaca-trade-api<=3.2.0 hard-pins legacy websockets<11 & urllib3<2 which conflict
+# with google-genai/realtime/yfinance>=1.7. Install it separately with --no-deps if needed.
+websockets>=13.0.0,<16.0
+urllib3>=2.2.2
+yfinance>=1.7.0
 schedule>=1.2.0
 pytz

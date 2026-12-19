@@ -630,6 +630,113 @@ class CalendarCheckExecutor(BaseExecutor):
             return {"success": False, "error": str(e), "events": []}
 
 
+class ComputerUseStepExecutor(BaseExecutor):
+    """Execute a recorded or manual Vayu desktop automation step via ComputerUseCoordinator."""
+
+    node_type = "computer_use_step"
+
+    async def execute(self, node_config, input_data, broadcast=None):
+        try:
+            from agent.computer_use.manager import get_computer_use_coordinator
+            from agent.computer_use.models import ControlMode
+
+            coord = get_computer_use_coordinator()
+            action_type = str(node_config.get("action_type") or "click").strip().lower()
+            params = dict(node_config.get("params") or {})
+            target_label = str(node_config.get("target_label") or "").strip()
+            window_title = str(node_config.get("window_title") or "").strip()
+            settle_ms = max(0, min(5000, int(node_config.get("settle_ms", 350))))
+
+            # Support direct drawer overrides when edited in WorkflowBuilder
+            if action_type == "type_text" and node_config.get("text") and "text" not in params:
+                params["text"] = str(node_config["text"])
+            if action_type in ("click", "double_click", "right_click"):
+                if node_config.get("x") is not None and "x" not in params:
+                    params["x"] = int(node_config["x"])
+                if node_config.get("y") is not None and "y" not in params:
+                    params["y"] = int(node_config["y"])
+            if action_type == "hotkey" and node_config.get("keys") and "keys" not in params:
+                raw_keys = node_config["keys"]
+                params["keys"] = (
+                    [k.strip() for k in str(raw_keys).split("+") if k.strip()]
+                    if isinstance(raw_keys, str)
+                    else list(raw_keys)
+                )
+
+            if coord.input.control_mode == ControlMode.OBSERVE:
+                return {
+                    "success": False,
+                    "error": "Vayu is in Observe-only mode. Switch to Assist or Autonomous to run desktop automations.",
+                }
+
+            if window_title and action_type not in ("launch_app", "activate_window"):
+                try:
+                    await asyncio.to_thread(
+                        coord.execute_action,
+                        "activate_window",
+                        {"title": window_title[:48]},
+                        approved=True,
+                    )
+                except Exception:
+                    pass
+
+            res: Optional[Dict[str, Any]] = None
+            # For recorded UI clicks that captured a semantic label, prefer live grounding first
+            # so minor window shifts still hit the right control, then fall back to exact coords.
+            if action_type in ("click", "double_click", "right_click") and target_label:
+                find_params = {
+                    "query": target_label,
+                    "button": "right" if action_type == "right_click" else str(params.get("button", "left")),
+                    "clicks": 2 if action_type == "double_click" else int(params.get("clicks", 1)),
+                }
+                find_res = await asyncio.to_thread(
+                    coord.execute_action,
+                    "find_and_click",
+                    find_params,
+                    approved=True,
+                    target_label=target_label,
+                )
+                if find_res.get("state") in ("completed", "verified") or find_res.get("state") == "needs_user_input":
+                    res = find_res
+
+            if res is None:
+                res = await asyncio.to_thread(
+                    coord.execute_action,
+                    action_type,
+                    params,
+                    approved=True,
+                    target_label=target_label,
+                )
+
+            state_val = str(res.get("state") or "").lower()
+            if state_val == "needs_user_input":
+                return {
+                    "success": False,
+                    "requires_approval": True,
+                    "approval_request": res.get("approval_request"),
+                    "error": res.get("error") or "Sensitive action requires explicit approval",
+                }
+            if state_val not in ("completed", "verified"):
+                return {
+                    "success": False,
+                    "error": res.get("error") or f"Action '{action_type}' ended in state '{state_val}'",
+                    "action_record": res,
+                }
+
+            if settle_ms > 0:
+                await asyncio.sleep(settle_ms / 1000.0)
+
+            return {
+                "success": True,
+                "action_type": action_type,
+                "target_label": target_label,
+                "message": f"Executed {action_type}" + (f" on '{target_label}'" if target_label else ""),
+                "action_record": res,
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+
 # ── EXECUTOR REGISTRY ──
 
 EXECUTOR_REGISTRY: Dict[str, BaseExecutor] = {
@@ -651,6 +758,7 @@ EXECUTOR_REGISTRY: Dict[str, BaseExecutor] = {
     "agent_general": AgentExecutor(),
     "agent_coder": CoderAgentExecutor(),
     "agent_trader": TraderAgentExecutor(),
+    "computer_use_step": ComputerUseStepExecutor(),
 }
 
 

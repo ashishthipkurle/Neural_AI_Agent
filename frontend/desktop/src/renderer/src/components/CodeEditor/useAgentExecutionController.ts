@@ -567,7 +567,7 @@ export function useAgentExecutionController(params: UseAgentExecutionControllerP
         }
         try {
             const resp = await fetch(`${API_BASE}/api/llm/cache-report?limit=20`, {
-                signal: AbortSignal.timeout(4000),
+                signal: AbortSignal.timeout(1200),
             });
             if (resp.ok) {
                 const py = await resp.json();

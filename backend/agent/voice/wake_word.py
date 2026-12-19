@@ -63,8 +63,8 @@ class WakeWordEngine:
     # hey/hi/hii/hello indra (and Vosk en-IN phonetic variants like indira/intra), sutra (supra/suter), hey/hi/hii/hello bro
     _WAKE_PATTERN = re.compile(
         r'\b(?:'
-        r'(?:hey|hi+|high|hello+|ok(?:ay)?|yo)\s+(?:indra|indira|hindra|intra|endra|andra|indro|indri|india|in\s+dra|sutra|shutra|supra|suter|sootra|bro+|bruh|brother|pro|neural|nero)|'
-        r'indra|indira|hindra|indro|indri|heyindra|hiindra|hiiindra|sutra|supra|suter|heysutra|'
+        r'(?:hey|hi+|high|hello+|ok(?:ay)?|yo)\s+(?:indra|indira|hindra|intra|endra|andra|indro|indri|india|in\s+dra|sutra|shutra|supra|suter|sootra|vayu|vaayu|wayu|bayu|bro+|bruh|brother|pro|neural|nero)|'
+        r'indra|indira|hindra|indro|indri|heyindra|hiindra|hiiindra|sutra|supra|suter|heysutra|vayu|vaayu|heyvayu|hivayu|'
         r'wake\s+up|start\s+listening'
         r')\b',
         re.IGNORECASE,
@@ -75,6 +75,7 @@ class WakeWordEngine:
         "hey intra", "hi intra", "ok intra",
         "hey supra", "hi supra", "hello supra", "ok supra",
         "hey suter", "hi suter", "ok suter",
+        "hey vayu", "hi vayu", "hello vayu", "ok vayu", "okay vayu", "vayu",
         "hey neural", "hi neural", "hello neural", "ok neural", "okay neural",
         "hey bro", "hi bro", "high bro", "hello bro", "hey brother", "hi brother", "hey pro", "hi pro",
         "wake up", "start listening",
@@ -85,6 +86,7 @@ class WakeWordEngine:
         self.wake_words = [w.lower() for w in (wake_words or [
             "hey indra", "hii indra", "hi indra", "hello indra", "ok indra", "indra",
             "hey sutra", "hi sutra", "hii sutra", "sutra",
+            "hey vayu", "hi vayu", "hii vayu", "hello vayu", "ok vayu", "vayu",
             "hey bro", "hii bro", "hi bro", "heyy bro", "hello bro", "hey brother",
             "hey neural", "hello neural", "bhava"
         ])]

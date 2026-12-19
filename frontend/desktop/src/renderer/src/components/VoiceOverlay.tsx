@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
 import { motion } from "framer-motion";
+import { Camera, Eye, Mic, Monitor, MousePointer, Play, Send, Square, X } from "lucide-react";
 import { AGENTS } from "../types/neural";
 import { backendUrl, backendWsUrl } from "../lib/backendUrl";
 import "../overlay/border/border.css";
@@ -31,6 +32,52 @@ interface VoiceTurnState {
   command: string;
   reply: string;
 }
+
+type OverlayAnnotationShape = {
+  id: string;
+  kind: string;
+  x1: number;
+  y1: number;
+  x2?: number | null;
+  y2?: number | null;
+  radius?: number;
+  label?: string;
+  color?: string;
+  step_num?: number | null;
+  points?: Array<[number, number]>;
+  ttl_ms?: number;
+};
+
+type ComputerOverlayState = {
+  status: string;
+  status_label: string;
+  status_detail: string;
+  visible: boolean;
+  click_through: boolean;
+  coord_space?: "physical" | "dip_local";
+  settings: {
+    visible: boolean;
+    click_through: boolean;
+    show_status: boolean;
+    show_annotations: boolean;
+    text_color: string;
+    bg_color: string;
+    accent_color: string;
+    opacity: number;
+    font_size: number;
+    position: string;
+    animation_speed: string;
+    cursor_indicator_size: number;
+  };
+  cursor: {
+    x: number;
+    y: number;
+    target_x?: number | null;
+    target_y?: number | null;
+    active: boolean;
+  };
+  annotations: OverlayAnnotationShape[];
+};
 
 interface DisplayRow {
   key: string | number;
@@ -145,6 +192,28 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
   const multitaskFinishedRef = useRef<boolean>(false);
   const [cardOn, setCardOn] = useState(false);
   const [cardEdge, setCardEdge] = useState<"bottom" | "top">("bottom");
+  const [cuOverlay, setCuOverlay] = useState<ComputerOverlayState | null>(null);
+  const [computerSharing, setComputerSharing] = useState(false);
+  const [computerBusy, setComputerBusy] = useState(false);
+  const [guideMode, setGuideMode] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraError, setCameraError] = useState("");
+  const [cameraPrompt, setCameraPrompt] = useState("");
+  const [cameraAsking, setCameraAsking] = useState(false);
+  const [recordingDemo, setRecordingDemo] = useState(false);
+  const [recordedSteps, setRecordedSteps] = useState(0);
+  const [recorderNotice, setRecorderNotice] = useState("");
+  const [manualCardOpen, setManualCardOpen] = useState(false);
+  const computerSharingRef = useRef<boolean>(false);
+  const cameraOpenRef = useRef<boolean>(false);
+  const recordingDemoRef = useRef<boolean>(false);
+  const manualCardOpenRef = useRef<boolean>(false);
+  const camVideoRef = useRef<HTMLVideoElement | null>(null);
+  const camStreamRef = useRef<MediaStream | null>(null);
+  const camCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const recorderNoticeTimerRef = useRef<number | null>(null);
+  const cuOverlayOriginRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const cuOverlayExpireTimerRef = useRef<number | null>(null);
   const clearTimerRef = useRef<number | null>(null);
   const borderHideTimerRef = useRef<number | null>(null);
   const cardFadeTimerRef = useRef<number | null>(null);
@@ -313,13 +382,20 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
             reply: incomingReply || (nextState === "LISTENING" ? "" : prev.reply),
           }));
           if (cardEnterRafRef.current) window.cancelAnimationFrame(cardEnterRafRef.current);
+      if (cuOverlayExpireTimerRef.current) window.clearTimeout(cuOverlayExpireTimerRef.current);
           cardEnterRafRef.current = window.requestAnimationFrame(() => {
             setCardOn(true);
             cardEnterRafRef.current = null;
           });
         } else {
           setVoiceTurn((prev) => ({ ...prev, active: false, state: "IDLE" }));
-          if (!multitaskActiveRef.current) {
+          if (
+            !multitaskActiveRef.current &&
+            !computerSharingRef.current &&
+            !cameraOpenRef.current &&
+            !recordingDemoRef.current &&
+            !manualCardOpenRef.current
+          ) {
             if (cardFadeTimerRef.current) window.clearTimeout(cardFadeTimerRef.current);
             cardFadeTimerRef.current = window.setTimeout(() => {
               setCardOn(false);
@@ -327,7 +403,13 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
             }, 220);
             if (borderHideTimerRef.current) window.clearTimeout(borderHideTimerRef.current);
             borderHideTimerRef.current = window.setTimeout(() => {
-              if (!multitaskActiveRef.current) {
+              if (
+                !multitaskActiveRef.current &&
+                !computerSharingRef.current &&
+                !cameraOpenRef.current &&
+                !recordingDemoRef.current &&
+                !manualCardOpenRef.current
+              ) {
                 hideBorder();
               }
               borderHideTimerRef.current = null;
@@ -344,11 +426,131 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
         return;
       }
 
+      if (data.type === "computer_overlay_sync") {
+        const nextOv = data as ComputerOverlayState;
+        setCuOverlay(nextOv);
+        const sharingNow = Boolean(nextOv.visible !== false && nextOv.status && nextOv.status !== "stopped");
+        computerSharingRef.current = sharingNow;
+        setComputerSharing(sharingNow);
+        if (sharingNow) {
+          if (cardFadeTimerRef.current) {
+            window.clearTimeout(cardFadeTimerRef.current);
+            cardFadeTimerRef.current = null;
+          }
+          if (borderHideTimerRef.current) {
+            window.clearTimeout(borderHideTimerRef.current);
+            borderHideTimerRef.current = null;
+          }
+          showBorder();
+          setCardOn(true);
+        } else if (
+          !multitaskActiveRef.current &&
+          !cameraOpenRef.current &&
+          !recordingDemoRef.current
+        ) {
+          hideBorder();
+        }
+        if (cuOverlayExpireTimerRef.current) {
+          window.clearTimeout(cuOverlayExpireTimerRef.current);
+          cuOverlayExpireTimerRef.current = null;
+        }
+        const maxTtl = Math.max(
+          0,
+          ...(nextOv.annotations || []).map((a) => (typeof a.ttl_ms === "number" ? a.ttl_ms : 0))
+        );
+        if (maxTtl > 0) {
+          cuOverlayExpireTimerRef.current = window.setTimeout(() => {
+            setCuOverlay((prev) => (prev ? { ...prev, annotations: [] } : null));
+            cuOverlayExpireTimerRef.current = null;
+          }, maxTtl + 120);
+        }
+        return;
+      }
+
+      if (data.type === "computer_use_state") {
+        if (typeof data.control_mode === "string") {
+          setGuideMode(String(data.control_mode).toLowerCase() === "observe");
+        }
+        if (typeof data.session_state === "string") {
+          const sharingNow = data.session_state !== "stopped";
+          computerSharingRef.current = sharingNow;
+          setComputerSharing(sharingNow);
+          if (sharingNow) {
+            showBorder();
+            setCardOn(true);
+          } else {
+            setCuOverlay(null);
+          }
+        }
+        if (data.recorder && typeof data.recorder.recording === "boolean") {
+          const recNow = Boolean(data.recorder.recording);
+          recordingDemoRef.current = recNow;
+          setRecordingDemo(recNow);
+          setRecordedSteps(Number(data.recorder.step_count || 0));
+          if (recNow) {
+            showBorder();
+            setCardOn(true);
+          }
+        }
+        return;
+      }
+
+      if (data.type === "automation_recorder_state") {
+        const recNow = Boolean(data.recording);
+        recordingDemoRef.current = recNow;
+        setRecordingDemo(recNow);
+        setRecordedSteps(Number(data.step_count || 0));
+        if (recNow) {
+          showBorder();
+          setCardOn(true);
+        }
+        if (data.saved_workflow?.saved && data.saved_workflow?.name) {
+          const savedName = String(data.saved_workflow.name);
+          const count = Number(data.saved_workflow.step_count || data.step_count || 0);
+          setRecorderNotice(`Saved automation: ${savedName} (${count} steps)`);
+          if (recorderNoticeTimerRef.current) window.clearTimeout(recorderNoticeTimerRef.current);
+          recorderNoticeTimerRef.current = window.setTimeout(() => {
+            setRecorderNotice("");
+            recorderNoticeTimerRef.current = null;
+          }, 5500);
+        }
+        return;
+      }
+
+      if (data.type === "camera_overlay_sync") {
+        const camNow = Boolean(data.active);
+        if (!camNow && cameraOpenRef.current) {
+          cameraOpenRef.current = false;
+          setCameraOpen(false);
+        } else if (camNow) {
+          cameraOpenRef.current = true;
+          setCardOn(true);
+        }
+        return;
+      }
+
+      if (data.type === "overlay_card_manual") {
+        const wantOpen = Boolean(data.open);
+        manualCardOpenRef.current = wantOpen;
+        setManualCardOpen(wantOpen);
+        if (wantOpen) {
+          if (cardFadeTimerRef.current) {
+            window.clearTimeout(cardFadeTimerRef.current);
+            cardFadeTimerRef.current = null;
+          }
+          setCardOn(true);
+        }
+        return;
+      }
+
       if (data.type === "overlay_layout" && data.vars) {
         for (const [k, v] of Object.entries(data.vars)) {
           if (typeof v === "string") {
             document.documentElement.style.setProperty(k, v);
           }
+        }
+        if (data.origin && typeof data.origin.x === "number" && typeof data.origin.y === "number") {
+          cuOverlayOriginRef.current = { x: data.origin.x, y: data.origin.y };
         }
         return;
       }
@@ -400,6 +602,7 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
           tasks,
         }));
         if (cardEnterRafRef.current) window.cancelAnimationFrame(cardEnterRafRef.current);
+      if (cuOverlayExpireTimerRef.current) window.clearTimeout(cuOverlayExpireTimerRef.current);
         cardEnterRafRef.current = window.requestAnimationFrame(() => {
           setCardOn(true);
           cardEnterRafRef.current = null;
@@ -486,14 +689,149 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
       if (borderHideTimerRef.current) window.clearTimeout(borderHideTimerRef.current);
       if (cardFadeTimerRef.current) window.clearTimeout(cardFadeTimerRef.current);
       if (cardEnterRafRef.current) window.cancelAnimationFrame(cardEnterRafRef.current);
+      if (cuOverlayExpireTimerRef.current) window.clearTimeout(cuOverlayExpireTimerRef.current);
+      if (recorderNoticeTimerRef.current) window.clearTimeout(recorderNoticeTimerRef.current);
       hideBorder();
       if ((window as any).__ovAudit) delete (window as any).__ovAudit;
     };
   }, [assistantName, showBorderLayer]);
 
+  useEffect(() => {
+    if (!showCardLayer) return;
+    let cancelled = false;
+    fetch(backendUrl("/api/computer/status"))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((st) => {
+        if (cancelled || !st) return;
+        if (typeof st.control_mode === "string") {
+          setGuideMode(String(st.control_mode).toLowerCase() === "observe");
+        }
+        const sharingNow = Boolean(st.session_state && st.session_state !== "stopped");
+        computerSharingRef.current = sharingNow;
+        setComputerSharing(sharingNow);
+        const recNow = Boolean(st.recorder?.recording);
+        recordingDemoRef.current = recNow;
+        setRecordingDemo(recNow);
+        setRecordedSteps(Number(st.recorder?.step_count || 0));
+        if (sharingNow || recNow) {
+          showBorder();
+          setCardOn(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showCardLayer]);
+
+  useEffect(() => {
+    cameraOpenRef.current = cameraOpen;
+    if (!showCardLayer) return;
+
+    if (!cameraOpen) {
+      if (camStreamRef.current) {
+        camStreamRef.current.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
+        });
+        camStreamRef.current = null;
+      }
+      if (camVideoRef.current) {
+        camVideoRef.current.srcObject = null;
+      }
+      fetch(backendUrl("/api/computer/camera/frame"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: null, active: false }),
+      }).catch(() => {});
+      return;
+    }
+
+    let cancelled = false;
+    let frameTimer: number | null = null;
+    let firstCaptureTimer: number | null = null;
+
+    const pushCurrentCamFrame = () => {
+      const video = camVideoRef.current;
+      if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+      try {
+        if (!camCanvasRef.current) {
+          camCanvasRef.current = document.createElement("canvas");
+        }
+        const canvas = camCanvasRef.current;
+        const maxW = 512;
+        const scale = Math.min(1, maxW / video.videoWidth);
+        canvas.width = Math.max(160, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(120, Math.round(video.videoHeight * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+        fetch(backendUrl("/api/computer/camera/frame"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ image: dataUrl, active: true }),
+        }).catch(() => {});
+      } catch {}
+    };
+
+    const startCam = async () => {
+      setCameraError("");
+      try {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+          throw new Error("Camera capture API unavailable.");
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        camStreamRef.current = stream;
+        if (camVideoRef.current) {
+          camVideoRef.current.srcObject = stream;
+          await camVideoRef.current.play().catch(() => {});
+        }
+        firstCaptureTimer = window.setTimeout(pushCurrentCamFrame, 420);
+        frameTimer = window.setInterval(pushCurrentCamFrame, 1400);
+      } catch (err: any) {
+        if (!cancelled) {
+          setCameraError(err?.message || "Could not open camera (may be busy in another panel).");
+        }
+      }
+    };
+
+    void startCam();
+
+    return () => {
+      cancelled = true;
+      if (firstCaptureTimer) window.clearTimeout(firstCaptureTimer);
+      if (frameTimer) window.clearInterval(frameTimer);
+      if (camStreamRef.current) {
+        camStreamRef.current.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
+        });
+        camStreamRef.current = null;
+      }
+      if (camVideoRef.current) {
+        camVideoRef.current.srcObject = null;
+      }
+    };
+  }, [cameraOpen, showCardLayer]);
+
   const showMultitask = multitask.active && multitask.tasks.length > 0;
-  const showVoiceTurn = !showMultitask && voiceTurn.active;
+  const liveFeatureActive = computerSharing || cameraOpen || recordingDemo || manualCardOpen;
+  const showVoiceTurn = !showMultitask && (voiceTurn.active || liveFeatureActive);
   const showOverlayCard = showMultitask || showVoiceTurn;
+
+  useEffect(() => {
+    if (showOverlayCard && !cardOn) {
+      const raf = window.requestAnimationFrame(() => setCardOn(true));
+      return () => window.cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [showOverlayCard, cardOn]);
   const doneCount = multitask.tasks.filter((t) => toRowState(t.status) === "done").length;
   const totalCount = multitask.tasks.length;
   const progressRatio = totalCount > 0 ? doneCount / totalCount : 0;
@@ -590,7 +928,277 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
         setIgnoreMouse(true);
       }
     };
-  }, [layer, showCardLayer, showOverlayCard, cardEdge, voiceTurn.command, voiceTurn.reply, visibleRows.length, showMultitask]);
+  }, [
+    layer,
+    showCardLayer,
+    showOverlayCard,
+    cardEdge,
+    voiceTurn.command,
+    voiceTurn.reply,
+    visibleRows.length,
+    showMultitask,
+    computerSharing,
+    cameraOpen,
+    cameraError,
+    recordingDemo,
+    recordedSteps,
+    recorderNotice,
+    manualCardOpen,
+    voiceTurn.state,
+  ]);
+
+  const handleToggleShareScreen = async () => {
+    if (computerBusy) return;
+    setComputerBusy(true);
+    try {
+      const nextSharing = !computerSharingRef.current;
+      const endpoint = nextSharing ? "/api/computer/start" : "/api/computer/stop";
+      const body = nextSharing ? JSON.stringify({ permission_granted: true }) : "{}";
+      const res = await fetch(backendUrl(endpoint), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.control_mode) {
+          setGuideMode(String(data.control_mode).toLowerCase() === "observe");
+        }
+        computerSharingRef.current = nextSharing;
+        setComputerSharing(nextSharing);
+        if (!nextSharing) {
+          setCuOverlay(null);
+        }
+        if (nextSharing) {
+          showBorder();
+          setCardOn(true);
+          // Start continuous listening if voice is currently idle
+          fetch(backendUrl("/api/voice/wake"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ toggle: false }),
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      // ignore offline backend
+    } finally {
+      setComputerBusy(false);
+    }
+  };
+
+  const handleToggleGuideMode = async () => {
+    const nextGuide = !guideMode;
+    setGuideMode(nextGuide);
+    try {
+      await fetch(backendUrl("/api/computer/config"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_mode: nextGuide ? "observe" : "assist" }),
+      });
+    } catch {
+      // ignore offline backend
+    }
+  };
+
+  const handleToggleCamera = () => {
+    const next = !cameraOpenRef.current;
+    cameraOpenRef.current = next;
+    setCameraError("");
+    setCameraOpen(next);
+    if (next) {
+      setCardOn(true);
+      fetch(backendUrl("/api/voice/wake"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ toggle: false }),
+      }).catch(() => {});
+    }
+    fetch(backendUrl("/api/computer/camera/frame"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ image: null, active: next }),
+    }).catch(() => {});
+  };
+
+  const handleToggleRecordDemo = async () => {
+    try {
+      if (recordingDemoRef.current) {
+        const res = await fetch(backendUrl("/api/computer/recorder/stop"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ save: true }),
+        });
+        recordingDemoRef.current = false;
+        setRecordingDemo(false);
+        if (res.ok) {
+          const data = await res.json();
+          const saved = data?.saved_workflow;
+          if (saved?.saved) {
+            setRecorderNotice(`Saved automation: ${saved.name} (${saved.step_count} steps)`);
+          } else {
+            setRecorderNotice(`Recording stopped (${Number(data?.step_count || 0)} steps)`);
+          }
+        }
+      } else {
+        const res = await fetch(backendUrl("/api/computer/recorder/start"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ objective: voiceTurn.command || lastUserCommandRef.current || "" }),
+        });
+        if (res.ok) {
+          recordingDemoRef.current = true;
+          setRecordingDemo(true);
+          setRecordedSteps(0);
+          setRecorderNotice("");
+          showBorder();
+          setCardOn(true);
+        }
+      }
+    } catch {
+      // ignore offline backend
+    }
+  };
+
+  const handleAskCamera = async () => {
+    const q = cameraPrompt.trim();
+    if (!q || cameraAsking) return;
+    setCameraAsking(true);
+    try {
+      let frameUrl: string | undefined;
+      const video = camVideoRef.current;
+      if (video && video.readyState >= 2 && video.videoWidth > 0) {
+        if (!camCanvasRef.current) {
+          camCanvasRef.current = document.createElement("canvas");
+        }
+        const canvas = camCanvasRef.current;
+        const scale = Math.min(1, 512 / video.videoWidth);
+        canvas.width = Math.max(160, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(120, Math.round(video.videoHeight * scale));
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          frameUrl = canvas.toDataURL("image/jpeg", 0.78);
+        }
+      }
+      setVoiceTurn((prev) => ({
+        ...prev,
+        active: true,
+        state: "THINKING",
+        title: "Indra Live Cam",
+        command: q,
+        reply: "",
+      }));
+      setCameraPrompt("");
+      const res = await fetch(backendUrl("/api/chat"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: q, image: frameUrl || null }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setVoiceTurn((prev) => ({
+          ...prev,
+          active: true,
+          state: "IDLE",
+          title: "Indra Live Cam",
+          command: q,
+          reply: String(data?.response || "Done."),
+        }));
+      }
+    } catch {
+      setVoiceTurn((prev) => ({ ...prev, state: "IDLE", reply: "Failed to query live camera." }));
+    } finally {
+      setCameraAsking(false);
+    }
+  };
+
+  const handleEraseOverlayAnnotation = (id: string) => {
+    setCuOverlay((prev) =>
+      prev
+        ? {
+            ...prev,
+            annotations: (prev.annotations || []).filter((a) => a.id !== id),
+          }
+        : null
+    );
+    if (layer === "all") {
+      setIgnoreMouse(true);
+    }
+    fetch(backendUrl("/api/computer/overlay/erase"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    }).catch(() => {});
+  };
+
+  const handleClearOverlayInk = () => {
+    setCuOverlay((prev) => (prev ? { ...prev, annotations: [] } : null));
+    fetch(backendUrl("/api/computer/overlay/clear"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }).catch(() => {});
+  };
+
+  const handleAskOverlay = async () => {
+    const q = cameraPrompt.trim();
+    if (!q || cameraAsking) return;
+    setCameraAsking(true);
+    try {
+      const sharingNow = computerSharingRef.current;
+      setVoiceTurn((prev) => ({
+        ...prev,
+        active: true,
+        state: "THINKING",
+        title: sharingNow ? `${assistantName} Observing Screen` : assistantName,
+        command: q,
+        reply: "",
+      }));
+      setCameraPrompt("");
+      const url = sharingNow ? "/api/computer/voice/turn" : "/api/chat";
+      const payload = sharingNow
+        ? { text: q, modality: "text", speak_reply: false }
+        : { message: q };
+      const res = await fetch(backendUrl(url), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const replyText = String(data?.response || data?.description || data?.message || "Done.");
+        setVoiceTurn((prev) => ({
+          ...prev,
+          active: true,
+          state: "IDLE",
+          command: q,
+          reply: replyText,
+        }));
+      } else {
+        const errData = await res.json().catch(() => null);
+        setVoiceTurn((prev) => ({
+          ...prev,
+          active: true,
+          state: "IDLE",
+          command: q,
+          reply: String(errData?.detail || `Command failed (HTTP ${res.status}).`),
+        }));
+      }
+    } catch {
+      setVoiceTurn((prev) => ({ ...prev, state: "IDLE", reply: "Failed to run command." }));
+    } finally {
+      setCameraAsking(false);
+    }
+  };
+
+  const handleWakeMic = () => {
+    fetch(backendUrl("/api/voice/wake"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ toggle: true }),
+    }).catch(() => {});
+  };
 
   const handleStop = () => {
     const now = Date.now();
@@ -610,6 +1218,31 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
     }
     multitaskActiveRef.current = false;
     multitaskFinishedRef.current = false;
+    manualCardOpenRef.current = false;
+    setManualCardOpen(false);
+    if (computerSharingRef.current) {
+      computerSharingRef.current = false;
+      setComputerSharing(false);
+      fetch(backendUrl("/api/computer/stop"), { method: "POST" }).catch(() => {});
+    }
+    if (cameraOpenRef.current) {
+      cameraOpenRef.current = false;
+      setCameraOpen(false);
+      fetch(backendUrl("/api/computer/camera/frame"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: null, active: false }),
+      }).catch(() => {});
+    }
+    if (recordingDemoRef.current) {
+      recordingDemoRef.current = false;
+      setRecordingDemo(false);
+      fetch(backendUrl("/api/computer/recorder/stop"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ save: false }),
+      }).catch(() => {});
+    }
     if (layer === "all") {
       setIgnoreMouse(true);
     }
@@ -624,6 +1257,9 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
       tasks: [],
     });
     const agentApi = (window as any).api?.agent || (window as any).electronAPI?.agent;
+    if (typeof agentApi?.setOverlayCardOpen === "function") {
+      agentApi.setOverlayCardOpen(false);
+    }
     if (typeof agentApi?.cancel === "function") {
       agentApi.cancel();
     } else {
@@ -656,6 +1292,346 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
       }}
     >
       {showBorderLayer && <OverlayBorder />}
+
+      {/* Desktop Visual Annotations, Live Status Pill & Cursor Vector Layer */}
+      {showBorderLayer && cuOverlay && cuOverlay.visible && (() => {
+        const dpr = typeof window !== "undefined" && window.devicePixelRatio ? window.devicePixelRatio : 1;
+        const isDipLocal = cuOverlay.coord_space === "dip_local";
+        const origin = cuOverlayOriginRef.current;
+        const toCssX = (v: number) => (isDipLocal ? v : v / dpr - origin.x);
+        const toCssY = (v: number) => (isDipLocal ? v : v / dpr - origin.y);
+        const toCssR = (r: number) => (isDipLocal ? r : r / dpr);
+        const st = cuOverlay.settings;
+        const animSpeed = st.animation_speed === "fast" ? "0.4s" : st.animation_speed === "slow" ? "1.6s" : "0.9s";
+        const posStyle: CSSProperties =
+          st.position === "top_left"
+            ? { top: 20, left: 20 }
+            : st.position === "top_right"
+              ? { top: 20, right: 20 }
+              : st.position === "bottom_left"
+                ? { bottom: 24, left: 20 }
+                : st.position === "top"
+                  ? { top: 20, left: "50%", transform: "translateX(-50%)" }
+                  : st.position === "bottom"
+                    ? { bottom: 24, left: "50%", transform: "translateX(-50%)" }
+                    : { bottom: 24, right: 20 };
+
+        return (
+          <div
+            style={{
+              position: "fixed",
+              inset: 0,
+              pointerEvents: st.click_through ? "none" : "auto",
+              opacity: st.opacity,
+            }}
+          >
+            {st.show_annotations && (
+              <svg style={{ position: "fixed", inset: 0, width: "100vw", height: "100vh", pointerEvents: "none" }}>
+                <defs>
+                  <marker id="cu-arrow-head" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+                    <polygon points="0 0, 10 3.5, 0 7" fill={st.accent_color} />
+                  </marker>
+                </defs>
+
+                {cuOverlay.cursor?.active && (() => {
+                  const cx = toCssX(cuOverlay.cursor.x);
+                  const cy = toCssY(cuOverlay.cursor.y);
+                  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+                  const tx = typeof cuOverlay.cursor.target_x === "number" ? toCssX(cuOverlay.cursor.target_x) : null;
+                  const ty = typeof cuOverlay.cursor.target_y === "number" ? toCssY(cuOverlay.cursor.target_y) : null;
+                  const hasTarget = tx !== null && ty !== null && Number.isFinite(tx) && Number.isFinite(ty);
+                  const rSize = Math.max(8, Math.min(80, (st.cursor_indicator_size || 20) / 2));
+                  return (
+                    <g>
+                      {hasTarget && (cx !== tx || cy !== ty) && (
+                        <line x1={cx} y1={cy} x2={tx} y2={ty} stroke={st.accent_color} strokeWidth={2} strokeDasharray="6 4" />
+                      )}
+                      <circle cx={cx} cy={cy} r={rSize} fill="none" stroke={st.accent_color} strokeWidth={2.5} />
+                      <circle cx={cx} cy={cy} r={3.5} fill="#ef4444" />
+                    </g>
+                  );
+                })()}
+
+                {(cuOverlay.annotations || []).map((ann) => {
+                  const x1 = toCssX(ann.x1);
+                  const y1 = toCssY(ann.y1);
+                  const x2 = typeof ann.x2 === "number" ? toCssX(ann.x2) : x1;
+                  const y2 = typeof ann.y2 === "number" ? toCssY(ann.y2) : y1;
+                  if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+                    return null;
+                  }
+                  const col = ann.color || st.accent_color;
+                  const rawRad = toCssR(ann.radius || 28);
+                  const rad = Number.isFinite(rawRad) ? Math.max(4, Math.min(200, rawRad)) : 28;
+
+                  if (ann.kind === "rect" || ann.kind === "highlight") {
+                    const rw = Math.max(8, x2 - x1);
+                    const rh = Math.max(8, y2 - y1);
+                    return (
+                      <g key={ann.id}>
+                        <rect
+                          x={x1}
+                          y={y1}
+                          width={rw}
+                          height={rh}
+                          rx={6}
+                          fill={`${col}22`}
+                          stroke={col}
+                          strokeWidth={2.5}
+                          style={{ transition: `all ${animSpeed} ease` }}
+                        />
+                        {ann.label && (
+                          <g transform={`translate(${x1}, ${Math.max(24, y1 - 10)})`}>
+                            <rect x={0} y={-22} width={Math.min(280, ann.label.length * 8 + 16)} height={22} rx={6} fill={st.bg_color} />
+                            <text x={8} y={-7} fill={st.text_color} fontSize={st.font_size} fontWeight={600}>
+                              {ann.label}
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    );
+                  }
+
+                  if (ann.kind === "circle" || ann.kind === "click") {
+                    return (
+                      <g key={ann.id}>
+                        <circle
+                          cx={x1}
+                          cy={y1}
+                          r={rad}
+                          fill={`${col}18`}
+                          stroke={col}
+                          strokeWidth={ann.kind === "click" ? 3 : 2.5}
+                        />
+                        {typeof ann.step_num === "number" && (
+                          <g transform={`translate(${x1 + rad * 0.72}, ${y1 - rad * 0.72})`}>
+                            <circle cx={0} cy={0} r={11} fill={col} />
+                            <text x={0} y={4} textAnchor="middle" fill="#fff" fontSize={11} fontWeight={700}>
+                              {ann.step_num}
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    );
+                  }
+
+                  if (ann.kind === "arrow" || ann.kind === "drag") {
+                    return (
+                      <g key={ann.id}>
+                        <line
+                          x1={x1}
+                          y1={y1}
+                          x2={x2}
+                          y2={y2}
+                          stroke={col}
+                          strokeWidth={3}
+                          strokeDasharray={ann.kind === "drag" ? "6 4" : undefined}
+                          markerEnd="url(#cu-arrow-head)"
+                        />
+                        {ann.label && (
+                          <g transform={`translate(${x1}, ${Math.max(24, y1 - 8)})`}>
+                            <rect x={0} y={-22} width={Math.min(280, ann.label.length * 8 + 18)} height={22} rx={6} fill={st.bg_color} />
+                            <text x={9} y={-7} fill={st.text_color} fontSize={st.font_size} fontWeight={600}>
+                              {ann.label}
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    );
+                  }
+
+                  if (ann.kind === "underline") {
+                    return <line key={ann.id} x1={x1} y1={y1} x2={x2} y2={y2} stroke={col} strokeWidth={3} />;
+                  }
+
+                  if (ann.kind === "text" && ann.label) {
+                    return (
+                      <g key={ann.id} transform={`translate(${x1}, ${y1})`}>
+                        <rect x={0} y={0} width={Math.min(340, ann.label.length * 8 + 20)} height={st.font_size + 14} rx={8} fill={st.bg_color} stroke={col} strokeWidth={1.5} />
+                        <text x={10} y={st.font_size + 3} fill={st.text_color} fontSize={st.font_size} fontWeight={600}>
+                          {ann.label}
+                        </text>
+                      </g>
+                    );
+                  }
+
+                  if (ann.kind === "ellipse") {
+                    const rw = Math.max(8, x2 - x1);
+                    const rh = Math.max(8, y2 - y1);
+                    return (
+                      <g key={ann.id}>
+                        <ellipse
+                          cx={x1 + rw / 2}
+                          cy={y1 + rh / 2}
+                          rx={rw / 2}
+                          ry={rh / 2}
+                          fill={`${col}18`}
+                          stroke={col}
+                          strokeWidth={2.5}
+                          style={{ transition: `all ${animSpeed} ease` }}
+                        />
+                        {ann.label && (
+                          <g transform={`translate(${x1}, ${Math.max(24, y1 - 10)})`}>
+                            <rect x={0} y={-22} width={Math.min(280, ann.label.length * 8 + 16)} height={22} rx={6} fill={st.bg_color} />
+                            <text x={8} y={-7} fill={st.text_color} fontSize={st.font_size} fontWeight={600}>
+                              {ann.label}
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    );
+                  }
+
+                  if ((ann.kind === "stroke" || ann.kind === "pen" || ann.kind === "marker") && Array.isArray(ann.points) && ann.points.length >= 2) {
+                    const ptsAttr = ann.points
+                      .map((pt) => `${toCssX(pt[0])},${toCssY(pt[1])}`)
+                      .join(" ");
+                    const sw = Math.max(2, Math.min(24, Number(ann.radius || (ann.kind === "marker" ? 14 : 4))));
+                    return (
+                      <polyline
+                        key={ann.id}
+                        points={ptsAttr}
+                        fill="none"
+                        stroke={col}
+                        strokeWidth={sw}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        opacity={ann.kind === "marker" ? 0.38 : 0.92}
+                      />
+                    );
+                  }
+
+                  if (ann.kind === "step") {
+                    const stepNum = typeof ann.step_num === "number" ? ann.step_num : 1;
+                    return (
+                      <g key={ann.id} transform={`translate(${x1}, ${y1})`}>
+                        <circle cx={0} cy={0} r={14} fill={col} stroke="#ffffff" strokeWidth={2} />
+                        <text x={0} y={4.5} textAnchor="middle" fill="#ffffff" fontSize={12} fontWeight={700}>
+                          {stepNum}
+                        </text>
+                        {ann.label && (
+                          <g transform="translate(20, -12)">
+                            <rect x={0} y={0} width={Math.min(280, ann.label.length * 8 + 18)} height={24} rx={6} fill={st.bg_color} stroke={col} strokeWidth={1.2} />
+                            <text x={9} y={16} fill={st.text_color} fontSize={st.font_size} fontWeight={600}>
+                              {ann.label}
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    );
+                  }
+
+                  return null;
+                })}
+              </svg>
+            )}
+
+            {st.show_annotations && (cuOverlay.annotations || [])
+              .filter((ann) => (ann.kind === "answer" || ann.kind === "card") && ann.label)
+              .map((ann) => {
+                const ax = toCssX(ann.x1);
+                const ay = toCssY(ann.y1);
+                const safeX = Number.isFinite(ax) ? Math.max(24, Math.min(typeof window !== "undefined" ? window.innerWidth - 380 : 900, ax)) : 48;
+                const safeY = Number.isFinite(ay) ? Math.max(24, Math.min(typeof window !== "undefined" ? window.innerHeight - 260 : 600, ay)) : 72;
+                const col = ann.color || st.accent_color;
+                return (
+                    <div
+                      key={`card-${ann.id}`}
+                      onMouseEnter={() => { if (layer === "all") setIgnoreMouse(false); }}
+                      onMouseLeave={() => { if (layer === "all") setIgnoreMouse(true); }}
+                      style={{
+                        position: "fixed",
+                        left: `${safeX}px`,
+                        top: `${safeY}px`,
+                        maxWidth: ann.kind === "answer" ? "440px" : "300px",
+                        maxHeight: "340px",
+                        overflowY: "auto",
+                        background: "rgba(15, 23, 42, 0.92)",
+                        backdropFilter: "blur(14px)",
+                        color: st.text_color || "#f8fafc",
+                        border: `1.5px solid ${col}`,
+                        borderRadius: "14px",
+                        padding: "10px 34px 12px 14px",
+                        fontSize: `${Math.max(12, st.font_size)}px`,
+                        lineHeight: 1.48,
+                        whiteSpace: "pre-wrap",
+                        boxShadow: "0 14px 36px rgba(0, 0, 0, 0.36)",
+                        zIndex: 4,
+                        pointerEvents: "auto",
+                        fontFamily: "'Segoe UI', Inter, system-ui, sans-serif",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleEraseOverlayAnnotation(ann.id)}
+                        title="Dismiss"
+                        style={{
+                          position: "absolute",
+                          top: "6px",
+                          right: "6px",
+                          width: "20px",
+                          height: "20px",
+                          borderRadius: "999px",
+                          border: "1px solid rgba(255,255,255,0.22)",
+                          background: "rgba(255,255,255,0.1)",
+                          color: "#e2e8f0",
+                          display: "grid",
+                          placeItems: "center",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                      {ann.label}
+                    </div>
+                );
+              })}
+
+            {st.show_status && cuOverlay.status !== "stopped" && (
+              <div
+                style={{
+                  position: "fixed",
+                  ...posStyle,
+                  background: st.bg_color,
+                  color: st.text_color,
+                  fontSize: `${st.font_size}px`,
+                  padding: "7px 14px",
+                  borderRadius: "999px",
+                  border: `1px solid ${st.accent_color}`,
+                  boxShadow: "0 8px 24px rgba(0,0,0,0.28)",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  pointerEvents: st.click_through ? "none" : "auto",
+                  fontFamily: "'Segoe UI', Inter, system-ui, sans-serif",
+                }}
+              >
+                <span style={{ width: 8, height: 8, borderRadius: "50%", background: st.accent_color, display: "inline-block" }} />
+                <strong>{cuOverlay.status_label}</strong>
+                {cuOverlay.status_detail && <span style={{ opacity: 0.78 }}>{cuOverlay.status_detail}</span>}
+                {!st.click_through && (
+                  <button
+                    type="button"
+                    onClick={() => fetch(backendUrl("/api/computer/overlay/clear"), { method: "POST" }).catch(() => {})}
+                    style={{
+                      marginLeft: 6,
+                      padding: "2px 8px",
+                      borderRadius: "999px",
+                      border: "1px solid rgba(255,255,255,0.3)",
+                      background: "rgba(255,255,255,0.12)",
+                      color: st.text_color,
+                      fontSize: "11px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Unified Frosted Glass Bottom-Centre Card for Voice Turns & Multitasking */}
       {showCardLayer && showOverlayCard && (
@@ -728,10 +1704,31 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
                   transition={{ type: "spring", stiffness: 280, damping: 20 }}
                 />
                 <div className="ov-hi">
-                  <b>{voiceTurn.title}</b>
-                  <small>{voiceTurn.command || "Say a command or ask anything..."}</small>
+                  <b>
+                    {voiceTurn.active
+                      ? voiceTurn.title
+                      : cameraOpen
+                        ? `${assistantName} Live Cam`
+                        : recordingDemo
+                          ? "Recording Automation"
+                          : computerSharing
+                            ? `${assistantName} Observing Screen`
+                            : voiceTurn.title}
+                  </b>
+                  <small>
+                    {voiceTurn.command ||
+                      (cameraOpen
+                        ? "Point your camera & ask by voice or below..."
+                        : recordingDemo
+                          ? `Capturing desktop demo (${recordedSteps} steps)...`
+                          : computerSharing
+                            ? "Screen shared live — stays active until Stop"
+                            : "Say a command or ask anything...")}
+                  </small>
                 </div>
-                <span className="ov-count">{voiceBadgeLabel}</span>
+                <span className="ov-count">
+                  {voiceTurn.active ? voiceBadgeLabel : computerSharing ? "Screen Live" : cameraOpen ? "Cam Live" : recordingDemo ? `Rec ${recordedSteps}` : "Ready"}
+                </span>
                 <button
                   className="ov-stop"
                   type="button"
@@ -747,6 +1744,145 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
                   Stop
                 </button>
               </div>
+              <div className="ov-tools">
+                <button
+                  type="button"
+                  className={`ov-pill${computerSharing ? " active-green" : ""}`}
+                  disabled={computerBusy}
+                  onClick={handleToggleShareScreen}
+                >
+                  <Monitor size={12} />
+                  <span>{computerSharing ? "Sharing Screen" : "Share Screen"}</span>
+                </button>
+                {computerSharing && (
+                  <button
+                    type="button"
+                    className={`ov-pill${guideMode ? " active-blue" : ""}`}
+                    onClick={handleToggleGuideMode}
+                    title={
+                      guideMode
+                        ? "Mode: Guide (Indra only draws circles, arrows & answer cards — click to allow clicking/typing)"
+                        : "Mode: Operate (Indra moves cursor, clicks & types live — click to switch to Guide-only)"
+                    }
+                  >
+                    {guideMode ? <Eye size={12} /> : <MousePointer size={12} />}
+                    <span>{guideMode ? "Mode: Guide" : "Mode: Operate"}</span>
+                  </button>
+                )}
+                {computerSharing && (cuOverlay?.annotations?.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    className="ov-pill"
+                    onClick={handleClearOverlayInk}
+                    title="Clear all Freefall drawings and answer cards on desktop"
+                  >
+                    <X size={12} />
+                    <span>Clear Ink</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`ov-pill${cameraOpen ? " active-blue" : ""}`}
+                  onClick={handleToggleCamera}
+                >
+                  <Camera size={12} />
+                  <span>{cameraOpen ? "Cam On" : "Camera"}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`ov-pill${recordingDemo ? " active-red" : ""}`}
+                  onClick={handleToggleRecordDemo}
+                >
+                  {recordingDemo ? <Square size={11} /> : <Play size={11} />}
+                  <span>{recordingDemo ? `Save Auto (${recordedSteps})` : "Record Demo"}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`ov-pill${voiceTurn.state === "LISTENING" ? " active-blue" : voiceTurn.active ? " active-green" : ""}`}
+                  onClick={handleWakeMic}
+                  title={voiceTurn.state === "LISTENING" ? "Listening continuously — click to pause mic" : "Click to start listening"}
+                >
+                  <Mic size={12} />
+                  <span>
+                    {voiceTurn.state === "LISTENING"
+                      ? "Listening..."
+                      : voiceTurn.state === "SPEAKING"
+                        ? "Speaking"
+                        : voiceTurn.state === "THINKING" || voiceTurn.state === "ACTING"
+                          ? "Busy"
+                          : "Mic"}
+                  </span>
+                </button>
+              </div>
+              {!cameraOpen && (computerSharing || recordingDemo || manualCardOpen) && (
+                <div className="ov-cam-ask" style={{ marginTop: 8 }}>
+                  <input
+                    type="text"
+                    value={cameraPrompt}
+                    onChange={(e) => setCameraPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleAskOverlay();
+                      }
+                    }}
+                    placeholder="Speak or type next command for Indra..."
+                  />
+                  <button
+                    type="button"
+                    disabled={cameraAsking || !cameraPrompt.trim()}
+                    onClick={() => void handleAskOverlay()}
+                  >
+                    <Send size={12} />
+                    <span>{cameraAsking ? "..." : "Send"}</span>
+                  </button>
+                </div>
+              )}
+              {cameraOpen && (
+                <div className="ov-cam-box">
+                  <div className="ov-cam-feed">
+                    {cameraError ? (
+                      <div className="ov-cam-err">{cameraError}</div>
+                    ) : (
+                      <video ref={camVideoRef} autoPlay playsInline muted />
+                    )}
+                    <span className="ov-cam-badge">
+                      <Eye size={10} /> LIVE
+                    </span>
+                    <button
+                      type="button"
+                      className="ov-cam-close"
+                      onClick={handleToggleCamera}
+                      title="Close camera"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                  <div className="ov-cam-ask">
+                    <input
+                      type="text"
+                      value={cameraPrompt}
+                      onChange={(e) => setCameraPrompt(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleAskCamera();
+                        }
+                      }}
+                      placeholder="Show camera to Indra and ask anything..."
+                    />
+                    <button
+                      type="button"
+                      disabled={cameraAsking || !cameraPrompt.trim()}
+                      onClick={() => void handleAskCamera()}
+                    >
+                      <Send size={12} />
+                      <span>{cameraAsking ? "..." : "Ask"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+              {recorderNotice && <div className="ov-rec-notice">{recorderNotice}</div>}
               <div className="ov-pg">
                 <i
                   style={
@@ -817,6 +1953,24 @@ export default function VoiceOverlay({ layer = "all" }: VoiceOverlayProps = {}) 
         .ov-row[data-state="failed"] .ov-tick path{d:path("M12 7v6M12 16.5v.01")}
         .ov-row[data-state="skipped"] .ov-label{opacity:.35}
         .ov-reply-preview{margin-top:4px;padding:8px 10px;border-radius:12px;background:rgba(255,255,255,.48);font-size:13px;line-height:1.4;color:#272440;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+        .ov-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+        .ov-pill{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;border:1px solid rgba(40,30,90,.14);background:rgba(255,255,255,.68);color:#272440;font:600 11.5px inherit;cursor:pointer;transition:all .2s}
+        .ov-pill:hover{background:rgba(255,255,255,.92)}
+        .ov-pill:disabled{opacity:.55;cursor:wait}
+        .ov-pill.active-green{background:rgba(16,185,129,.18);border-color:rgba(16,185,129,.45);color:#047857}
+        .ov-pill.active-blue{background:rgba(14,165,233,.18);border-color:rgba(14,165,233,.45);color:#0369a1}
+        .ov-pill.active-red{background:rgba(239,68,68,.16);border-color:rgba(239,68,68,.45);color:#b91c1c}
+        .ov-cam-box{display:flex;align-items:center;gap:10px;margin-top:8px;padding:8px;border-radius:14px;background:rgba(15,23,42,.08);border:1px solid rgba(255,255,255,.65)}
+        .ov-cam-feed{position:relative;width:128px;height:82px;border-radius:10px;overflow:hidden;background:#0f172a;flex:none;display:flex;align-items:center;justify-content:center}
+        .ov-cam-feed video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+        .ov-cam-badge{position:absolute;top:5px;left:5px;display:inline-flex;align-items:center;gap:3px;padding:2px 6px;border-radius:999px;background:rgba(15,23,42,.72);color:#38bdf8;font-size:9px;font-weight:700}
+        .ov-cam-close{position:absolute;top:5px;right:5px;width:18px;height:18px;border:none;border-radius:999px;background:rgba(15,23,42,.72);color:#f8fafc;display:grid;place-items:center;cursor:pointer}
+        .ov-cam-err{padding:6px;font-size:10.5px;line-height:1.25;text-align:center;color:#fca5a5}
+        .ov-cam-ask{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
+        .ov-cam-ask input{flex:1;min-width:0;padding:7px 10px;border-radius:10px;border:1px solid rgba(40,30,90,.16);background:rgba(255,255,255,.85);font:12px inherit;color:#1D1B2E;outline:none}
+        .ov-cam-ask button{display:inline-flex;align-items:center;gap:4px;padding:7px 11px;border-radius:10px;border:none;background:#0ea5e9;color:#fff;font:600 11.5px inherit;cursor:pointer}
+        .ov-cam-ask button:disabled{opacity:.5;cursor:default}
+        .ov-rec-notice{margin-top:6px;padding:5px 10px;border-radius:10px;background:rgba(16,185,129,.16);color:#065f46;font-size:11.5px;font-weight:600}
         @keyframes ov-pop{0%{opacity:0;transform:scale(.3)}60%{opacity:1;transform:scale(1.18)}100%{opacity:1;transform:scale(1)}}
         html[data-motion="reduced"] .ov-orb,html[data-motion="reduced"] .ov-spin{animation:none}
       `}</style>

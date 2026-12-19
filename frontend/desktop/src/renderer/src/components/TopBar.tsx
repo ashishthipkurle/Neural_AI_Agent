@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Cpu, Wifi, Clock, Minus, Square, X, Activity, Settings } from "lucide-react";
+import { Cpu, Wifi, Clock, Minus, Square, X, Activity, Settings, Monitor } from "lucide-react";
 import type { AIState, SystemStats, AgentId } from "../types/neural";
 import { AGENTS } from "../types/neural";
 import { SutraLogo } from "./SutraLogo";
@@ -188,6 +188,20 @@ export default function TopBar({
           <Clock size={12} className="text-[#6d6b80]" />
           <TopBarClock />
         </div>
+
+        {/* Quick Floating Overlay Launcher (Share Screen, Camera Live, Demo Recorder) */}
+        <button
+          onClick={() => {
+            const agentApi = (window as any).api?.agent || (window as any).electronAPI?.agent;
+            agentApi?.setOverlayCardOpen?.();
+          }}
+          className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/80 hover:bg-white border border-[rgba(22,21,40,0.09)] hover:border-emerald-500/50 shadow-sm text-xs font-medium text-[#16151f]/80 hover:text-emerald-700 transition-colors"
+          title="Open Floating Indra Overlay (Share Screen, Live Cam & Record Demo)"
+          aria-label="Open Live Overlay"
+        >
+          <Monitor size={12} />
+          <span className="hidden md:inline">Overlay</span>
+        </button>
 
         {/* Global LLM & API Settings */}
         {onOpenSettings && (

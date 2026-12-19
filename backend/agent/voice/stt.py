@@ -51,7 +51,7 @@ _WHISPER_MODEL_ALIASES: Dict[str, str] = {
 }
 _URDU_CONFUSABLE_LANGS = {"ur", "ar", "fa", "ps", "sd"}
 _INITIAL_PROMPTS = {
-    "en": "Indra, Ashish, Brave, Chrome, Telegram, WhatsApp, YouTube, search cars, open the first link, scrape the website, make a PDF, send to Ashish on Telegram.",
+    "en": "Indra, Sutra, Kubera, Shilpi, Vayu, Ashish, AT GAMER 0.0, Brave, Chrome, Telegram, WhatsApp, YouTube, search cars, open the first link, select the fifth account, click the profile image.",
     "mr": "इंद्र, क्रोम, ब्रेव, युट्युब, ओपन, सर्च, टॅब उघड, मराठी.",
     "hi": "इंद्र, क्रोम, ब्रेव, यूट्यूब, ओपन, सर्च, नया टैब खोलो, हिंदी.",
 }
@@ -88,6 +88,104 @@ def _default_beam_size(model_name: str, for_file: bool = False) -> int:
     return 1
 
 
+class EarlyPauseTranscriber:
+    """
+    Speculatively transcribes captured speech during a short pause window (`pause_ms=250`)
+    while VAD hangover completes (from Freefall `audio/early.py`).
+    If silence holds through hangover, the already-finished transcript is used immediately.
+    If speech resumes before hangover ends, the speculative result is cleanly discarded.
+    """
+
+    def __init__(
+        self,
+        transcribe_fn,
+        *,
+        pause_ms: float = 250.0,
+        min_voiced_frames: int = 7,
+    ) -> None:
+        self._transcribe_fn = transcribe_fn
+        self.pause_ms = max(100.0, float(pause_ms))
+        self.min_voiced_frames = max(1, int(min_voiced_frames))
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._triggered_at_voiced = -1
+        self._worker: Optional[threading.Thread] = None
+        self._result_text: Optional[str] = None
+        self._done = False
+        self._discarded = False
+        self.hits = 0
+        self.discards = 0
+
+    def maybe_start(self, *, pcm_bytes: bytes, voiced_frames: int, silence_ms: float) -> bool:
+        """Kick off background transcription if speech paused >= pause_ms and not yet running."""
+        if voiced_frames < self.min_voiced_frames or silence_ms < self.pause_ms or not pcm_bytes:
+            return False
+        with self._lock:
+            if self._triggered_at_voiced == voiced_frames:
+                return False
+            self._triggered_at_voiced = voiced_frames
+            self._generation += 1
+            gen = self._generation
+            self._result_text = None
+            self._done = False
+            self._discarded = False
+
+        def _worker_run() -> None:
+            text = ""
+            try:
+                text = str(self._transcribe_fn(pcm_bytes) or "").strip()
+            except Exception as exc:
+                logger.debug(f"Early pause transcription error: {exc}")
+                text = ""
+            with self._lock:
+                if gen == self._generation and not self._discarded:
+                    self._result_text = text
+                    self._done = True
+
+        t = threading.Thread(target=_worker_run, daemon=True, name=f"early-stt-{gen}")
+        with self._lock:
+            self._worker = t
+        t.start()
+        return True
+
+    def invalidate_on_resumed_speech(self) -> bool:
+        """Discard any in-flight or completed early snapshot when user resumes speaking."""
+        with self._lock:
+            was_active = self._triggered_at_voiced >= 0 and not self._discarded
+            if was_active:
+                self._discarded = True
+                self._generation += 1
+                self._result_text = None
+                self._done = False
+                self._triggered_at_voiced = -1
+                self.discards += 1
+            return was_active
+
+    def collect(self, timeout_sec: float = 1.6) -> Optional[str]:
+        """Wait briefly for a non-discarded early transcript, or return None to transcribe fresh."""
+        with self._lock:
+            if self._discarded or self._triggered_at_voiced < 0:
+                return None
+            if self._done:
+                res = self._result_text
+                if res:
+                    self.hits += 1
+                return res or None
+            worker = self._worker
+            gen = self._generation
+
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=max(0.05, float(timeout_sec)))
+
+        with self._lock:
+            if self._discarded or gen != self._generation or not self._done:
+                return None
+            res = self._result_text
+            if res:
+                self.hits += 1
+            return res or None
+
+
 class SpeechToText:
     def __init__(
         self,
@@ -111,6 +209,11 @@ class SpeechToText:
         self.model_size = normalize_whisper_model_name(model_size)
         self.loaded_model_size: str = ""
         self._legacy_model_path = model_path
+        self.early_pause_ms = float(_kwargs.get("early_pause_ms", 250.0))
+        self.enable_early_transcription = bool(_kwargs.get("enable_early_transcription", True))
+        self.last_early_hit = False
+        self.early_hits = 0
+        self.early_discards = 0
 
         if webrtcvad:
             self.vad = webrtcvad.Vad(2)  # Balanced aggressiveness + RMS gate rejects room hum
@@ -197,6 +300,9 @@ class SpeechToText:
         timeout=22,
         silence_limit=1.05,
         should_stop_callback=None,
+        on_partial_pcm=None,
+        partial_interval_sec: float = 0.85,
+        early_transcriber: Optional[EarlyPauseTranscriber] = None,
     ):
         """Capture one voiced utterance using calibrated ambient noise floor + VAD."""
         frame_duration_ms = 30
@@ -214,6 +320,8 @@ class SpeechToText:
         pre_roll_max = 12  # ~360ms pre-roll
         noise_floor = 0.004
         calibrated = 0
+        last_partial_ts = time.time()
+        partial_step = max(0.35, float(partial_interval_sec or 0.85))
 
         start_time = time.time()
         while (time.time() - start_time) < timeout:
@@ -246,16 +354,36 @@ class SpeechToText:
 
                 is_speech = bool(vad_speech and frame_rms >= max(0.0020, noise_floor * 1.45))
                 if is_speech:
+                    if early_transcriber is not None:
+                        early_transcriber.invalidate_on_resumed_speech()
                     silence_counter = 0
                     voiced_frames += 1
                     if not is_speaking:
                         is_speaking = True
                         speech_frames.extend(pre_roll)
+                        last_partial_ts = time.time()
                     speech_frames.append(frame)
+                    if callable(on_partial_pcm) and voiced_frames >= 36:
+                        now_ts = time.time()
+                        if (now_ts - last_partial_ts) >= partial_step:
+                            last_partial_ts = now_ts
+                            try:
+                                snap = b"".join(speech_frames[-320:])
+                                on_partial_pcm(snap)
+                            except Exception:
+                                pass
                 else:
                     if is_speaking:
                         speech_frames.append(frame)
                         silence_counter += 1
+                        if early_transcriber is not None and voiced_frames >= 7:
+                            silence_ms = silence_counter * frame_duration_ms
+                            if silence_ms >= early_transcriber.pause_ms:
+                                early_transcriber.maybe_start(
+                                    pcm_bytes=b"".join(speech_frames),
+                                    voiced_frames=voiced_frames,
+                                    silence_ms=silence_ms,
+                                )
                         # Short commands stop briskly; longer multi-clause speech gets extra pause headroom
                         active_threshold = long_silence_frames if voiced_frames >= 100 else base_silence_frames
                         if silence_counter > active_threshold:
@@ -265,7 +393,7 @@ class SpeechToText:
                         if len(pre_roll) > pre_roll_max:
                             pre_roll.pop(0)
 
-        return b''.join(speech_frames) if voiced_frames >= 4 else b""
+        return b''.join(speech_frames) if voiced_frames >= 7 else b""
 
     def listen(
         self,
@@ -275,10 +403,13 @@ class SpeechToText:
         should_stop_callback=None,
         on_processing_callback=None,
         on_continuation_callback=None,
+        on_partial_callback=None,
+        partial_interval_sec: float = 0.85,
     ):
         """
         Listen for a command and transcribe quickly, extending once automatically if a
         mid-sentence pause leaves the utterance truncated (e.g. ending with 'and', 'open', 'make').
+        Optionally emits incremental live speech transcripts via `on_partial_callback`.
         """
         if not self.model:
             return ""
@@ -290,15 +421,83 @@ class SpeechToText:
             return ""
         audio_stream.clear_buffer()
 
+        partial_state: Dict[str, Any] = {
+            "busy": False,
+            "barge_in": False,
+            "last_text": "",
+            "lock": threading.Lock(),
+            "worker": None,
+        }
+
+        def _dispatch_partial(pcm_snap: bytes) -> None:
+            if not callable(on_partial_callback) or not pcm_snap:
+                return
+            with partial_state["lock"]:
+                if partial_state["busy"] or partial_state["barge_in"]:
+                    return
+                partial_state["busy"] = True
+
+            def _run_partial() -> None:
+                try:
+                    txt = self.transcribe_partial(pcm_snap)
+                    if txt and txt != partial_state["last_text"]:
+                        partial_state["last_text"] = txt
+                        res = on_partial_callback(txt)
+                        if res == "BARGE_IN" or res is False:
+                            partial_state["barge_in"] = True
+                except Exception:
+                    pass
+                finally:
+                    with partial_state["lock"]:
+                        partial_state["busy"] = False
+
+            t = threading.Thread(target=_run_partial, daemon=True, name="stt-partial")
+            partial_state["worker"] = t
+            t.start()
+
+        def _combined_stop() -> bool:
+            if partial_state["barge_in"]:
+                return True
+            return bool(should_stop_callback and should_stop_callback())
+
         logger.info("Listening for command...")
-        audio_bytes = self._capture_segment(
-            audio_stream,
-            timeout=timeout,
-            silence_limit=silence_limit,
-            should_stop_callback=should_stop_callback,
-        )
-        if not audio_bytes or (should_stop_callback and should_stop_callback()):
+        early_transcriber: Optional[EarlyPauseTranscriber] = None
+        if getattr(self, "enable_early_transcription", True):
+            early_transcriber = EarlyPauseTranscriber(
+                self._transcribe,
+                pause_ms=getattr(self, "early_pause_ms", 250.0),
+            )
+        self.last_early_hit = False
+
+        cap_kwargs: Dict[str, Any] = {
+            "timeout": timeout,
+            "silence_limit": silence_limit,
+            "should_stop_callback": _combined_stop,
+            "on_partial_pcm": _dispatch_partial if callable(on_partial_callback) else None,
+            "partial_interval_sec": partial_interval_sec,
+        }
+        if early_transcriber is not None:
+            cap_kwargs["early_transcriber"] = early_transcriber
+        try:
+            audio_bytes = self._capture_segment(audio_stream, **cap_kwargs)
+        except TypeError:
+            cap_kwargs.pop("early_transcriber", None)
+            audio_bytes = self._capture_segment(audio_stream, **cap_kwargs)
+
+        worker = partial_state.get("worker")
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=0.35)
+        if partial_state["barge_in"] or not audio_bytes or (should_stop_callback and should_stop_callback()):
             return ""
+
+        # Skip Whisper & "Processing voice..." banner on brief clicks/low-energy ambient puffs
+        try:
+            seg_np = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            seg_rms = float(np.sqrt(np.mean(np.square(seg_np)))) if seg_np.size else 0.0
+            if len(audio_bytes) < 3200 or seg_rms < 0.0022:
+                return ""
+        except Exception:
+            pass
 
         if callable(on_processing_callback):
             try:
@@ -306,7 +505,16 @@ class SpeechToText:
             except Exception:
                 pass
 
-        first_text = self._transcribe(audio_bytes)
+        first_text = ""
+        if early_transcriber is not None:
+            collected = early_transcriber.collect(timeout_sec=5.5)
+            self.early_discards += early_transcriber.discards
+            if collected:
+                first_text = collected
+                self.last_early_hit = True
+                self.early_hits += 1
+        if not first_text:
+            first_text = self._transcribe(audio_bytes)
         if not first_text or (should_stop_callback and should_stop_callback()):
             return ""
 
@@ -358,24 +566,49 @@ class SpeechToText:
         task: Optional[str] = None,
         beam_size: Optional[int] = None,
         vad_filter: bool = False,
+        for_live: bool = True,
+        lock_already_held: bool = False,
     ):
         """Run one faster-whisper pass and return (text, lang, info, avg_logprob, segments)."""
         eff_task = normalize_whisper_task(task or self.task)
         eff_beam = beam_size if beam_size is not None else _default_beam_size(self.loaded_model_size or self.model_size)
-        with self._model_lock:
+        acquired = False
+        if not lock_already_held:
+            acquired = self._model_lock.acquire(timeout=6.0 if for_live else 30.0)
+            if not acquired:
+                logger.warning("Whisper STT model lock busy; skipping stalled pass.")
+                return "", (lang_code or "en"), None, -99.0, []
+        try:
             if not self.model:
                 raise RuntimeError("Whisper STT model is not initialized")
-            segments_iter, info = self.model.transcribe(
-                audio_input,
-                beam_size=eff_beam,
-                vad_filter=vad_filter,
-                language=lang_code,
-                task=eff_task,
-                initial_prompt=initial_prompt,
-                condition_on_previous_text=False,
-                no_speech_threshold=0.58,
-            )
+            kw: Dict[str, Any] = {
+                "beam_size": eff_beam,
+                "vad_filter": vad_filter,
+                "language": lang_code,
+                "task": eff_task,
+                "initial_prompt": initial_prompt,
+                "condition_on_previous_text": False,
+                "no_speech_threshold": 0.58,
+            }
+            if for_live:
+                # Single-pass deterministic decode prevents 6x temperature-fallback CPU loops
+                # and kills repetitive noise hallucinations ("2-3L of the battery...").
+                kw.update(
+                    {
+                        "temperature": 0.0,
+                        "compression_ratio_threshold": 2.2,
+                        "log_prob_threshold": -1.0,
+                        "repetition_penalty": 1.15,
+                        "no_repeat_ngram_size": 3,
+                        "max_new_tokens": 96,
+                        "without_timestamps": True,
+                    }
+                )
+            segments_iter, info = self.model.transcribe(audio_input, **kw)
             segments = [s for s in segments_iter if getattr(s, "no_speech_prob", 0.0) < 0.65]
+        finally:
+            if acquired:
+                self._model_lock.release()
         text = " ".join(s.text for s in segments).strip()
         avg_lp = (
             sum(float(getattr(s, "avg_logprob", -1.0)) for s in segments) / len(segments)
@@ -409,6 +642,7 @@ class SpeechToText:
                 task=eff_task,
                 beam_size=_default_beam_size(self.loaded_model_size or self.model_size, for_file=True),
                 vad_filter=True,
+                for_live=False,
             )
             self.last_detected_language = "en" if eff_task == "translate" else (detected or "en")
             seg_rows = [
@@ -444,10 +678,45 @@ class SpeechToText:
         res = self.transcribe_file_detailed(audio_path, language=language, task=task)
         return str(res.get("text") or "").strip()
 
+    def transcribe_partial(self, audio_bytes: bytes) -> str:
+        """Fast single-pass incremental transcription for streaming UI feedback & barge-in."""
+        if not self.model or not audio_bytes:
+            return ""
+        if not self._model_lock.acquire(blocking=False):
+            return ""
+        try:
+            audio_np = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            if audio_np.size > 96000:
+                audio_np = audio_np[-96000:]
+            if audio_np.size < 1600 or float(np.sqrt(np.mean(np.square(audio_np)))) < 0.0020:
+                return ""
+            lang_arg = None
+            if self.language and self.language != "auto":
+                lang_arg = self.language.split("-", 1)[0].lower()
+            text, _detected, _info, _lp, _segs = self._run_whisper_pass(
+                audio_np,
+                lang_code=lang_arg,
+                initial_prompt=_INITIAL_PROMPTS.get(lang_arg) if (lang_arg and self.task == "transcribe") else None,
+                beam_size=1,
+                for_live=True,
+                lock_already_held=True,
+            )
+            if self.task == "transcribe" and contains_perso_arabic_script(text):
+                return ""
+            return text
+        except Exception:
+            return ""
+        finally:
+            self._model_lock.release()
+
     def _transcribe(self, audio_bytes):
         try:
             audio_np = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-            if float(np.sqrt(np.mean(np.square(audio_np)))) < 0.0018:
+            if audio_np.size > 160000:
+                # Cap live mic commands to the most recent 10s so noisy buffers never stall CPU Whisper
+                audio_np = audio_np[-160000:]
+            rms = float(np.sqrt(np.mean(np.square(audio_np)))) if audio_np.size else 0.0
+            if rms < 0.0018:
                 return ""
 
             lang_arg = None
@@ -473,15 +742,27 @@ class SpeechToText:
                     logger.info(f"Heard ({self.last_detected_language}): {res}")
                 return res
 
-            res, detected, info, _lp, _segs = self._run_whisper_pass(
+            res, detected, info, avg_lp, _segs = self._run_whisper_pass(
                 audio_np,
                 lang_code=lang_arg,
                 initial_prompt=_INITIAL_PROMPTS.get(lang_arg) if self.task == "transcribe" else None,
             )
 
+            # Drop obvious low-confidence noise hallucinations (e.g. 'nn' looping on mic hiss)
+            if res and not lang_arg:
+                if avg_lp < -1.15 and detected not in ("en", "hi", "mr"):
+                    logger.info(f"Dropped low-confidence STT noise ({detected}, lp={avg_lp:.2f}): {res[:80]}")
+                    return ""
+                low_words = res.lower().split()
+                if len(low_words) >= 8 and len(set(low_words)) <= max(2, len(low_words) // 4):
+                    logger.info(f"Dropped repetitive STT hallucination ({detected}): {res[:80]}")
+                    return ""
+
             # In auto transcribe mode, Whisper tiny/base frequently confuses Marathi/Hindi for Urdu ('ur')
             # and emits Perso-Arabic script. Redirect away from 'ur'/'ar' toward Indic or English.
             if self.task == "transcribe" and not lang_arg and (detected in _URDU_CONFUSABLE_LANGS or contains_perso_arabic_script(res)):
+                if not res and rms < 0.005:
+                    return ""
                 probs = dict(getattr(info, "all_language_probs", None) or [])
                 p_en = float(probs.get("en", 0.0))
                 p_hi = float(probs.get("hi", 0.0))
@@ -494,27 +775,26 @@ class SpeechToText:
                     if alt_res and not contains_perso_arabic_script(alt_res):
                         res, detected = alt_res, alt_lang
                 else:
-                    # Prefer Marathi WebSpeech / Whisper check first when Marathi prior exists, else compare mr vs hi
+                    # Prefer Marathi WebSpeech / Whisper check first when Marathi prior exists, else Hindi
                     prefer_mr = p_mr >= max(0.03, p_hi * 0.45)
-                    g_alt = self._try_google_stt(audio_bytes, "mr-IN" if prefer_mr else "hi-IN")
+                    primary_code = "mr" if prefer_mr else "hi"
+                    fallback_code = "hi" if prefer_mr else "en"
+                    g_alt = self._try_google_stt(audio_bytes, f"{primary_code}-IN")
                     if g_alt and not contains_perso_arabic_script(g_alt):
                         res = g_alt
-                        detected = "mr" if prefer_mr else "hi"
+                        detected = primary_code
                     else:
-                        mr_txt, _, _, mr_lp, _ = self._run_whisper_pass(
-                            audio_np, lang_code="mr", initial_prompt=_INITIAL_PROMPTS["mr"]
+                        prim_txt, _, _, _, _ = self._run_whisper_pass(
+                            audio_np, lang_code=primary_code, initial_prompt=_INITIAL_PROMPTS.get(primary_code)
                         )
-                        hi_txt, _, _, hi_lp, _ = self._run_whisper_pass(
-                            audio_np, lang_code="hi", initial_prompt=_INITIAL_PROMPTS["hi"]
-                        )
-                        if mr_txt and (prefer_mr or mr_lp >= hi_lp - 0.08 or not hi_txt):
-                            res, detected = mr_txt, "mr"
-                        elif hi_txt:
-                            res, detected = hi_txt, "hi"
+                        if prim_txt and not contains_perso_arabic_script(prim_txt):
+                            res, detected = prim_txt, primary_code
                         else:
-                            en_txt, _, _, _, _ = self._run_whisper_pass(audio_np, lang_code="en")
-                            if en_txt and not contains_perso_arabic_script(en_txt):
-                                res, detected = en_txt, "en"
+                            fb_txt, _, _, _, _ = self._run_whisper_pass(
+                                audio_np, lang_code=fallback_code, initial_prompt=_INITIAL_PROMPTS.get(fallback_code)
+                            )
+                            if fb_txt and not contains_perso_arabic_script(fb_txt):
+                                res, detected = fb_txt, fallback_code
 
             self.last_detected_language = "en" if self.task == "translate" else (detected or "en")
             if res:

@@ -335,6 +335,16 @@ export const TOOL_CARDS: ToolCard[] = [
         color: 'cyan',
         defaultConfig: { symbol: 'AAPL', action: 'analyze' }
     },
+    {
+        id: 'computer_use_step',
+        label: 'Vayu Desktop Step',
+        subtitle: 'Click, type, hotkey or scroll on desktop',
+        icon: 'Compass',
+        category: 'Agents',
+        type: 'action',
+        color: 'violet',
+        defaultConfig: { action_type: 'click', target_label: '', params: { x: 0, y: 0 }, settle_ms: 350 }
+    },
 ];
 
 /* =========================================================================
@@ -511,5 +521,11 @@ export const NODE_CONFIG_SCHEMAS: Record<string, ConfigField[]> = {
     agent_trader: [
         { key: 'symbol', label: 'Ticker Symbol', type: 'text', placeholder: 'AAPL' },
         { key: 'action', label: 'Trading Action', type: 'select', options: ['analyze', 'buy_signal', 'sell_signal', 'portfolio_review'] },
+    ],
+    computer_use_step: [
+        { key: 'action_type', label: 'Action Type', type: 'select', options: ['click', 'double_click', 'right_click', 'type_text', 'press_key', 'hotkey', 'scroll'] },
+        { key: 'target_label', label: 'UI Target Label', type: 'text', placeholder: 'Save button / Search bar' },
+        { key: 'window_title', label: 'Target Window Title', type: 'text', placeholder: 'Optional window title' },
+        { key: 'text', label: 'Text to Type', type: 'textarea', placeholder: 'Used when action_type is type_text' },
     ],
 };

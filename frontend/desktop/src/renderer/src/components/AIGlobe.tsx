@@ -5,8 +5,10 @@ import type { AudioLevels } from "../hooks/useAudioLevels";
 
 const N = 2400;
 const N0 = 1500;
+const KNBR = 6;
 const NB = 37;
 const HB = (NB - 1) / 2;
+
 const ST: Record<AIState, [number, number]> = {
   idle: [0.03, 0.16],
   listening: [0.055, 0.3],
@@ -14,9 +16,11 @@ const ST: Record<AIState, [number, number]> = {
   working: [0.075, 1.05],
   speaking: [0.06, 0.42],
 };
+
 const VI = [104, 68, 214];
 const mix = (a: number[], b: number[], t: number) =>
   a.map((v, i) => Math.round(v + (b[i] - v) * t));
+const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 
 interface P {
   x: number;
@@ -37,6 +41,10 @@ interface P {
   cy: number;
   cz: number;
   init: boolean;
+  // Last projected screen-normalized coords for instant hit/scratch detection
+  prx: number;
+  pry: number;
+  prz: number;
 }
 
 export class GlobeEngine {
@@ -53,7 +61,7 @@ export class GlobeEngine {
   private W = 0;
   private H = 0;
   private pts: P[] = [];
- private bars = new Float32Array(NB);
+  private bars = new Float32Array(NB);
   private T = 0;
   private last = 0;
   public mode = 0;
@@ -69,6 +77,18 @@ export class GlobeEngine {
   private R = 0;
   private cy = 0;
   private ox = 0;
+  private currentAx = 0.28;
+
+  // Cloth spring-mesh buffers coupled across the 1,500 Fibonacci dots
+  private dx = new Float32Array(N);
+  private dy = new Float32Array(N);
+  private dz = new Float32Array(N);
+  private vx = new Float32Array(N);
+  private vy = new Float32Array(N);
+  private vz = new Float32Array(N);
+  private heat = new Float32Array(N);
+  private nbrIdx = new Int32Array(N0 * KNBR);
+  private isScratching = false;
 
   constructor(private cv: HTMLCanvasElement) {
     this.g = cv.getContext("2d")!;
@@ -109,7 +129,44 @@ export class GlobeEngine {
         cy: 0,
         cz: 0,
         init: false,
+        prx: x,
+        pry: y,
+        prz: z,
       });
+    }
+
+    // Build K-nearest surface neighbor cloth topology across all N0 Fibonacci dots
+    const topD = new Float64Array(KNBR);
+    const topI = new Int32Array(KNBR);
+    for (let i = 0; i < N0; i++) {
+      const pi = this.pts[i];
+      topD.fill(1e9);
+      topI.fill(i);
+      let maxSlot = 0;
+      let maxVal = 1e9;
+      for (let j = 0; j < N0; j++) {
+        if (j === i) continue;
+        const pj = this.pts[j];
+        const ddx = pi.x - pj.x;
+        const ddy = pi.y - pj.y;
+        const ddz = pi.z - pj.z;
+        const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+        if (d2 < maxVal) {
+          topD[maxSlot] = d2;
+          topI[maxSlot] = j;
+          maxVal = -1;
+          for (let k = 0; k < KNBR; k++) {
+            if (topD[k] > maxVal) {
+              maxVal = topD[k];
+              maxSlot = k;
+            }
+          }
+        }
+      }
+      const base = i * KNBR;
+      for (let k = 0; k < KNBR; k++) {
+        this.nbrIdx[base + k] = topI[k];
+      }
     }
   }
 
@@ -127,10 +184,152 @@ export class GlobeEngine {
     }
   }
 
+  getHitSphere(): { cx: number; cy: number; R: number } {
+    return { cx: this.W * 0.5 + this.ox, cy: this.cy, R: Math.max(40, this.R) };
+  }
+
+  setScratching(active: boolean) {
+    this.isScratching = active;
+  }
+
+  getClothEnergy(): number {
+    let sum = 0;
+    for (let i = 0; i < N0; i++) {
+      sum += Math.hypot(this.dx[i], this.dy[i], this.dz[i]);
+    }
+    return Number((sum / N0).toFixed(4));
+  }
+
+  getMaxClothStretch(): number {
+    let mx = 0;
+    for (let i = 0; i < N0; i++) {
+      const m = Math.hypot(this.dx[i], this.dy[i], this.dz[i]);
+      if (m > mx) mx = m;
+    }
+    return Number(mx.toFixed(4));
+  }
+
+  /**
+   * Apply a localized fabric scratch / stretch impulse across nearby dots.
+   * Coupled cloth neighbor springs pull adjacent dots in soft fabric folds and
+   * ripple smoothly back to rest on the Fibonacci sphere.
+   */
+  scratchAt(
+    canvasX: number,
+    canvasY: number,
+    moveDxPx: number,
+    moveDyPx: number,
+    strong: boolean
+  ) {
+    const R = Math.max(40, this.R);
+    const cx0 = this.W * 0.5 + this.ox;
+    const cy = this.cy;
+
+    const pxNorm = (canvasX - cx0) / R;
+    const pyNorm = (canvasY - cy) / R;
+    const radialDist = Math.hypot(pxNorm, pyNorm);
+    if (radialDist > (strong ? 1.42 : 1.08)) return;
+
+    const mdx = clamp(moveDxPx / R, -0.45, 0.45);
+    const mdy = clamp(moveDyPx / R, -0.45, 0.45);
+    const speedNorm = Math.hypot(mdx, mdy);
+
+    const brushRadius = strong ? 0.68 : 0.44;
+    const directDispGain = strong ? 1.0 : 0.28;
+    const velGain = strong ? 15.0 : 9.0;
+
+    const ca = Math.cos(-this.ay);
+    const sa = Math.sin(-this.ay);
+    const cX = Math.cos(-this.currentAx);
+    const sX = Math.sin(-this.currentAx);
+
+    for (let i = 0; i < N0; i++) {
+      const p = this.pts[i];
+      if (this.flat < 0.5 && p.prz < -0.22) continue;
+
+      const dist = Math.hypot(p.prx - pxNorm, p.pry - pyNorm);
+      if (dist >= brushRadius) continue;
+
+      const u = 1 - dist / brushRadius;
+      const w = u * u * (3 - 2 * u);
+
+      const furrowZ =
+        dist < brushRadius * 0.34
+          ? -0.11 * (0.45 + speedNorm * 6)
+          : 0.075 * Math.sin(u * Math.PI);
+
+      // Rotate world-space drag impulse back into the sphere's local rotating coordinates
+      const ty1 = mdy * cX - furrowZ * sX;
+      const tz1 = mdy * sX + furrowZ * cX;
+      const lx = mdx * ca + tz1 * sa;
+      const ly = ty1;
+      const lz = -mdx * sa + tz1 * ca;
+
+      if (strong) {
+        this.dx[i] = clamp(this.dx[i] + lx * directDispGain * w, -0.58, 0.58);
+        this.dy[i] = clamp(this.dy[i] + ly * directDispGain * w, -0.58, 0.58);
+        this.dz[i] = clamp(this.dz[i] + lz * directDispGain * w, -0.58, 0.58);
+      }
+
+      this.vx[i] = clamp(this.vx[i] + lx * velGain * w, -4.5, 4.5);
+      this.vy[i] = clamp(this.vy[i] + ly * velGain * w, -4.5, 4.5);
+      this.vz[i] = clamp(this.vz[i] + lz * velGain * w, -4.5, 4.5);
+      this.heat[i] = Math.min(1, this.heat[i] + w * (strong ? 0.9 : 0.45));
+    }
+  }
+
+  private stepClothPhysics(dt: number) {
+    const subSteps = 2;
+    const h = dt / subSteps;
+    const kAnchor = this.isScratching ? 6.0 : 24.0;
+    const kNbr = 3.8; // per-neighbor coupling (x6 neighbors ≈ 22.8 smooth elastic drape)
+    const damp = Math.exp(-(this.isScratching ? 4.5 : 5.0) * h);
+    const heatDecay = Math.exp(-dt * 2.1);
+
+    const { dx, dy, dz, vx, vy, vz, heat, nbrIdx } = this;
+
+    for (let s = 0; s < subSteps; s++) {
+      for (let i = 0; i < N0; i++) {
+        const x = dx[i];
+        const y = dy[i];
+        const z = dz[i];
+
+        let sumX = 0;
+        let sumY = 0;
+        let sumZ = 0;
+        const base = i * KNBR;
+        for (let k = 0; k < KNBR; k++) {
+          const nb = nbrIdx[base + k];
+          sumX += dx[nb];
+          sumY += dy[nb];
+          sumZ += dz[nb];
+        }
+
+        const fx = -kAnchor * x + kNbr * (sumX - KNBR * x);
+        const fy = -kAnchor * y + kNbr * (sumY - KNBR * y);
+        const fz = -kAnchor * z + kNbr * (sumZ - KNBR * z);
+
+        vx[i] = (vx[i] + fx * h) * damp;
+        vy[i] = (vy[i] + fy * h) * damp;
+        vz[i] = (vz[i] + fz * h) * damp;
+      }
+
+      for (let i = 0; i < N0; i++) {
+        dx[i] = clamp(dx[i] + vx[i] * h, -0.62, 0.62);
+        dy[i] = clamp(dy[i] + vy[i] * h, -0.62, 0.62);
+        dz[i] = clamp(dz[i] + vz[i] * h, -0.62, 0.62);
+      }
+    }
+
+    for (let i = 0; i < N0; i++) {
+      heat[i] *= heatDecay;
+    }
+  }
+
   frame(now: number) {
     const { g, W, H, pts, bars } = this;
     if (!W || !H) return;
-    const dt = Math.min(0.05, (now - (this.last || now)) / 1000);
+    const dt = Math.min(0.05, Math.max(0.001, (now - (this.last || now)) / 1000));
     this.last = now;
     this.T += dt;
     const T = this.T;
@@ -195,7 +394,7 @@ export class GlobeEngine {
     const off = this.bass * 0.3 + this.mid * 0.2;
     const aud = this.aud;
 
-    const gain = 1 / Math.max(0.35, this.peak); // graph bars: low freq in the centre
+    const gain = 1 / Math.max(0.35, this.peak);
     for (let b = 0; b < NB; b++) {
       const d = Math.abs(b - HB) / HB;
       const l = live
@@ -211,7 +410,7 @@ export class GlobeEngine {
 
     const targetSpd = this.reducedMotion ? ts * 0.3 : ts;
     this.spd += (targetSpd - this.spd) * (1 - Math.exp(-dt * (targetSpd > this.spd ? 4 : 1.1)));
-    this.ay += this.spd * dt; // fast spin-up, slow ease-down
+    this.ay += this.spd * dt;
     this.amp += (ta - this.amp) * k;
     this.accent = this.accent.map((v, i) => v + (this.accentTarget[i] - v) * k);
     const rc = this.accent.map(Math.round);
@@ -226,11 +425,14 @@ export class GlobeEngine {
     const R = this.R;
     const cy = this.cy;
     const cx0 = W / 2 + this.ox;
-    const ax = 0.28 + this.mouse.y * 0.3;
+    this.currentAx = 0.28 + this.mouse.y * 0.3;
+
+    this.stepClothPhysics(dt);
+
     const ca = Math.cos(this.ay);
     const sa = Math.sin(this.ay);
-    const cX = Math.cos(ax);
-    const sX = Math.sin(ax);
+    const cX = Math.cos(this.currentAx);
+    const sX = Math.sin(this.currentAx);
     const sf = Math.max(0.55, Math.min(1.15, R / 200));
     const iv = Math.min(1, T / 2.4);
 
@@ -245,59 +447,75 @@ export class GlobeEngine {
     const cols = [`rgb(${dc})`, `rgb(${mix(dc, VI, 0.35)})`, `rgb(${mix(dc, VI, 0.7)})`];
     let lk = -1;
 
-    for (const p of pts) {
+    for (let idx = 0; idx < pts.length; idx++) {
+      const p = pts[idx];
       const exA = p.ex ? this.flat : 1;
       if (exA < 0.02) continue;
       const e = Math.min(1, Math.max(0, (T - p.dl * 0.25) / 0.55));
       const q = 1 - Math.pow(1 - e, 3);
-      const f = (1 - q) * 0.18; // gentle settle instead of jarring scatter on Home revisit
+      const f = (1 - q) * 0.18;
       const d =
         (1 +
           this.amp * Math.sin(p.y * 4 + T * 2.1) * Math.sin(p.a * 3 - T * 1.7) +
           off * 0.55 * Math.sin(p.s + T * 3)) *
         (0.85 + 0.15 * q);
-      const x0 = p.x * d + p.sx * f;
-      const y0 = p.y * d + p.sy * f;
-      const z0 = p.z * d + p.sz * f;
+
+      // Include local cloth elastic displacement (zero lag when scratched)
+      const oxL = p.ex ? 0 : this.dx[idx];
+      const oyL = p.ex ? 0 : this.dy[idx];
+      const ozL = p.ex ? 0 : this.dz[idx];
+
+      const x0 = p.x * d + p.sx * f + oxL;
+      const y0 = p.y * d + p.sy * f + oyL;
+      const z0 = p.z * d + p.sz * f + ozL;
       const z1 = -x0 * sa + z0 * ca;
       let tx = x0 * ca + z0 * sa;
       let ty = y0 * cX - z1 * sX;
       let tz = y0 * sX + z1 * cX;
       let tk = p.k;
+
       if (this.mode === 1) {
-        // voice graph target
-        tx = ((p.bi - HB) / HB) * 1.35 + Math.sin(T * 3 + p.s) * 0.008;
-        ty = p.gs * p.bt * bars[p.bi] * 0.95 + Math.sin(T * 4 + p.s) * 0.01;
-        tz = 0.5 + p.dl * 0.35;
+        tx = ((p.bi - HB) / HB) * 1.35 + Math.sin(T * 3 + p.s) * 0.008 + oxL * 0.75;
+        ty = p.gs * p.bt * bars[p.bi] * 0.95 + Math.sin(T * 4 + p.s) * 0.01 + oyL * 0.75;
+        tz = 0.5 + p.dl * 0.35 + ozL * 0.75;
         const ya = Math.abs(ty);
         tk = ya > 0.55 ? 2 : ya > 0.25 ? 1 : 0;
       }
+
       if (!p.init) {
         p.cx = tx;
         p.cy = ty;
         p.cz = tz;
         p.init = true;
       } else {
-        const r = this.mode === 0 ? 1 - Math.exp(-dt * 12) : 1 - Math.exp(-dt * (4 + p.dl * 6));
+        // Fast tracking on sphere so cloth scratches respond immediately under cursor
+        const r =
+          this.mode === 0 ? 1 - Math.exp(-dt * 26) : 1 - Math.exp(-dt * (4 + p.dl * 6));
         p.cx += (tx - p.cx) * r;
         p.cy += (ty - p.cy) * r;
         p.cz += (tz - p.cz) * r;
-      } // glide cleanly without sudden snap-glitches
+      }
+
       const pf = 1 / (1 - Math.min(p.cz, 2) * 0.3 * (1 - 0.9 * this.flat));
+      p.prx = p.cx * pf;
+      p.pry = p.cy * pf;
+      p.prz = p.cz;
+
       const dep = Math.max(0, Math.min(1, (p.cz + 1) / 2));
+      const clothGlow = p.ex ? 0 : Math.min(1, Math.hypot(oxL, oyL, ozL) * 2.5 + this.heat[idx] * 0.4);
       g.globalAlpha =
         Math.min(
           1,
           (0.3 + 0.7 * dep * dep) *
             (0.7 + 0.3 * Math.sin(T * 2.4 + p.s)) *
             (0.2 + 0.8 * q) *
-            (1 + aud * 0.5)
+            (1 + aud * 0.5 + clothGlow * 0.35)
         ) * exA;
       if (tk !== lk) {
         g.fillStyle = cols[tk];
         lk = tk;
       }
-      const s = (0.85 + dep * 1.6) * sf * pf * (1 + aud * 0.9);
+      const s = (0.85 + dep * 1.6) * sf * pf * (1 + aud * 0.9 + clothGlow * 0.28);
       const radius = Math.max(0.65, s * 0.56);
       g.beginPath();
       g.arc(cx0 + p.cx * R * pf, cy + p.cy * R * pf, radius, 0, Math.PI * 2);
@@ -350,7 +568,11 @@ export default function AIGlobe({
 
   useEffect(() => {
     pausedRef.current = paused;
-    if (!paused && !document.hidden) {
+    if (paused) {
+      eng.current?.setScratching(false);
+      const stage = cvRef.current?.parentElement?.parentElement;
+      if (stage) stage.style.cursor = "";
+    } else if (!document.hidden) {
       startLoopRef.current?.();
     }
   }, [paused]);
@@ -401,13 +623,119 @@ export default function AIGlobe({
     });
     ro.observe(targetElem);
 
-    const onMouseMove = (ev: MouseEvent) => {
+    // Interactive Cloth Scratch & Swipe Physics (never blocks foreground inputs/cards)
+    let isDragging = false;
+    let prevPtrX = 0;
+    let prevPtrY = 0;
+    const stageElem = targetElem.parentElement;
+
+    const isInteractiveElement = (target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      return Boolean(
+        target.closest(
+          'button, input, textarea, select, a, [role="button"], aside, header, .glass-surface, [data-no-globe-drag]'
+        )
+      );
+    };
+
+    const setStageCursor = (cursor: string) => {
+      if (stageElem) {
+        stageElem.style.cursor = cursor;
+      }
+    };
+
+    const onPointerDown = (ev: PointerEvent) => {
+      if (pausedRef.current || ev.button !== 0 || isInteractiveElement(ev.target)) return;
+      const rect = cv.getBoundingClientRect();
+      if (
+        ev.clientX < rect.left ||
+        ev.clientX > rect.right ||
+        ev.clientY < rect.top ||
+        ev.clientY > rect.bottom
+      ) {
+        return;
+      }
+      const x = ev.clientX - rect.left;
+      const y = ev.clientY - rect.top;
+      const { cx, cy, R } = e.getHitSphere();
+      if (Math.hypot(x - cx, y - cy) <= R * 1.25) {
+        ev.preventDefault();
+        isDragging = true;
+        prevPtrX = x;
+        prevPtrY = y;
+        e.setScratching(true);
+        e.scratchAt(x, y, 0, 4, true);
+        setStageCursor("grabbing");
+      }
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
       const w = window.innerWidth;
       const h = window.innerHeight;
       e.mouse.x = Math.max(-0.5, Math.min(0.5, (ev.clientX - w / 2) / w));
       e.mouse.y = Math.max(-0.5, Math.min(0.5, (ev.clientY - h / 2) / h));
+
+      if (pausedRef.current) return;
+      const rect = cv.getBoundingClientRect();
+      const x = ev.clientX - rect.left;
+      const y = ev.clientY - rect.top;
+
+      if (isDragging) {
+        const dx = x - prevPtrX;
+        const dy = y - prevPtrY;
+        prevPtrX = x;
+        prevPtrY = y;
+        e.scratchAt(x, y, dx, dy, true);
+        return;
+      }
+
+      if (isInteractiveElement(ev.target)) {
+        setStageCursor("");
+        return;
+      }
+
+      const { cx, cy, R } = e.getHitSphere();
+      const dist = Math.hypot(x - cx, y - cy);
+
+      if ((ev.buttons & 1) === 1 && dist <= R * 1.25) {
+        isDragging = true;
+        e.setScratching(true);
+        setStageCursor("grabbing");
+        const dx = prevPtrX ? x - prevPtrX : 0;
+        const dy = prevPtrY ? y - prevPtrY : 0;
+        prevPtrX = x;
+        prevPtrY = y;
+        e.scratchAt(x, y, dx, dy, true);
+        return;
+      }
+
+      if (dist <= R * 1.04) {
+        setStageCursor("grab");
+        const dx = prevPtrX ? x - prevPtrX : 0;
+        const dy = prevPtrY ? y - prevPtrY : 0;
+        if (Math.hypot(dx, dy) >= 2.5) {
+          e.scratchAt(x, y, dx, dy, false);
+        }
+      } else {
+        setStageCursor("");
+      }
+      prevPtrX = x;
+      prevPtrY = y;
     };
-    window.addEventListener("mousemove", onMouseMove);
+
+    const endDrag = () => {
+      if (isDragging) {
+        isDragging = false;
+        e.setScratching(false);
+        setStageCursor("");
+      }
+    };
+
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+    window.addEventListener("blur", endDrag);
 
     const buf = new Uint8Array(128);
     let id = 0;
@@ -467,8 +795,8 @@ export default function AIGlobe({
     document.addEventListener("visibilitychange", onVisibilityChange);
     ensureLoopRunning();
 
-    // Dev-only window hook per specification:
-    // window.__globe = { setState(s), setSpectrum(u8|null), getInfo() }
+    // Dev-only window hook:
+    // window.__globe = { setState(s), setSpectrum(u8|null), scratch(x, y, dx, dy), getInfo(), toggle() }
     (window as any).__globe = {
       setState: (s: string) => {
         console.debug("[__globe] setState:", s);
@@ -481,6 +809,9 @@ export default function AIGlobe({
         console.debug("[__globe] setSpectrum:", u8);
         manualSpectrumRef.current = u8;
         e.spectrum = u8 ?? null;
+      },
+      scratch: (x: number, y: number, dx = 28, dy = 14) => {
+        e.scratchAt(x, y, dx, dy, true);
       },
       getInfo: () => {
         return {
@@ -496,6 +827,8 @@ export default function AIGlobe({
           peak: Number(e.peak.toFixed(3)),
           fps: fpsRef.current,
           spd: Number(e.spd.toFixed(3)),
+          clothEnergy: e.getClothEnergy(),
+          maxClothStretch: e.getMaxClothStretch(),
         };
       },
       toggle: () => {
@@ -515,7 +848,12 @@ export default function AIGlobe({
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (id) cancelAnimationFrame(id);
       ro.disconnect();
-      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", endDrag);
+      window.removeEventListener("pointercancel", endDrag);
+      window.removeEventListener("blur", endDrag);
+      setStageCursor("");
       delete (window as any).__globe;
     };
   }, []);

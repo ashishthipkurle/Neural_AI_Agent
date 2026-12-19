@@ -151,6 +151,7 @@ const agentAPI = {
         ipcRenderer.send('overlay:setCardRect', rect),
     setOverlayCardSize: (metrics: { width: number; height: number; edge: 'top' | 'bottom' }): void =>
         ipcRenderer.send('overlay:setCardSize', metrics),
+    setOverlayCardOpen: (open?: boolean): void => ipcRenderer.send('overlay:setCardOpen', open),
     setOverlayMotion: (motion: 'reduced' | 'normal' | boolean): void => ipcRenderer.send('overlay:setMotion', motion)
 }
 

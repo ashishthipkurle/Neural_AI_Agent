@@ -30,6 +30,7 @@ from agent.core.language_utils import (
     is_wake_only_phrase,
     retry_prompt_for_lang,
 )
+import re
 
 logger = logging.getLogger("VoiceSession")
 
@@ -122,6 +123,27 @@ class VoiceSession:
         self._speech_queue = None
         self._speech_queue_loop = None
         self._speech_worker_task = None
+        self._awaiting_turn_complete = False
+        self._awaiting_turn_since = 0.0
+        self._restore_mute_when_live_ends = False
+        self._live_voice_paused = False
+        self._continuous_listen = False
+
+    def _is_live_session_active(self) -> bool:
+        """True while Screen Share, Live Camera, Demo Recorder, or Continuous Listen is active in Indra/Vayu."""
+        if getattr(self, "_continuous_listen", False):
+            return True
+        try:
+            from agent.computer_use.manager import get_computer_use_coordinator
+
+            coord = get_computer_use_coordinator()
+            sess = str(getattr(coord, "_session_state", "stopped") or "stopped").lower()
+            cam = bool(getattr(coord, "_live_camera_active", False))
+            rec = getattr(coord, "recorder", None)
+            rec_on = bool(rec is not None and getattr(rec, "is_recording", False))
+            return bool(sess not in ("stopped", "emergency_stopped") or cam or rec_on)
+        except Exception:
+            return False
 
     def set_language(self, language: str):
         """Update voice recognition/reply language preference ('auto', 'en', 'hi', 'mr', etc.)."""
@@ -160,18 +182,31 @@ class VoiceSession:
         self._turn_cancelled = False
         self._speech_cancel = False
         self._in_followup_mode = False
+        self._awaiting_turn_complete = False
+        self._live_voice_paused = False
         self._missed_retries = 0
         self._pending_wake_command = (command_text or "").strip()
         was_muted = bool(self.is_muted)
+        live_now = self._is_live_session_active()
         if was_muted:
             self.set_muted(False)
-            # Keep background wake-word disabled once this single manual wake turn ends
-            self._restore_mute_after_manual_wake = True
+            if live_now:
+                # Keep mic unmuted throughout Share Screen / Live Cam until stopped
+                self._restore_mute_when_live_ends = True
+                self._restore_mute_after_manual_wake = False
+            else:
+                # Keep background wake-word disabled once this single manual wake turn ends
+                self._restore_mute_after_manual_wake = True
         self._wake_interrupt = True
         if self.state in ("THINKING", "ACTING", "SPEAKING") and not self._pending_wake_command:
             self.cancel_current_action()
             self._turn_cancelled = False
-            self._restore_mute_after_manual_wake = was_muted
+            self._live_voice_paused = False
+            if live_now and was_muted:
+                self._restore_mute_when_live_ends = True
+                self._restore_mute_after_manual_wake = False
+            else:
+                self._restore_mute_after_manual_wake = was_muted
             self._wake_interrupt = True
         logger.info("Manual wake triggered.")
 
@@ -180,6 +215,9 @@ class VoiceSession:
         self.is_muted = bool(muted)
         self._restore_mute_after_manual_wake = False
         if self.is_muted:
+            self._restore_mute_when_live_ends = False
+            self._awaiting_turn_complete = False
+            self._live_voice_paused = True
             self.last_interaction_time = 0
             self.follow_up_window = 0.0
             self._in_followup_mode = False
@@ -193,9 +231,9 @@ class VoiceSession:
                 self.audio.stop()
             except Exception:
                 pass
-            if self.state in ("LISTENING", "SPEAKING"):
+            if self.state in ("LISTENING", "SPEAKING", "THINKING", "ACTING"):
                 self.stop_speaking()
-                if self.state in ("LISTENING", "SPEAKING"):
+                if self.state in ("LISTENING", "SPEAKING", "THINKING", "ACTING"):
                     self.set_state("IDLE")
             logger.info("VoiceSession MUTED — wake words & STT disabled")
         else:
@@ -250,6 +288,8 @@ class VoiceSession:
         self._turn_cancelled = True
         self._keep_acting = False
         self._in_followup_mode = False
+        self._awaiting_turn_complete = False
+        self._live_voice_paused = True
         self._pending_wake_command = ""
         self._pending_loop_prompt = ""
         self._pending_loop_mode = ""
@@ -270,10 +310,12 @@ class VoiceSession:
         """
         Called after a voice-triggered command finishes executing and speaking.
         - If Indra did not understand the command, ask again in LISTENING instead of shutting down.
-        - If user asked a question/conversational query, ask whether they want anything else in their
-          spoken language and wait cleanly in LISTENING for the next command/question or 'no thanks'.
+        - During Share Screen / Live Camera (or conversational queries & commands),
+          automatically keep listening in follow-up mode so the user can give
+          continuous follow-up commands without repeating the wake word or clicking Mic.
         """
-        if not self.running or self.is_muted or self._turn_cancelled:
+        self._awaiting_turn_complete = False
+        if not self.running or self.is_muted or self._turn_cancelled or self._live_voice_paused:
             self.set_state("IDLE")
             return
 
@@ -284,11 +326,12 @@ class VoiceSession:
         if detected_lang:
             self._last_spoken_lang = detected_lang
 
-        # If execution couldn't parse/understand what was asked, keep overlay active and ask again
+        live_session = self._is_live_session_active() or bool(getattr(self, "_continuous_listen", False))
+        # If execution couldn't parse/understand what was asked, keep overlay active without dropping out
         if is_misunderstood_reply(response):
             self._missed_retries = min(self._missed_retries + 1, self._max_missed_retries)
             retry_msg = retry_prompt_for_lang(self._last_spoken_lang, max(1, self._missed_retries))
-            self._in_followup_mode = False
+            self._in_followup_mode = bool(live_session)
             self._pending_loop_mode = "retry"
             self._pending_loop_prompt = retry_msg
             self.set_state(
@@ -300,36 +343,34 @@ class VoiceSession:
             )
             return
 
-        if is_question_or_conversational(command, response):
+        is_conv = is_question_or_conversational(command, response)
+        done_phrase = is_conversation_done_phrase(command or "")
+        if not done_phrase and (live_session or is_conv or bool((command or "").strip())):
             self._in_followup_mode = True
             self._missed_retries = 0
             clean_reply = " ".join((response or "").replace("*", "").replace("#", "").replace("`", "").split())
             self._followup_reply_preview = clean_reply[:240]
             self._last_reply_preview = self._followup_reply_preview
-            if is_casual_greeting_only(command) or clean_reply.endswith("?"):
+            # Transition smoothly back into listening without nagging "Would you like anything else?"
+            if not is_conv:
                 play_listen_ready_chime()
-                time.sleep(0.06)
-                if self._turn_cancelled or self.is_muted or not self.running:
-                    self.set_state("IDLE")
-                    return
-                self.set_state(
-                    "LISTENING",
-                    transcript="Ask next question or command...",
-                    message=self._followup_reply_preview,
-                    task_id=self._current_turn_id,
-                    step="Indra Listening",
-                )
+                time.sleep(0.08)
             else:
-                followup_q = followup_prompt_for_lang(self._last_spoken_lang)
-                self._pending_loop_mode = "followup"
-                self._pending_loop_prompt = followup_q
-                self.set_state(
-                    "SPEAKING",
-                    transcript=command,
-                    message=followup_q,
-                    task_id=self._current_turn_id,
-                    step="Indra",
-                )
+                time.sleep(0.05)
+            try:
+                self.audio.clear_buffer()
+            except Exception:
+                pass
+            if self._turn_cancelled or self.is_muted or not self.running or self._live_voice_paused:
+                self.set_state("IDLE")
+                return
+            self.set_state(
+                "LISTENING",
+                transcript="Listening for next command..." if not is_conv else "Listening...",
+                message=self._followup_reply_preview,
+                task_id=self._current_turn_id,
+                step="Indra Listening",
+            )
         else:
             self._in_followup_mode = False
             self.set_state("IDLE")
@@ -337,7 +378,10 @@ class VoiceSession:
     def _begin_new_turn(self, cmd_text: str):
         self._turn_cancelled = False
         self._speech_cancel = False
+        self._live_voice_paused = False
         self._keep_acting = True
+        self._awaiting_turn_complete = True
+        self._awaiting_turn_since = time.monotonic()
         self._turn_counter += 1
         self._current_turn_id = f"vt-{int(time.time() * 1000)}-{self._turn_counter}"
         self._active_command = cmd_text
@@ -400,9 +444,36 @@ class VoiceSession:
                     time.sleep(0.1)
                     continue
 
-                if self._restore_mute_after_manual_wake and not self._in_followup_mode:
+                if self._awaiting_turn_complete:
+                    if (time.monotonic() - getattr(self, "_awaiting_turn_since", 0.0)) < 10.0:
+                        time.sleep(0.04)
+                        continue
+                    self._awaiting_turn_complete = False
+
+                live_now = self._is_live_session_active()
+                if getattr(self, "_restore_mute_when_live_ends", False) and not live_now:
+                    self._restore_mute_when_live_ends = False
                     self.set_muted(True)
                     time.sleep(0.1)
+                    continue
+
+                if self._restore_mute_after_manual_wake and not self._in_followup_mode:
+                    if live_now:
+                        self._restore_mute_when_live_ends = True
+                        self._restore_mute_after_manual_wake = False
+                    else:
+                        self.set_muted(True)
+                        time.sleep(0.1)
+                        continue
+
+                if live_now and not self._live_voice_paused and not self._turn_cancelled and self._in_followup_mode:
+                    self.set_state(
+                        "LISTENING",
+                        transcript="Listening for next command...",
+                        message=self._followup_reply_preview,
+                        task_id=self._current_turn_id,
+                        step="Indra Listening",
+                    )
                     continue
 
                 if self.follow_up_window > 0 and (time.time() - self.last_interaction_time < self.follow_up_window):
@@ -459,10 +530,37 @@ class VoiceSession:
                     self.set_state("IDLE")
                     continue
                 in_followup = self._in_followup_mode
-                partial_buf = {"text": ""}
+                partial_buf = {"text": "", "barge_in": False, "barge_msg": ""}
+
+                def _on_partial_transcript(partial_text: str):
+                    partial_buf["text"] = partial_text
+                    if self._turn_cancelled or self.is_muted or not self.running:
+                        return "BARGE_IN"
+                    try:
+                        self.set_state(
+                            "LISTENING",
+                            transcript=f"{partial_text}...",
+                            message="",
+                            task_id=self._current_turn_id,
+                            step="Streaming Voice",
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        from agent.computer_use.manager import get_computer_use_coordinator
+
+                        p_res = get_computer_use_coordinator().ingest_voice_partial(partial_text)
+                        if p_res.get("barge_in"):
+                            partial_buf["barge_in"] = True
+                            intr_info = p_res.get("interrupt_result") or {}
+                            partial_buf["barge_msg"] = str(intr_info.get("message") or "")
+                            return "BARGE_IN"
+                    except Exception:
+                        pass
+                    return True
 
                 def _on_transcribing():
-                    if not self._turn_cancelled and not self.is_muted:
+                    if not self._turn_cancelled and not self.is_muted and not partial_buf["barge_in"]:
                         self.set_state(
                             "THINKING",
                             transcript=partial_buf["text"] or "Processing voice...",
@@ -482,14 +580,34 @@ class VoiceSession:
                             step="Listening...",
                         )
 
-                command = self.stt.listen(
-                    self.audio,
-                    timeout=11 if in_followup else 22,
-                    silence_limit=0.95 if in_followup else 1.05,
-                    should_stop_callback=lambda: self.is_muted or not self.running or self._turn_cancelled,
-                    on_processing_callback=_on_transcribing,
-                    on_continuation_callback=_on_continuing,
-                )
+                command = ""
+                try:
+                    command = self.stt.listen(
+                        self.audio,
+                        timeout=14 if in_followup else 22,
+                        silence_limit=0.95 if in_followup else 1.05,
+                        should_stop_callback=lambda: self.is_muted or not self.running or self._turn_cancelled,
+                        on_processing_callback=_on_transcribing,
+                        on_continuation_callback=_on_continuing,
+                        on_partial_callback=_on_partial_transcript,
+                    )
+                except Exception as listen_exc:
+                    logger.warning(f"Voice listen/transcribe error: {listen_exc}")
+                    command = ""
+
+                if partial_buf["barge_in"]:
+                    self._in_followup_mode = False
+                    self._missed_retries = 0
+                    self.cancel_current_action()
+                    barge_msg = partial_buf["barge_msg"]
+                    if barge_msg and hasattr(self.tts, "speak"):
+                        self.set_state("SPEAKING", transcript=partial_buf["text"], message=barge_msg, step="Indra")
+                        try:
+                            self.tts.speak(barge_msg, preferred_lang=self._last_spoken_lang)
+                        except Exception:
+                            pass
+                    self.set_state("IDLE")
+                    continue
                 if self.is_muted or self._turn_cancelled or not self.running:
                     self.set_state("IDLE")
                     continue
@@ -505,17 +623,77 @@ class VoiceSession:
                     )
                     continue
 
-                if command and is_conversation_done_phrase(command):
-                    if in_followup:
-                        closing = closing_reply_for_lang(self._last_spoken_lang)
-                        self.set_state("SPEAKING", transcript=command, message=closing, task_id=self._current_turn_id, step="Indra")
-                        self.tts.speak(closing, preferred_lang=self._last_spoken_lang)
+                if command and re.match(
+                    r"^(?:(?:please\s+)?(?:enable|start|turn\s+on|activate)?\s*(?:continuous\s+(?:listening|conversation|voice|mode)|listen\s+continuously|keep\s+listening|always\s+listen))\b",
+                    command.strip(),
+                    re.I,
+                ):
+                    self._continuous_listen = True
+                    self._live_voice_paused = False
+                    self._in_followup_mode = True
+                    msg = "Continuous listening enabled, sir. Feel free to talk or give commands anytime."
+                    self.set_state("SPEAKING", transcript=command, message=msg, task_id=self._current_turn_id, step="Indra")
+                    try:
+                        self.tts.speak(msg, preferred_lang=self._last_spoken_lang)
+                    except Exception:
+                        pass
+                    self.set_state("LISTENING", transcript="Listening continuously...", message="", task_id=self._current_turn_id, step="Indra Listening")
+                    continue
+
+                if command and re.match(
+                    r"^(?:(?:please\s+)?(?:disable|stop|turn\s+off|end|pause)\s+(?:continuous\s+(?:listening|conversation|voice|mode)|listening)|stop\s+listening|go\s+to\s+sleep)\b",
+                    command.strip(),
+                    re.I,
+                ):
+                    self._continuous_listen = False
                     self._in_followup_mode = False
+                    self._live_voice_paused = True
+                    closing = closing_reply_for_lang(self._last_spoken_lang)
+                    self.set_state("SPEAKING", transcript=command, message=closing, task_id=self._current_turn_id, step="Indra")
+                    try:
+                        self.tts.speak(closing, preferred_lang=self._last_spoken_lang)
+                    except Exception:
+                        pass
                     self.set_state("IDLE")
                     continue
 
+                if command and is_conversation_done_phrase(command):
+                    if in_followup and not self._is_live_session_active():
+                        closing = closing_reply_for_lang(self._last_spoken_lang)
+                        self.set_state("SPEAKING", transcript=command, message=closing, task_id=self._current_turn_id, step="Indra")
+                        try:
+                            self.tts.speak(closing, preferred_lang=self._last_spoken_lang)
+                        except Exception:
+                            pass
+                    if not getattr(self, "_continuous_listen", False) and not self._is_live_session_active():
+                        self._in_followup_mode = False
+                        self._live_voice_paused = True
+                        self.set_state("IDLE")
+                    else:
+                        self._in_followup_mode = True
+                        self.set_state("LISTENING", transcript="Listening...", message="", task_id=self._current_turn_id, step="Indra Listening")
+                    continue
+
                 if not command or is_unclear_stt_noise(command):
-                    # In quiet follow-up after an answer, silence simply ends cleanly
+                    # During Share Screen / Live Camera / Continuous Listening, never nag
+                    # "Didn't catch that" or drop to IDLE on silence or ambient room noise.
+                    is_live_or_cont = self._is_live_session_active() or bool(getattr(self, "_continuous_listen", False))
+                    if is_live_or_cont and not self._live_voice_paused:
+                        self._missed_retries = 0
+                        self._in_followup_mode = True
+                        try:
+                            self.audio.clear_buffer()
+                        except Exception:
+                            pass
+                        self.set_state(
+                            "LISTENING",
+                            transcript="Listening for next command...",
+                            message=self._followup_reply_preview,
+                            task_id=self._current_turn_id,
+                            step="Indra Listening",
+                        )
+                        continue
+                    # Pure silence in normal follow-up exits quietly instead of nagging
                     if in_followup and not command:
                         self._in_followup_mode = False
                         self.set_state("IDLE")
@@ -530,7 +708,10 @@ class VoiceSession:
                             task_id=self._current_turn_id,
                             step="Didn't Catch That",
                         )
-                        self.tts.speak(retry_msg, preferred_lang=self._last_spoken_lang)
+                        try:
+                            self.tts.speak(retry_msg, preferred_lang=self._last_spoken_lang)
+                        except Exception:
+                            pass
                         time.sleep(0.16)
                         try:
                             self.audio.clear_buffer()
@@ -550,6 +731,8 @@ class VoiceSession:
                                 task_id=self._current_turn_id,
                                 step="Indra Listening",
                             )
+                        else:
+                            self.set_state("IDLE")
                         continue
                     self._in_followup_mode = False
                     play_stop_chime()
@@ -559,6 +742,59 @@ class VoiceSession:
                 # Clear spoken command received
                 self._in_followup_mode = False
                 self._missed_retries = 0
+                try:
+                    from agent.computer_use.voice_collab import VoiceInterruptKind, classify_voice_interrupt
+
+                    intr_kind = classify_voice_interrupt(command)
+                    if intr_kind != VoiceInterruptKind.NONE:
+                        from agent.computer_use.manager import get_computer_use_coordinator
+
+                        cu_res = get_computer_use_coordinator().handle_voice_interrupt(command)
+                        if cu_res.get("handled"):
+                            reply_msg = str(cu_res.get("message") or "")
+                            if intr_kind in (VoiceInterruptKind.STOP, VoiceInterruptKind.CANCEL):
+                                self.cancel_current_action()
+                            elif reply_msg and hasattr(self.tts, "speak"):
+                                self.set_state("SPEAKING", transcript=command, message=reply_msg, step="Indra")
+                                try:
+                                    self.tts.speak(reply_msg, preferred_lang=self._last_spoken_lang)
+                                except Exception:
+                                    pass
+                                self.set_state("IDLE")
+                            else:
+                                self.set_state("IDLE")
+                            continue
+                except Exception:
+                    pass
+                try:
+                    is_live_or_cont = self._is_live_session_active() or bool(getattr(self, "_continuous_listen", False))
+                    if is_live_or_cont:
+                        from agent.computer_use.decider import FastLocalDecider
+
+                        gate = FastLocalDecider().evaluate_utterance(
+                            command,
+                            continuous_ambient=bool(getattr(self, "_continuous_listen", False)),
+                            live_session=self._is_live_session_active(),
+                            expecting_followup=bool(in_followup and not getattr(self, "_continuous_listen", False)),
+                        )
+                        if not gate.addressed_to_agent:
+                            logger.info(f"Ignored ambient speech ({gate.reason}): {command!r}")
+                            self._missed_retries = 0
+                            self._in_followup_mode = True
+                            try:
+                                self.audio.clear_buffer()
+                            except Exception:
+                                pass
+                            self.set_state(
+                                "LISTENING",
+                                transcript="Listening for next command...",
+                                message=self._followup_reply_preview,
+                                task_id=self._current_turn_id,
+                                step="Indra Listening",
+                            )
+                            continue
+                except Exception:
+                    pass
                 self._begin_new_turn(command)
                     
             elif self.state in ["THINKING", "ACTING", "SPEAKING"]:
@@ -590,6 +826,26 @@ class VoiceSession:
                             "LISTENING",
                             transcript="Please say your command..." if pending_mode == "retry" else "Ask next question or command...",
                             message=pending_prompt if pending_mode == "followup" else "",
+                            task_id=self._current_turn_id,
+                            step="Indra Listening",
+                        )
+                    else:
+                        self.set_state("IDLE")
+                    continue
+                # Recover quickly if THINKING was only a pre-turn STT processing state that became stranded
+                if (
+                    self.state == "THINKING"
+                    and not getattr(self, "_awaiting_turn_complete", False)
+                    and hasattr(self, "_state_entered_time")
+                    and (time.time() - self._state_entered_time > 15.0)
+                ):
+                    logger.warning("Pre-turn STT THINKING state stalled >15s; recovering.")
+                    if self._is_live_session_active() and not self._live_voice_paused and not self.is_muted:
+                        self._in_followup_mode = True
+                        self.set_state(
+                            "LISTENING",
+                            transcript="Listening for next command...",
+                            message=self._followup_reply_preview,
                             task_id=self._current_turn_id,
                             step="Indra Listening",
                         )
@@ -711,6 +967,10 @@ class VoiceSession:
             await asyncio.wait_for(self._speech_queue.join(), timeout=timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             pass
+
+    def touch_acting(self):
+        """Refresh the ACTING state watchdog while long multi-step automation makes active progress."""
+        self._state_entered_time = time.time()
 
     def set_busy(self, is_busy: bool):
         self._keep_acting = bool(is_busy)

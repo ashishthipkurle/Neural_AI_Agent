@@ -453,14 +453,23 @@ class NeuralAgent:
                 dispatch_epoch = self.get_cancel_epoch()
                 turn_id = getattr(getattr(self, "_voice_session", None), "_current_turn_id", "")
                 async def _run():
+                    reply_txt = ""
+                    cancelled = False
                     try:
-                        await self.process_input(cmd_text, source="local", cancel_epoch=dispatch_epoch)
+                        res = await self.process_input(cmd_text, source="local", cancel_epoch=dispatch_epoch, modality="voice")
+                        reply_txt = str(res.get("response") or "") if isinstance(res, dict) else str(res or "")
                     except asyncio.CancelledError:
+                        cancelled = True
                         logger.info("Voice command task cancelled.")
                     finally:
                         vs = self._voice_session
-                        if vs and (not turn_id or getattr(vs, "_current_turn_id", "") == turn_id) and vs.state in ["THINKING", "ACTING"]:
-                            vs.set_state("IDLE")
+                        if vs and (not turn_id or getattr(vs, "_current_turn_id", "") == turn_id):
+                            vs._keep_acting = False
+                            if cancelled or getattr(vs, "_turn_cancelled", False) or self.is_cancelled():
+                                if vs.state in ["THINKING", "ACTING"]:
+                                    vs.set_state("IDLE")
+                            elif hasattr(vs, "notify_turn_complete"):
+                                vs.notify_turn_complete(cmd_text, reply_txt)
                 try:
                     target_loop = getattr(self, "loop", None)
                     if target_loop and target_loop.is_running():
@@ -859,6 +868,7 @@ class NeuralAgent:
         provider_override: Optional[str] = None,
         role_override: Optional[str] = None,
         cancel_epoch: Optional[int] = None,
+        modality: str = "text",
     ) -> Any:
         """
         Process user input and coordinate execution.
@@ -980,6 +990,254 @@ class NeuralAgent:
             self.sync_broadcast("status", "system", "Processing...", task_id)
         
         try:
+            # ---------------------------------------------------------
+            # COMPUTER-USE VISUAL, RECORDER & LIVE-CAM BYPASS (Indra + Vayu)
+            # Runs BEFORE fast_command_router so dynamic UI instructions,
+            # voice share-screen / record-demo commands, and live camera queries
+            # are never hijacked by legacy regex rules ("Couldn't parse: ...").
+            # ---------------------------------------------------------
+            _live_cam_attached = False
+            if not str(source).startswith("telegram"):
+                try:
+                    from agent.computer_use.manager import get_computer_use_coordinator
+                    from agent.computer_use.voice_collab import VoiceInterruptKind, classify_voice_interrupt
+                    from agent.core.language_utils import classify_voice_utterance
+
+                    _cu_coord = get_computer_use_coordinator()
+                    if hasattr(_cu_coord, "set_agent_ref"):
+                        _cu_coord.set_agent_ref(self)
+
+                    _clean_cu_cmd = (text or "").strip()
+
+                    # A) Voice / text lifecycle commands for Share Screen & Demo Recording
+                    _cu_lifecycle_reply: Optional[str] = None
+                    if re.match(
+                        r"^(?:(?:please\s+)?(?:start\s+(?:sharing\s+(?:my\s+)?screen|screen\s*shar(?:e|ing))|share\s+(?:my\s+)?screen|enable\s+screen\s*share))\b",
+                        _clean_cu_cmd,
+                        re.IGNORECASE,
+                    ):
+                        await asyncio.to_thread(_cu_coord.start_session, permission_granted=True)
+                        _cu_lifecycle_reply = "Screen sharing is now active, sir. I can see your screen continuously."
+                    elif re.match(
+                        r"^(?:(?:please\s+)?(?:stop\s+(?:sharing\s+(?:my\s+)?screen|screen\s*shar(?:e|ing))|turn\s+off\s+screen\s*share|disable\s+screen\s*share))\b",
+                        _clean_cu_cmd,
+                        re.IGNORECASE,
+                    ):
+                        await asyncio.to_thread(_cu_coord.stop_session)
+                        _cu_lifecycle_reply = "Screen sharing has been stopped, sir."
+                    elif re.match(
+                        r"^(?:(?:please\s+)?(?:start\s+(?:recording|demo\s*recording|recording\s+(?:an?\s+)?automation)|record\s+(?:this|my\s+screen|what\s+i(?:'m|\s+am)\s+doing|an?\s+(?:demo|workflow|automation))|watch\s+and\s+record))\b",
+                        _clean_cu_cmd,
+                        re.IGNORECASE,
+                    ):
+                        await asyncio.to_thread(_cu_coord.start_recorder, objective=_clean_cu_cmd)
+                        _cu_lifecycle_reply = (
+                            "Recording your manual demonstration now, sir. Show me the steps and say "
+                            "'save automation' or 'stop recording' when finished."
+                        )
+                    elif re.match(
+                        r"^(?:(?:please\s+)?(?:stop\s+recording|save\s+(?:this\s+)?(?:demo|automation|workflow)|finish\s+recording))\b",
+                        _clean_cu_cmd,
+                        re.IGNORECASE,
+                    ):
+                        rec_res = await asyncio.to_thread(_cu_coord.stop_recorder, save=True)
+                        saved_wf = rec_res.get("saved_workflow") or {}
+                        if saved_wf.get("saved"):
+                            _cu_lifecycle_reply = (
+                                f"Saved automation '{saved_wf.get('name')}' with "
+                                f"{saved_wf.get('step_count', 0)} steps, sir."
+                            )
+                        else:
+                            _cu_lifecycle_reply = "Demonstration recording stopped, sir (no desktop steps were captured)."
+
+                    if _cu_lifecycle_reply is not None:
+                        if source == "local" and self.sync_broadcast:
+                            self.sync_broadcast("assistant", "assistant", _cu_lifecycle_reply, task_id)
+                        if source == "local" and self._voice_manager and not self.is_cancelled():
+                            await self._voice_manager.speak(_cu_lifecycle_reply, suppress_sync=True)
+                        if source == "local" and self.sync_broadcast:
+                            self.sync_broadcast("status", "system", "Done", task_id)
+                        if self._short_term_memory:
+                            self._short_term_memory.add_message("assistant", _cu_lifecycle_reply)
+                        self._state_machine.to_idle("Desktop control updated")
+                        return _cu_lifecycle_reply
+
+                    # B) Auto-attach fresh Live Camera frame when Gemini-Live-Cam overlay mode is active
+                    _live_cam_b64 = (
+                        _cu_coord.get_live_camera_frame(max_age_sec=8.0)
+                        if hasattr(_cu_coord, "get_live_camera_frame")
+                        else None
+                    )
+                    _is_annotate_req = bool(
+                        re.match(
+                            r"^(?:show\s+me\s+where|where\s+is\s+(?:the\s+)?|highlight\s+(?:the\s+)?|point\s+to\s+(?:the\s+)?)",
+                            _clean_cu_cmd,
+                            re.IGNORECASE,
+                        )
+                    )
+                    _cu_task_status = str(getattr(_cu_coord, "_task_status", "") or "")
+                    _cu_has_pending_choice = _cu_task_status == "awaiting_choice" or bool(
+                        str(getattr(_cu_coord, "_pending_choice_objective", "") or "").strip()
+                    )
+                    _cu_active = _cu_coord._session_state in ("observing", "acting", "paused_user", "awaiting_approval")
+                    _is_cu_interrupt = _cu_active and classify_voice_interrupt(text) != VoiceInterruptKind.NONE
+                    _is_cu_steer = _cu_active and not _cu_has_pending_choice and bool(
+                        re.match(r"^(?:actually|no\s*,|instead|make\s+it|can\s+you\s+do\s+that)\b", _clean_cu_cmd, re.IGNORECASE)
+                    )
+                    _is_cu_followup = bool(
+                        _cu_has_pending_choice
+                        or (
+                            _cu_active
+                            and re.match(
+                                r"^(?:the\s+)?(?:first|second|third|fourth|fifth|other|another|next)\s+(?:one|account|profile|option|item|tab|result|button|link)\b",
+                                _clean_cu_cmd,
+                                re.IGNORECASE,
+                            )
+                        )
+                    )
+                    _explicit_desktop_target = bool(
+                        re.search(
+                            r"\b(?:screen|desktop|monitor|window|taskbar|cursor|mouse|brave|chrome|youtube|notepad|browser|tab)\b",
+                            _clean_cu_cmd,
+                            re.IGNORECASE,
+                        )
+                    )
+                    if (
+                        not image_data
+                        and _live_cam_b64
+                        and not _is_cu_interrupt
+                        and not _is_cu_steer
+                        and not _is_cu_followup
+                        and not _is_annotate_req
+                        and not _cu_coord.planner.is_gui_command(text)
+                        and not _explicit_desktop_target
+                    ):
+                        image_data = _live_cam_b64
+                        _live_cam_attached = True
+
+                    _utt_kind = classify_voice_utterance(_clean_cu_cmd)
+                    _is_conversation = _utt_kind == "conversation"
+                    from agent.computer_use.freefall_brain import parse_open_and_snap, parse_snap_command
+                    from agent.computer_use.models import ControlMode as _CUControlMode
+                    _is_freefall_spatial = bool(
+                        parse_open_and_snap(_clean_cu_cmd) is not None
+                        or parse_snap_command(_clean_cu_cmd) is not None
+                    )
+                    _is_guide_screen_question = bool(
+                        _cu_active
+                        and not _live_cam_attached
+                        and _is_conversation
+                        and (
+                            _cu_coord.input.control_mode == _CUControlMode.OBSERVE
+                            or re.search(
+                                r"\b(?:where\s+(?:do\s+i|can\s+i|is)|how\s+do\s+i|which\s+(?:button|menu|tab|option)|show\s+me|point\s+to|on\s+(?:my\s+|the\s+)?screen|what(?:'s|\s+is)\s+this|read\s+(?:this|that|the)|explain\s+(?:this|that|what(?:'s|\s+is)|the)|summarize\s+(?:this|the)|draw\s+|circle\s+)\b",
+                                _clean_cu_cmd,
+                                re.IGNORECASE,
+                            )
+                        )
+                    )
+                    _cu_wants_turn = (
+                        _is_cu_interrupt
+                        or _is_cu_steer
+                        or _is_cu_followup
+                        or _is_freefall_spatial
+                        or _is_guide_screen_question
+                        or (
+                            not _live_cam_attached
+                            and not _is_conversation
+                            and not self._should_route_to_mission(text)
+                            and not self._parse_call_command(text)
+                            and (
+                                _cu_coord.planner.is_screen_query(text)
+                                or _cu_coord.planner.is_gui_command(text)
+                                or _is_annotate_req
+                                or (_cu_active and _utt_kind == "command")
+                            )
+                        )
+                    )
+                    if _cu_wants_turn:
+                        if source == "local" and self.sync_broadcast:
+                            self.sync_broadcast("status", "system", "Executing real-time computer intelligence...", task_id)
+                        try:
+                            cu_turn = await _cu_coord.handle_collaborative_turn(text, modality=modality, speak_reply=False)
+                            response = cu_turn.get("response") or cu_turn.get("description") or "Screen inspected."
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as cu_exec_err:
+                            logger.warning(f"ComputerUse collaborative turn failed: {cu_exec_err}")
+                            response = "I ran into an issue controlling the desktop for that step, sir. Please try again or tell me which item to select."
+                        if source == "local" and self.sync_broadcast:
+                            self.sync_broadcast("assistant", "assistant", response, task_id)
+                        if source == "local" and self._voice_manager and not self.is_cancelled():
+                            await self._voice_manager.speak(response, suppress_sync=True)
+                        if source == "local" and self.sync_broadcast:
+                            self.sync_broadcast("status", "system", "Done", task_id)
+                        if self._short_term_memory:
+                            self._short_term_memory.add_message("assistant", response)
+                        self._state_machine.to_idle("Desktop visual assistance complete")
+                        return response
+
+                    # C) Screen-Share Conversational Awareness:
+                    # When Share Screen is active and the user is conversing about what's on screen,
+                    # attach either a live screen frame (only if vision model supports images) or UIA+OCR summary.
+                    _screen_ctx_attached = False
+                    if (
+                        not image_data
+                        and not _live_cam_attached
+                        and str(getattr(_cu_coord, "_session_state", "") or "") in ("observing", "paused_user")
+                        and _is_conversation
+                        and re.search(
+                            r"\b(?:screen|this|here|page|window|video|song|code|error|button|file|what\s+am\s+i\s+looking\s+at|look\s+at)\b",
+                            _clean_cu_cmd,
+                            re.IGNORECASE,
+                        )
+                    ):
+                        try:
+                            from agent.core.llm_provider import is_vision_capable_model
+                            from agent.core.llm_settings_store import get_runtime_llm_config
+                            import base64
+                            import cv2
+
+                            cfg = get_runtime_llm_config()
+                            llm_sec = cfg.get("llm", {}) if isinstance(cfg, dict) else {}
+                            vis_m = str(llm_sec.get("vision_model") or "").strip()
+                            vis_p = str(
+                                llm_sec.get("vision_provider_id")
+                                or llm_sec.get("vision_provider")
+                                or llm_sec.get("provider_id")
+                                or llm_sec.get("provider")
+                                or "ollama"
+                            ).strip()
+                            chat_m = str(llm_sec.get("model_name") or "").strip()
+                            chat_p = str(llm_sec.get("provider_id") or llm_sec.get("provider") or "ollama").strip()
+                            can_vlm = bool(
+                                (vis_m and is_vision_capable_model(vis_p, vis_m))
+                                or (chat_m and is_vision_capable_model(chat_p, chat_m))
+                            )
+                            if can_vlm and _cu_coord.capture:
+                                frame_obj = await asyncio.to_thread(_cu_coord.capture.capture_once, False)
+                                if frame_obj is not None and getattr(frame_obj, "image_bgr", None) is not None:
+                                    img = frame_obj.image_bgr
+                                    fh, fw = img.shape[:2]
+                                    if fw > 1280:
+                                        img = cv2.resize(img, (1280, max(1, int(fh * (1280.0 / fw)))), interpolation=cv2.INTER_AREA)
+                                    ok_jpg, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+                                    if ok_jpg:
+                                        image_data = "data:image/jpeg;base64," + base64.b64encode(enc.tobytes()).decode("ascii")
+                                        _live_cam_attached = True
+                            if not image_data:
+                                obs = await asyncio.to_thread(_cu_coord.perceive_now, True, True, False, False)
+                                win_t = (obs.get("active_window") or {}).get("title", "")
+                                ocr_ex = " ".join(str(obs.get("ocr_text") or "").split())[:500]
+                                if win_t or ocr_ex:
+                                    text = f"[Active Screen Context: Window='{win_t}' | Visible='{ocr_ex}']\nUser: {_clean_cu_cmd}"
+                                    _screen_ctx_attached = True
+                        except Exception:
+                            pass
+                except Exception as cu_err:
+                    logger.debug(f"ComputerUse visual bypass skipped: {cu_err}")
+            # ---------------------------------------------------------
+
             # ---------------------------------------------------------
             # FAST PATH: Regex Command Router (Bypass LLM)
             # ---------------------------------------------------------
@@ -1130,20 +1388,56 @@ class NeuralAgent:
             # ---------------------------------------------------------
 
             # ---------------------------------------------------------
+            # LIVE CAMERA VISION BYPASS (Gemini-Live-Cam style visual Q&A)
+            # ---------------------------------------------------------
+            if _live_cam_attached and image_data:
+                logger.info(f"Live camera vision Q&A bypass: {text[:80]}")
+                if source == "local" and self.sync_broadcast:
+                    self.sync_broadcast("status", "system", "Looking through camera...", task_id)
+
+                response = await self._chat_with_llm(
+                    text,
+                    images=[image_data],
+                    role=role_override or "vision",
+                    model_override=model_override,
+                    provider_override=provider_override,
+                )
+                if self.is_cancelled():
+                    raise asyncio.CancelledError()
+                if source == "local" and self.sync_broadcast:
+                    self.sync_broadcast("assistant", "assistant", response, task_id)
+                if source == "local" and self._voice_manager and not self.is_cancelled():
+                    await self._voice_manager.speak(response, suppress_sync=True)
+                if source == "local" and self.sync_broadcast:
+                    self.sync_broadcast("status", "system", "Done", task_id)
+                if self._short_term_memory:
+                    self._short_term_memory.add_message("assistant", response)
+                if self._history_manager:
+                    source_key = source or "local"
+                    conv_id = self.active_conversation_id if source_key == "local" else self._conversation_ids_by_source.get(source_key)
+                    if conv_id:
+                        self._history_manager.add_message(conv_id, "assistant", response)
+                self._state_machine.to_idle("Live camera answer complete")
+                return response
+
+            # ---------------------------------------------------------
             # SIMPLE QUESTION BYPASS: Factual questions skip LangGraph
             # and go directly to LLM chat for instant answers.
             # e.g. "who is the president of india", "what is python",
             #       "hello", "how are you"
             # ---------------------------------------------------------
-            if self._is_simple_question(text):
+            if self._is_simple_question(text) and not image_data:
                 logger.info(f"Simple question bypass: direct LLM chat: {text[:80]}")
                 if source == "local" and self.sync_broadcast:
                     self.sync_broadcast("status", "system", "Answering...", task_id)
 
                 # Quick web search for factual context (keeps answers current)
-                # Skip web search for greetings and casual pleasantries
+                # Skip web search for greetings, casual remarks, and active-screen context queries
                 search_context = ""
-                is_greeting = bool(re.match(r'^(hi+|hello+|hey+|good\s*(morning|afternoon|evening|night)|howdy|greetings|what\'?s\s*up|how\s+are\s+you|who\s+are\s+you|namaste|thanks?|thank\s+you)\b', text.strip(), re.I))
+                is_greeting = bool(
+                    text.startswith("[Active Screen Context:")
+                    or re.match(r'^(hi+|hello+|hey+|good\s*(morning|afternoon|evening|night)|howdy|greetings|what\'?s\s*up|how\s+are\s+you|who\s+are\s+you|namaste|thanks?|thank\s+you)\b', text.strip(), re.I)
+                )
                 if not is_greeting:
                     if self.is_cancelled():
                         raise asyncio.CancelledError()
@@ -2200,6 +2494,17 @@ Do NOT say "according to the search results" - just answer directly."""
         if not user_input:
             return True
 
+        clean_for_q = user_input
+        if user_input.startswith("[Active Screen Context:") and "\nUser:" in user_input:
+            return True
+
+        try:
+            from agent.core.language_utils import is_conversational_only_utterance
+            if is_conversational_only_utterance(clean_for_q):
+                return True
+        except Exception:
+            pass
+
         lower = user_input.strip().lower()
         words = lower.split()
         word_count = len(words)
@@ -2216,6 +2521,7 @@ Do NOT say "according to the search results" - just answer directly."""
             "run", "execute", "start", "launch", "stop", "screenshot",
             "schedule", "automate", "monitor", "scan", "scrape",
             "volume", "brightness", "mute", "unmute", "lock",
+            "select", "choose", "pick", "click", "tap", "scroll", "press", "drag", "hover", "switch",
         ]
         for verb in task_verbs:
             if verb in lower:

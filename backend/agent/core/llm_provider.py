@@ -675,6 +675,7 @@ def resolve_coding_llm(
     model_name: Optional[str] = None,
     tools: Optional[List[Any]] = None,
     temperature: float = 0.1,
+    timeout: Optional[int] = None,
     provider_override: Optional[str] = None,
     api_key_override: Optional[str] = None,
     base_url_override: Optional[str] = None,
@@ -717,12 +718,13 @@ def resolve_coding_llm(
 
         if not api_key:
             raise ValueError("Anthropic API key is required for Claude models (configure it in Settings).")
+        req_timeout = int(timeout) if timeout and int(timeout) > 0 else 300
         kw: Dict[str, Any] = {
             "model": resolved_model,
             "api_key": api_key,
             "temperature": temperature,
             "max_tokens": meta["num_predict"],
-            "timeout": 300,
+            "timeout": req_timeout,
         }
         if base_url and base_url.rstrip("/") != "https://api.anthropic.com":
             kw["base_url"] = base_url.rstrip("/")
@@ -745,12 +747,13 @@ def resolve_coding_llm(
         if driver == "openai_compatible" and not effective_url:
             raise ValueError(f"Base URL is required for custom provider '{conn['display_name']}'.")
 
+        req_timeout = int(timeout) if timeout and int(timeout) > 0 else 300
         kwargs: Dict[str, Any] = {
             "model": resolved_model,
             "api_key": api_key or "not-needed",
             "temperature": temperature,
             "max_tokens": meta["num_predict"],
-            "timeout": 300,
+            "timeout": req_timeout,
             # Avoid `br` Content-Encoding with httpx2/brotli decoder mismatch on Windows Python 3.13
             "default_headers": {"Accept-Encoding": "gzip, deflate"},
         }
@@ -768,13 +771,15 @@ def resolve_coding_llm(
 
         if not api_key:
             raise ValueError("Google Gemini API key is required (configure it in Settings).")
+        # Google Gemini v1beta rejects manually set deadlines below 10s with HTTP 400 INVALID_ARGUMENT
+        gemini_timeout = max(10, int(timeout)) if timeout and int(timeout) > 0 else 45
         gemini_kw: Dict[str, Any] = {
             "model": resolved_model,
             "google_api_key": api_key,
             "temperature": temperature,
             "max_output_tokens": meta["num_predict"],
-            "max_retries": 1,
-            "timeout": 45,
+            "max_retries": 0 if timeout and int(timeout) <= 20 else 1,
+            "timeout": gemini_timeout,
         }
         if init_cache_kw.get("cached_content"):
             gemini_kw["cached_content"] = init_cache_kw["cached_content"]
@@ -791,11 +796,12 @@ def resolve_coding_llm(
         )
     else:
         eff_ollama = (base_url or "http://127.0.0.1:11434").rstrip("/")
+        ollama_timeout = int(timeout) if timeout and int(timeout) > 0 else 300
         ollama_kw: Dict[str, Any] = {
             "model": resolved_model,
             "base_url": eff_ollama,
             "temperature": temperature,
-            "timeout": 300,
+            "timeout": ollama_timeout,
             "num_predict": meta["num_predict"],
             "num_ctx": meta["num_ctx"],
         }
@@ -1026,6 +1032,7 @@ def invoke_llm_chat(
         config,
         model_name=model_name,
         temperature=temperature,
+        timeout=timeout,
         provider_override=conn["provider_id"],
         api_key_override=api_key,
         base_url_override=base_url,
@@ -1074,6 +1081,167 @@ async def ainvoke_llm_chat(
 ) -> Dict[str, Any]:
     """Async wrapper around `invoke_llm_chat`."""
     return await _asyncio.to_thread(invoke_llm_chat, config, **kwargs)
+
+
+def stream_llm_chat(
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    system_prompt: str = "",
+    stable_context: str = "",
+    user_input: str = "",
+    volatile_context: Optional[Any] = None,
+    prompt_bundle: Optional[Any] = None,
+    messages: Optional[List[Dict[str, Any]]] = None,
+    images: Optional[List[str]] = None,
+    role: str = "general",
+    model_override: Optional[str] = None,
+    provider_override: Optional[str] = None,
+    api_key_override: Optional[str] = None,
+    base_url_override: Optional[str] = None,
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+    timeout: int = 60,
+    session_id: Optional[str] = None,
+):
+    """
+    Synchronous token-delta generator across local (Ollama) and cloud providers.
+    Yields string text deltas as they arrive so streaming parsers can execute lines immediately.
+    """
+    conn = resolve_provider_connection(
+        config,
+        model_name=model_override,
+        role=role,
+        provider_override=provider_override,
+        api_key_override=api_key_override,
+        base_url_override=base_url_override,
+    )
+    driver = conn["driver"]
+    model_name = conn["model_name"]
+    base_url = conn["base_url"]
+    api_key = conn["api_key"]
+
+    if prompt_bundle is not None:
+        norm_msgs = prompt_bundle.to_dict_messages()
+    elif messages:
+        norm_msgs = list(messages)
+    else:
+        from agent.core.llm.prompt_builder import PromptBuilder
+
+        norm_msgs = PromptBuilder.build(
+            system=system_prompt,
+            stable_context=stable_context,
+            user_input=user_input,
+            volatile_context=volatile_context,
+        ).to_dict_messages()
+
+    if driver == "ollama":
+        import json as _json
+        import requests
+
+        ollama_url = (base_url or "http://127.0.0.1:11434").rstrip("/")
+        api_msgs = []
+        for idx, m in enumerate(norm_msgs):
+            entry: Dict[str, Any] = {"role": m.get("role", "user"), "content": str(m.get("content", ""))}
+            if images and idx == len(norm_msgs) - 1 and entry["role"] == "user":
+                entry["images"] = [_image_to_base64(im) for im in images if im]
+            api_msgs.append(entry)
+
+        payload: Dict[str, Any] = {
+            "model": model_name,
+            "messages": api_msgs,
+            "stream": True,
+            "options": {
+                "num_ctx": 4096 if not images else 2048,
+                "temperature": temperature,
+                "num_predict": max_tokens,
+            },
+        }
+        with requests.post(f"{ollama_url}/api/chat", json=payload, stream=True, timeout=timeout) as resp:
+            if resp.status_code != 200:
+                raise RuntimeError(f"Ollama returned HTTP {resp.status_code}: {resp.text[:300]}")
+            for raw_line in resp.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                try:
+                    chunk = _json.loads(raw_line)
+                except Exception:
+                    continue
+                delta = str((chunk.get("message") or {}).get("content") or "")
+                if delta:
+                    yield delta
+                if chunk.get("done"):
+                    break
+        return
+
+    try:
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+        raw_llm, _, _ = resolve_coding_llm(
+            config,
+            model_name=model_name,
+            temperature=temperature,
+            timeout=timeout,
+            provider_override=conn["provider_id"],
+            api_key_override=api_key,
+            base_url_override=base_url,
+            session_id=session_id,
+        )
+        lc_msgs: List[Any] = []
+        for idx, m in enumerate(norm_msgs):
+            r = str(m.get("role") or "user").lower()
+            c = str(m.get("content") or "")
+            if r == "system":
+                lc_msgs.append(SystemMessage(content=c))
+            elif r == "assistant":
+                lc_msgs.append(AIMessage(content=c))
+            else:
+                if images and idx == len(norm_msgs) - 1:
+                    blocks: List[Dict[str, Any]] = [{"type": "text", "text": c}]
+                    for im in images:
+                        if im:
+                            blocks.append({"type": "image_url", "image_url": {"url": _image_to_data_url(im)}})
+                    lc_msgs.append(HumanMessage(content=blocks))
+                else:
+                    lc_msgs.append(HumanMessage(content=c))
+
+        if hasattr(raw_llm, "stream"):
+            for part in raw_llm.stream(lc_msgs):
+                content = getattr(part, "content", part)
+                if isinstance(content, list):
+                    content = "".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+                if content:
+                    yield str(content)
+            return
+    except Exception as exc:
+        err_low = str(exc).lower()
+        if any(
+            tok in err_low
+            for tok in (
+                "400", "bad request", "invalid_argument", "invalid argument",
+                "404", "not_found", "not found", "401", "403", "api key", "permission_denied",
+                "timed out", "timeout", "503", "504", "unavailable", "deadline_exceeded", "overloaded", "429",
+            )
+        ):
+            raise
+        logger.debug(f"Streaming fallback to non-streaming invoke ({exc})")
+
+    res = invoke_llm_chat(
+        config,
+        messages=norm_msgs,
+        images=images,
+        role=role,
+        model_override=model_override,
+        provider_override=provider_override,
+        api_key_override=api_key_override,
+        base_url_override=base_url_override,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=timeout,
+        session_id=session_id,
+    )
+    txt = str((res or {}).get("text") or "")
+    if txt:
+        yield txt
 
 
 async def ainvoke_ollama_fim(

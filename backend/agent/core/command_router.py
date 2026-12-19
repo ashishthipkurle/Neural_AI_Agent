@@ -41,7 +41,11 @@ def extract_youtube_query(user_text: str) -> str:
         u,
     )
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
-    return cleaned or "songs"
+    if cleaned:
+        return cleaned
+    if re.search(r'\b(?:song|songs|music|track|tracks)\b', u):
+        return "songs"
+    return ""
 
 
 def resolve_youtube_video_details(query: str) -> Tuple[str, str, str]:
@@ -604,14 +608,311 @@ class CommandRouter:
         except Exception:
             return False
 
+    @staticmethod
+    def _extract_browser_search_clause(command: str) -> Optional[Tuple[str, Optional[str]]]:
+        """
+        Parse explicit browser-targeted search clauses such as 'search cars in chrome'
+        or 'search for python docs on brave' -> (clean_query, browser_name_or_none).
+        """
+        cmd = re.sub(r"\s+", " ", (command or "").strip().lower())
+        m = re.match(
+            r"^(?:search|google|find)\s+(?:for\s+)?(.+?)\s+(?:in|on|using)\s+"
+            r"(google\s+chrome|chrome|brave(?:\s+browser)?|microsoft\s+edge|edge|firefox|the\s+browser|browser)$",
+            cmd,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        query = m.group(1).strip().strip('"').strip("'")
+        raw_br = re.sub(r"\s+browser$", "", m.group(2).strip().lower()).strip()
+        if raw_br in ("the browser", "browser"):
+            raw_br = "browser"
+        elif raw_br == "google chrome":
+            raw_br = "chrome"
+        elif raw_br == "microsoft edge":
+            raw_br = "edge"
+        return (query, raw_br) if query else None
+
+    @staticmethod
+    def _parse_window_snap_command(command: str) -> Optional[Tuple[str, Optional[str]]]:
+        """
+        Parse natural window docking/tiling instructions such as:
+        - 'minimize the browser to the left corner' -> ('left', 'browser')
+        - 'minimize that to the right corner' -> ('right', 'that')
+        - 'snap chrome to top right corner' -> ('top_right', 'chrome')
+        - 'dock it right' -> ('right', 'it')
+        """
+        cmd = re.sub(r"\s+", " ", (command or "").strip().lower())
+        if not cmd:
+            return None
+
+        pos_pattern = (
+            r"(?P<pos>(?:top|upper)\s*[- ]?\s*(?:left|right)"
+            r"|(?:bottom|lower)\s*[- ]?\s*(?:left|right)"
+            r"|(?:left|right|top|bottom|upper|lower)"
+            r"|center)"
+            r"(?:\s+(?:corner|side|half|edge|quarter|area|screen))?"
+        )
+        m = re.match(
+            rf"^(?:minimize|minimise|snap|move|dock|tile|put|place|shift|send|align|resize|pin)\s+"
+            rf"(?:(?P<target>.+?)\s+)?(?:to|in|into|on|at)\s+(?:the\s+)?{pos_pattern}$",
+            cmd,
+            re.IGNORECASE,
+        )
+        if not m:
+            m = re.match(
+                rf"^(?:snap|dock|tile)\s+(?:(?:the|this)\s+)?(?P<target>window|browser|chrome|google\s+chrome|brave|edge|microsoft\s+edge|firefox|it|that)?\s*(?:to\s+(?:the\s+)?)?{pos_pattern}$",
+                cmd,
+                re.IGNORECASE,
+            )
+        if not m:
+            return None
+
+        raw_pos = re.sub(r"[- ]+", " ", m.group("pos").lower()).strip()
+        raw_pos = raw_pos.replace("upper ", "top ").replace("lower ", "bottom ")
+        pos_map = {
+            "top left": "top_left",
+            "top right": "top_right",
+            "bottom left": "bottom_left",
+            "bottom right": "bottom_right",
+            "left": "left",
+            "right": "right",
+            "top": "top",
+            "bottom": "bottom",
+            "center": "center",
+        }
+        norm_pos = pos_map.get(raw_pos)
+        if not norm_pos:
+            return None
+
+        raw_tgt = (m.group("target") or "").strip().lower()
+        raw_tgt = re.sub(r"^(?:the|this|that|my|active|current)\s+", "", raw_tgt).strip()
+        if raw_tgt in ("", "window"):
+            tgt = None
+        elif raw_tgt in ("google chrome",):
+            tgt = "chrome"
+        elif raw_tgt in ("microsoft edge",):
+            tgt = "edge"
+        else:
+            tgt = raw_tgt
+        return norm_pos, tgt
+
+    @staticmethod
+    def _snap_window_sync(
+        position: str,
+        target_hint: Optional[str] = None,
+        exclude_hwnds: Optional[set] = None,
+    ) -> Tuple[bool, Optional[int], str]:
+        """Deterministically snap/tile a visible Windows window into work-area halves or corners."""
+        if os.name != "nt":
+            return False, None, "Windows only"
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            work_rect = wintypes.RECT()
+            if not user32.SystemParametersInfoW(48, 0, ctypes.byref(work_rect), 0):  # SPI_GETWORKAREA
+                return False, None, "Failed to query work area"
+            wx, wy = work_rect.left, work_rect.top
+            ww = max(800, work_rect.right - work_rect.left)
+            wh = max(600, work_rect.bottom - work_rect.top)
+
+            half_w = ww // 2
+            half_h = wh // 2
+            geom_map = {
+                "left": (wx, wy, half_w, wh),
+                "right": (wx + half_w, wy, ww - half_w, wh),
+                "top": (wx, wy, ww, half_h),
+                "bottom": (wx, wy + half_h, ww, wh - half_h),
+                "top_left": (wx, wy, half_w, half_h),
+                "top_right": (wx + half_w, wy, ww - half_w, half_h),
+                "bottom_left": (wx, wy + half_h, half_w, wh - half_h),
+                "bottom_right": (wx + half_w, wy + half_h, ww - half_w, wh - half_h),
+                "center": (wx + ww // 8, wy + wh // 10, (ww * 3) // 4, (wh * 4) // 5),
+            }
+            tx, ty, tw, th = geom_map.get(position, (wx, wy, half_w, wh))
+
+            skip_titles = ("sutra", "program manager", "windows input experience", "taskbar")
+            skip_exes = ("electron.exe", "antigravity.exe")
+            browser_exes = ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe")
+            exe_alias = {
+                "chrome": "chrome.exe",
+                "google chrome": "chrome.exe",
+                "brave": "brave.exe",
+                "edge": "msedge.exe",
+                "microsoft edge": "msedge.exe",
+                "firefox": "firefox.exe",
+                "notepad": "notepad.exe",
+                "calculator": "calculatorapp.exe",
+                "calc": "calculatorapp.exe",
+                "explorer": "explorer.exe",
+                "terminal": "windowsterminal.exe",
+                "vscode": "code.exe",
+                "code": "code.exe",
+            }
+
+            hint = (target_hint or "").strip().lower()
+            wanted_exe = exe_alias.get(hint, "")
+            want_any_browser = hint in ("browser", "the browser", "this browser")
+            excluded = set(exclude_hwnds or set())
+
+            def _meta(hwnd):
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                pname = ""
+                if pid.value:
+                    hp = kernel32.OpenProcess(0x1000, False, pid.value)
+                    if hp:
+                        try:
+                            buf = ctypes.create_unicode_buffer(520)
+                            sz = wintypes.DWORD(520)
+                            if kernel32.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(sz)):
+                                pname = os.path.basename(buf.value).lower()
+                        finally:
+                            kernel32.CloseHandle(hp)
+                tbuf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, tbuf, 512)
+                return pname, tbuf.value.strip()
+
+            fg_hwnd = user32.GetForegroundWindow()
+            scored: List[Tuple[int, int, str]] = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+
+            def _cb(hwnd, _lp):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                pname, title = _meta(hwnd)
+                tlow = title.lower()
+                if not tlow or any(sk in tlow for sk in skip_titles) or pname in skip_exes:
+                    return True
+                r = wintypes.RECT()
+                if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                    if not user32.IsIconic(hwnd) and ((r.right - r.left) < 160 or (r.bottom - r.top) < 100):
+                        return True
+                score = 0
+                if wanted_exe:
+                    if pname == wanted_exe or (hint and hint in tlow) or (hint in ("calc", "calculator") and pname in ("calculatorapp.exe", "applicationframehost.exe", "calc.exe") and ("calc" in tlow)):
+                        score += 12
+                elif want_any_browser:
+                    if pname in browser_exes:
+                        score += 10
+                elif hint:
+                    if hint in tlow or hint in pname:
+                        score += 10
+                else:
+                    if hwnd == fg_hwnd:
+                        score += 10
+                    elif pname in browser_exes:
+                        score += 4
+                if score > 0:
+                    if hwnd == fg_hwnd:
+                        score += 3
+                    if int(hwnd) in excluded:
+                        score -= 4
+                    if "new tab" not in tlow and tlow not in ("google chrome", "brave"):
+                        score += 1
+                    scored.append((score, int(hwnd), title))
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if not scored:
+                return False, None, f"No matching window found for {target_hint or 'active window'}"
+
+            scored.sort(key=lambda item: item[0], reverse=True)
+            _, target_hwnd, target_title = scored[0]
+
+            class WINDOWPLACEMENT(ctypes.Structure):
+                _fields_ = [
+                    ("length", wintypes.UINT),
+                    ("flags", wintypes.UINT),
+                    ("showCmd", wintypes.UINT),
+                    ("ptMinPosition", wintypes.POINT),
+                    ("ptMaxPosition", wintypes.POINT),
+                    ("rcNormalPosition", wintypes.RECT),
+                ]
+            wp = WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+            if user32.GetWindowPlacement(target_hwnd, ctypes.byref(wp)) and wp.showCmd in (2, 3):
+                user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
+                time.sleep(0.08)
+
+            user32.SetWindowPos(target_hwnd, 0, tx, ty, tw, th, 0x0004 | 0x0040)
+            try:
+                user32.SetForegroundWindow(target_hwnd)
+            except Exception:
+                pass
+            return True, target_hwnd, target_title
+        except Exception as exc:
+            return False, None, str(exc)
+
+    async def _handle_window_snap(
+        self,
+        position: str,
+        target_hint: Optional[str] = None,
+        exec_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Snap a specific or context-tracked window to a screen half or corner reliably."""
+        hint = target_hint
+        if exec_ctx is not None:
+            if hint in ("it", "that", "this", "window", None):
+                hint = exec_ctx.get("is_browser") or exec_ctx.get("opened_app") or "browser"
+            elif hint == "browser" and exec_ctx.get("is_browser") and exec_ctx.get("is_browser") != "browser":
+                hint = exec_ctx.get("is_browser")
+
+        snapped_hwnds = set(exec_ctx.get("snapped_hwnds") or set()) if exec_ctx else set()
+        attempts = 6 if (exec_ctx and exec_ctx.get("needs_window_settle")) else 3
+        ok = False
+        hwnd = None
+        label = ""
+        for _ in range(attempts):
+            ok, hwnd, label = await asyncio.to_thread(self._snap_window_sync, position, hint, snapped_hwnds)
+            if ok:
+                break
+            if not await self._sleep_cancelable(0.3):
+                return {"response": "Task sequence stopped, sir.", "action_taken": False, "stopped": True}
+
+        if ok and exec_ctx is not None and hwnd:
+            exec_ctx.setdefault("snapped_hwnds", set()).add(hwnd)
+            exec_ctx["last_window_hwnd"] = hwnd
+            exec_ctx["needs_window_settle"] = False
+
+        pos_spoken = position.replace("_", " ")
+        if ok:
+            target_desc = hint.title() if hint else "the window"
+            return {
+                "response": f"Positioned {target_desc} on the {pos_spoken} side, sir.",
+                "spoken": f"moved {target_desc} to the {pos_spoken}",
+                "action_taken": True,
+            }
+        return {
+            "response": f"My apologies, sir. Could not position window to the {pos_spoken}: {label}.",
+            "action_taken": False,
+        }
+
     async def _ensure_compact_window(
         self,
         title_hints: Optional[Tuple[str, ...]] = None,
         exe_hints: Optional[Tuple[str, ...]] = None,
         delay: float = 0.45,
+        exec_ctx: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Wait briefly for window creation and resize out of fullscreen/maximized state."""
+        """Wait briefly for window creation and resize out of fullscreen/maximized state unless already snapped."""
         if os.name != "nt":
+            return
+        if exec_ctx and exec_ctx.get("snapped_hwnds"):
             return
         if delay > 0 and not await self._sleep_cancelable(delay):
             return
@@ -787,6 +1088,16 @@ class CommandRouter:
             return "Take a screenshot"
         if re.match(r'^(?:take|click|capture|snap)\s+(?:a\s+|the\s+)?(?:picture|photo|selfie|pic|snap)$', low):
             return "Take a picture"
+        snap_parsed = cls._parse_window_snap_command(low)
+        if snap_parsed:
+            pos, tgt = snap_parsed
+            target_lbl = opened_app.title() if (tgt in (None, "it", "that", "this") and opened_app) else (tgt.title() if tgt else "window")
+            return f"Snap {target_lbl} to {pos.replace('_', ' ')}"
+        bs_parsed = cls._extract_browser_search_clause(low)
+        if bs_parsed:
+            q, br = bs_parsed
+            target_lbl = "browser" if br == "browser" else br.title()
+            return f"Search '{q}' in {target_lbl}"
         m_open = re.match(r'^(?:open|launch|start|run)\s+(.+)$', low)
         if m_open:
             t = re.sub(r'^(?:the|my|a|an)\s+', '', m_open.group(1).strip())
@@ -846,6 +1157,10 @@ class CommandRouter:
             return True
         if re.match(r"^(minimize|maximize|restore|close)\s+(?:this\s+)?window$", p):
             return True
+        if self._parse_window_snap_command(p) is not None:
+            return True
+        if self._extract_browser_search_clause(p) is not None:
+            return True
         if match_system_command(p) is not None:
             return True
         for compiled_pattern, _ in self._compiled_patterns:
@@ -882,6 +1197,20 @@ class CommandRouter:
 
         # EXCEPTION: Explicit Telegram inbox checks or contact messaging go to Telegram/Desktop skills
         if "check telegram" in u or "telegram message" in u:
+            return False
+
+        # EXCEPTION: Screen-level GUI interactions & UI widget activation belong to Indra Computer Use
+        if re.search(
+            r"\b(?:change|switch|choose|select|pick)\b[^\n!?]{0,60}\b(?:account|accounting|profile|channel|tab)\b",
+            u,
+        ):
+            return False
+        if re.match(
+            r"^(?:open|focus|click|show|activate|toggle|bring\s+up)\s+(?:the\s+|my\s+)?(?:[\w-]+\s+)?"
+            r"(?:search\s*(?:bar|box|field|input|panel)|find\s*(?:bar|box|panel)|address\s*bar|url\s*bar|"
+            r"command\s*palette|sidebar|side\s*panel|dropdown)\b",
+            u,
+        ):
             return False
 
         # EXCEPTION: Compound commands with conversational/complex actions go to LLM
@@ -926,7 +1255,10 @@ class CommandRouter:
 
         # Fast-path YouTube / media playback commands BEFORE generic search exception
         # so phrases like "... play the first one in the list" aren't rejected due to " in ".
-        if "youtube" in u:
+        if "youtube" in u and (
+            re.sub(r"\s+", " ", u).strip() in ("youtube", "open youtube", "launch youtube", "go to youtube", "visit youtube")
+            or any(k in u for k in ("open youtube", "launch youtube", "go to youtube", "visit youtube", "search", "play", "song", "music", "video", "watch"))
+        ):
             return True
 
         if (u.startswith("play ") or "play song" in u or "play music" in u) and not u.startswith("play/pause"):
@@ -966,7 +1298,11 @@ class CommandRouter:
             rp, np = step_pairs[i]
 
             is_browser_search_ctx = preview_app in ("brave", "chrome", "edge", "firefox", "opera", "browser")
-            is_yt_head = (
+            # "search youtube" / "google youtube" means searching FOR YouTube in browser, NOT searching inside YouTube!
+            is_search_for_youtube = bool(
+                re.match(r"^(?:search|google|find|look\s+up)\s+(?:for\s+)?(?:the\s+)?youtube(?:\s+(?:com|site|website))?$", np)
+            )
+            is_yt_head = (not is_search_for_youtube) and (
                 np in ("open youtube", "launch youtube", "go to youtube", "visit youtube", "youtube")
                 or ("youtube" in np and any(k in np for k in ["search", "play", "song", "video", "music", "track"]))
                 or (
@@ -996,10 +1332,12 @@ class CommandRouter:
                         continue
                     break
 
-                if has_play or has_search:
-                    combined_yt_text = " and ".join(sp[0] for sp in step_pairs[i:j])
-                    combined_yt_norm = " and ".join(sp[1] for sp in step_pairs[i:j])
-                    clean_q = extract_youtube_query(combined_yt_norm)
+                combined_yt_text = " and ".join(sp[0] for sp in step_pairs[i:j])
+                combined_yt_norm = " and ".join(sp[1] for sp in step_pairs[i:j])
+                clean_q = extract_youtube_query(combined_yt_norm)
+                if has_play or (has_search and clean_q):
+                    if has_play and not clean_q:
+                        clean_q = "songs"
                     start_idx = len(tasks)
                     if has_play:
                         yt_labels = [
@@ -1102,6 +1440,11 @@ class CommandRouter:
         if not units:
             return {"response": "My apologies, sir. I could not parse that instruction.", "action_taken": False}
 
+        prefer_browser_search = any(
+            self._parse_window_snap_command(unit.get("norm", "")) is not None
+            or self._extract_browser_search_clause(unit.get("norm", "")) is not None
+            for unit in units
+        )
         prev_ctx = getattr(self, "_last_exec_ctx", {}) or {}
         exec_ctx: Dict[str, Any] = {
             "opened_app": None,
@@ -1109,6 +1452,9 @@ class CommandRouter:
             "opened_site": None,
             "active_context": None,
             "needs_window_settle": False,
+            "prefer_browser_search": prefer_browser_search,
+            "snapped_hwnds": set(),
+            "last_window_hwnd": None,
             "last_topic": prev_ctx.get("last_topic"),
             "last_summary": prev_ctx.get("last_summary"),
             "last_report_path": prev_ctx.get("last_report_path"),
@@ -1463,19 +1809,47 @@ class CommandRouter:
         if self._is_telegram_artifact_clause(command):
             return await self._handle_send_telegram(command, exec_ctx=exec_ctx)
 
-        # Handle context-aware "search <query>" BEFORE standalone system checks if an app was opened
+        # Handle browser-targeted or context-aware "search <query>" BEFORE standalone DDG lookup
+        bs_search = self._extract_browser_search_clause(command)
+        if bs_search:
+            clean_q, explicit_br = bs_search
+            br_ctx = dict(exec_ctx) if exec_ctx is not None else {}
+            br_ctx["is_browser"] = explicit_br or br_ctx.get("is_browser") or "browser"
+            br_ctx["opened_site"] = None
+            br_ctx["active_context"] = "browser"
+            res = await self._handle_contextual_search(clean_q, br_ctx)
+            if exec_ctx is not None:
+                exec_ctx["is_browser"] = br_ctx["is_browser"]
+                exec_ctx["active_context"] = "browser"
+                exec_ctx["last_query"] = clean_q
+            return res
+
         m_search = re.match(r"^(?:search|google|find)\s+(?:for\s+)?(.+)$", command)
         if m_search:
             query = m_search.group(1).strip()
-            if exec_ctx and (exec_ctx.get("opened_app") or exec_ctx.get("is_browser") or exec_ctx.get("opened_site")):
+            if exec_ctx and (
+                exec_ctx.get("opened_app")
+                or exec_ctx.get("is_browser")
+                or exec_ctx.get("opened_site")
+                or exec_ctx.get("prefer_browser_search")
+            ):
+                if exec_ctx.get("prefer_browser_search") and not exec_ctx.get("is_browser") and not exec_ctx.get("opened_app"):
+                    exec_ctx["is_browser"] = "browser"
+                    exec_ctx["active_context"] = "browser"
                 return await self._handle_contextual_search(query, exec_ctx)
             return await self._search(query)
+
+        # Window snapping / docking / corner positioning ("minimize the browser to the left corner")
+        snap_parsed = self._parse_window_snap_command(command)
+        if snap_parsed:
+            pos, tgt = snap_parsed
+            return await self._handle_window_snap(pos, tgt, exec_ctx=exec_ctx)
 
         # 0. Check for system commands first (power, volume, brightness, display, etc.)
         sys_cmd = match_system_command(command)
         if sys_cmd:
             res = await self._handle_system_command(sys_cmd, command, exec_ctx=exec_ctx)
-            if exec_ctx is not None and sys_cmd.get("action") in ("open_settings", "launch", "file_navigate"):
+            if exec_ctx is not None and sys_cmd.get("action") in ("open_settings", "file_navigate"):
                 exec_ctx["opened_site"] = None
                 exec_ctx["is_browser"] = None
                 exec_ctx["active_context"] = "app"
@@ -1483,8 +1857,6 @@ class CommandRouter:
                     exec_ctx["opened_app"] = "settings"
                 elif sys_cmd["action"] == "file_navigate":
                     exec_ctx["opened_app"] = "explorer"
-                else:
-                    exec_ctx["opened_app"] = sys_cmd.get("params", {}).get("app") or None
                 exec_ctx["needs_window_settle"] = True
             return res
 
@@ -2440,17 +2812,11 @@ $new = [math]::Max(0, $cur - {step});
                     
                 elif operation == "snap":
                     position = params.get("position", "left")
-                    snap_keys = {
-                        "left": "#{Left}",
-                        "right": "#{Right}",
-                        "top_left": "#{Left}{Up}",
-                        "top_right": "#{Right}{Up}",
-                        "bottom_left": "#{Left}{Down}",
-                        "bottom_right": "#{Right}{Down}",
+                    ok, _hwnd, msg = await asyncio.to_thread(self._snap_window_sync, position)
+                    return {
+                        "response": f"Window snapped to {position}." if ok else f"Window snap failed: {msg}",
+                        "action_taken": ok,
                     }
-                    key_seq = snap_keys.get(position, "#{Left}")
-                    await self.command_runner.run(f'powershell -Command "(New-Object -ComObject WScript.Shell).SendKeys(\'{key_seq}\')"')
-                    return {"response": f"Window snapped to {position}.", "action_taken": True}
                     
                 elif operation == "task_view":
                     await self.command_runner.run('powershell -Command "(New-Object -ComObject WScript.Shell).SendKeys(\'#{Tab}\')"')
@@ -2645,6 +3011,10 @@ $new = [math]::Max(0, $cur - {step});
                 target_browser=target_browser,
             )
             if not ok:
+                return False
+
+            # Skip pressing Ctrl+L on Chrome's "Who's using Chrome?" profile chooser dialog
+            if "who's using" in title_before or title_before.strip() == "google chrome":
                 return False
 
             # Allow newly opened New Tab page a brief beat to finish binding its omnibox
@@ -3249,9 +3619,29 @@ $new = [math]::Max(0, $cur - {step});
 
     # ======================== OPEN/LAUNCH ========================
 
+    @staticmethod
+    def _extract_app_and_placement(target: str) -> Tuple[str, Optional[str]]:
+        """Split trailing spatial tile phrase ('calculator on the side' -> ('calculator', 'right'))."""
+        s = re.sub(r"\s+", " ", (target or "").strip().lower())
+        placement_patterns = (
+            (r"\s+(?:(?:on|at|to)\s+)?(?:the\s+)?top[- ]left(?:\s+(?:corner|side))?$", "top_left"),
+            (r"\s+(?:(?:on|at|to)\s+)?(?:the\s+)?top[- ]right(?:\s+(?:corner|side))?$", "top_right"),
+            (r"\s+(?:(?:on|at|to)\s+)?(?:the\s+)?bottom[- ]left(?:\s+(?:corner|side))?$", "bottom_left"),
+            (r"\s+(?:(?:on|at|to)\s+)?(?:the\s+)?bottom[- ]right(?:\s+(?:corner|side))?$", "bottom_right"),
+            (r"\s+(?:on|at|to|in)\s+(?:the\s+)?left(?:\s+(?:side|half|edge))?$", "left"),
+            (r"\s+(?:on|at|to|in)\s+(?:the\s+)?right(?:\s+(?:side|half|edge))?$", "right"),
+            (r"\s+(?:(?:on|at|to|in)\s+(?:the\s+|a\s+|one\s+)?side|by\s+the\s+side|beside\s+(?:it|this)|next\s+to\s+(?:it|this|me)|side\s+by\s+side)$", "right"),
+        )
+        for pat, pos in placement_patterns:
+            cleaned = re.sub(pat, "", s, flags=re.IGNORECASE).strip()
+            if cleaned != s and cleaned:
+                return cleaned, pos
+        return s, None
+
     async def _handle_open(self, target: str, exec_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Handle 'open X' command with expanded app and website registry."""
-        target_lower = re.sub(r'^(?:the|my|a|an)\s+', '', target.lower().strip())
+        """Handle 'open X' command (including 'open calculator on the side') reliably."""
+        target_base, snap_position = self._extract_app_and_placement(target)
+        target_lower = re.sub(r'^(?:the|my|a|an)\s+', '', target_base.strip())
         target_clean = re.sub(r'\s+\b(?:app|application|program|software)\b$', '', target_lower).strip() or target_lower
         browser_names = {"chrome", "google chrome", "edge", "microsoft edge", "browser", "firefox", "brave", "opera"}
 
@@ -3286,7 +3676,23 @@ $new = [math]::Max(0, $cur - {step});
                         result = await self.os_tools.launch_app(target_clean)
                 if str(result).lower().startswith(("error:", "action cancelled")):
                     return {"response": f"My apologies, sir. I could not open {target_clean}: {result}", "action_taken": False}
-                await self._ensure_compact_window((target_clean,), delay=0.25)
+                if snap_position:
+                    snapped = False
+                    for _ in range(5):
+                        await asyncio.sleep(0.25)
+                        ok_snap, hwnd_snap, _lbl = await asyncio.to_thread(self._snap_window_sync, snap_position, target_clean)
+                        if ok_snap:
+                            if exec_ctx is not None and hwnd_snap:
+                                exec_ctx.setdefault("snapped_hwnds", set()).add(hwnd_snap)
+                            snapped = True
+                            break
+                    if snapped:
+                        return {
+                            "response": f"Opened {target_clean} and tiled it to the {snap_position.replace('_', ' ')}, sir.",
+                            "action_taken": True,
+                            "tool_output": result,
+                        }
+                await self._ensure_compact_window((target_clean,), delay=0.25, exec_ctx=exec_ctx)
                 return {
                     "response": f"Opened {target_clean}, sir.",
                     "action_taken": True,
@@ -3302,7 +3708,19 @@ $new = [math]::Max(0, $cur - {step});
             result = await self.os_tools.launch_app(app_name)
             if str(result).lower().startswith(("error:", "action cancelled")):
                 return {"response": f"My apologies, sir. I could not open {app_name}: {result}", "action_taken": False}
-            await self._ensure_compact_window((target_clean, app_name), delay=0.25)
+            if snap_position:
+                for _ in range(5):
+                    await asyncio.sleep(0.25)
+                    ok_snap, hwnd_snap, _lbl = await asyncio.to_thread(self._snap_window_sync, snap_position, app_name)
+                    if ok_snap:
+                        if exec_ctx is not None and hwnd_snap:
+                            exec_ctx.setdefault("snapped_hwnds", set()).add(hwnd_snap)
+                        return {
+                            "response": f"Opened {app_name} and tiled it to the {snap_position.replace('_', ' ')}, sir.",
+                            "action_taken": True,
+                            "tool_output": result,
+                        }
+            await self._ensure_compact_window((target_clean, app_name), delay=0.25, exec_ctx=exec_ctx)
             return {
                 "response": f"Opened {app_name}, sir.",
                 "action_taken": True,
@@ -3353,7 +3771,7 @@ $new = [math]::Max(0, $cur - {step});
                 await self.os_tools.launch_app(browser, url)
             else:
                 webbrowser.open(url)
-            await self._ensure_compact_window(("brave", "chrome", "edge", "firefox", "youtube"), delay=0.6)
+            await self._ensure_compact_window(("brave", "chrome", "edge", "firefox", "youtube"), delay=0.6, exec_ctx=exec_ctx)
             return {
                 "response": f"Opened {url}, sir.",
                 "action_taken": True,

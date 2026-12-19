@@ -680,7 +680,9 @@ class DesktopScreenAwareness:
             return elements
         t_deadline = time.perf_counter() + 1.05
         try:
-            from pywinauto import Desktop
+            from agent.computer_use.perception_worker import get_pywinauto_desktop
+
+            Desktop = get_pywinauto_desktop()
 
             win = Desktop(backend="uia").window(handle=hwnd)
             for desc in win.descendants():

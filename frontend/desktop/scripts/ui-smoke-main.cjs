@@ -870,6 +870,10 @@ async function runSmoke() {
     } catch (err) {
         await captureFailureScreenshot(win, 'ui-smoke-failure');
         throw err;
+    } finally {
+        try {
+            if (win && !win.isDestroyed()) win.destroy();
+        } catch {}
     }
 }
 

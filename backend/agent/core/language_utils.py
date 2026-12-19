@@ -214,6 +214,16 @@ _HALLUCINATIONS = {
     "please subscribe",
     "subscribe",
     "you",
+    "hmm",
+    "hm",
+    "uh",
+    "uhh",
+    "um",
+    "umm",
+    "ah",
+    "mm",
+    "mmm",
+    "erm",
     "subtitles by",
     "amara.org",
     "bye.",
@@ -252,12 +262,111 @@ def is_conversation_done_phrase(text: str) -> bool:
 
 
 _PURE_ACTION_PREFIX_RE = re.compile(
-    r"^(?:open|launch|start|run|close|minimize|maximize|restore|kill|end\s+task|"
-    r"search|google|find|play|pause|resume|mute|unmute|set\s+volume|volume|brightness|"
-    r"screenshot|take\s+(?:a\s+)?screenshot|take\s+(?:a\s+)?photo|click|tap|press|type|write|"
-    r"scroll|swipe|lock|shutdown|restart|sleep|send\s+(?:a\s+)?(?:message|report)|research)\b",
+    r"^(?:open|launch|start|run|close|exit|quit|minimize|minimise|maximize|maximise|restore|snap|dock|tile|"
+    r"kill|end\s+task|search|google|find|play|pause|resume|mute|unmute|turn\s+(?:on|off|up|down)|increase|decrease|"
+    r"set\s+(?:volume|brightness)|volume|brightness|go\s+to|go\s+(?:back|forward)|navigate\s+to|visit|check|"
+    r"build|create|make|develop|design|scaffold|write|deploy|fix|debug|refactor|reload|refresh|zoom|"
+    r"screenshot|take\s+(?:a\s+)?screenshot|take\s+(?:a\s+)?photo|click|tap|double\s+click|right\s+click|"
+    r"press|hotkey|type|enter|scroll|swipe|hover|drag|copy|paste|undo|redo|again|a\s+little\s+more|another\s+page|"
+    r"draw|erase|clear\s+annotations?|note\s+for|list\s+app\s+notes|clear\s+notes\s+for|"
+    r"switch|change|select|choose|pick|focus|enable|disable|toggle|next\s+tab|previous\s+tab|"
+    r"show\s+me\s+where|highlight|circle|mark|lock|shutdown|restart|sleep|send\s+(?:a\s+)?(?:message|report|email|file)|research|record)\b",
     re.I,
 )
+
+_POLITE_IMPERATIVE_ACTION_RE = re.compile(
+    r"^(?:(?:please|kindly|can\s+you|could\s+you|would\s+you|will\s+you|ok(?:ay)?|alright|so|now|then|just|go\s+ahead\s+and)[\s,]+)+"
+    r"(?:open|launch|start|close|minimize|minimise|maximize|maximise|restore|snap|dock|tile|"
+    r"click|tap|double\s+click|right\s+click|press|type|write|scroll|drag|copy|undo|redo|zoom|reload|refresh|"
+    r"draw|erase|switch|change|select|choose|pick|"
+    r"focus|enable|disable|toggle|turn\s+(?:on|off|up|down)|increase|decrease|go\s+to|go\s+(?:back|forward)|visit|"
+    r"search|find|play|pause|mute|unmute|show\s+me\s+where|highlight|circle|take\s+a\s+(?:screenshot|photo))\b",
+    re.I,
+)
+
+_CONVERSATIONAL_QUERY_RE = re.compile(
+    r"^(?:what(?:'s|\s+is|\s+are|\s+was|\s+were|\s+do|\s+does|\s+did|\s+should|\s+would|\s+could)?|"
+    r"who(?:'s|\s+is|\s+are|\s+was|\s+were)?|"
+    r"when(?:'s|\s+is|\s+are|\s+did|\s+does|\s+will)?|"
+    r"where(?:'s|\s+is|\s+are|\s+did|\s+do)?|"
+    r"why(?:'s|\s+is|\s+are|\s+did|\s+does|\s+don't|\s+didn't|\s+won't|\s+wouldn't|\s+can't)?|"
+    r"how(?:'s|\s+is|\s+are|\s+do|\s+does|\s+did|\s+can|\s+could|\s+would|\s+should|\s+many|\s+much|\s+long|\s+to)?|"
+    r"which\s+(?:one|is|are|should|would)|"
+    r"do\s+you\s+(?:know|think|see)|did\s+you|are\s+you|is\s+this|is\s+that|is\s+it|is\s+there|are\s+there|"
+    r"can\s+you\s+(?:explain|tell|describe|summarize|summarise|help\s+me\s+understand)|"
+    r"could\s+you\s+(?:explain|tell|describe|summarize|summarise)|"
+    r"should\s+i|would\s+you|i\s+(?:think|feel|wonder|was\s+wondering|mean|didn't\s+mean)|"
+    r"explain|define|describe|tell\s+me(?:\s+about|\s+why|\s+how|\s+what)?|"
+    r"oh+|aha+|nice+|cool+|awesome|great|interesting|got\s+it|i\s+see|makes\s+sense|never\s+mind|wait\s+a\s+(?:sec|second|minute))\b",
+    re.I,
+)
+
+
+def _strip_leading_voice_fillers(text: str) -> str:
+    """Strip conversational preambles ('Okay now ...', 'Hey Indra, ...') while keeping intent."""
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    return re.sub(
+        r"^(?:(?:(?:hey|hi+|hello+|ok(?:ay)?|alright|so|now|then|well)\s+(?:indra|vayu|sutra|neural|bro))|"
+        r"(?:ok(?:ay)?|alright|now|so|then))[\s,]+",
+        "",
+        s,
+        flags=re.I,
+    ).strip()
+
+
+def is_conversational_only_utterance(text: str) -> bool:
+    """
+    True when the utterance is natural conversation/discussion/explanation/casual remark
+    rather than an imperative OS/UI command.
+    Notice: direct polite imperatives like 'can you open the search bar' or
+    'what is on my screen' (screen inspection) return False/actionable cleanly.
+    """
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if not s:
+        return False
+    low = _strip_leading_voice_fillers(_strip_leading_voice_fillers(s)).lower()
+    if _POLITE_IMPERATIVE_ACTION_RE.match(low) or _POLITE_IMPERATIVE_ACTION_RE.match(s):
+        return False
+    if _CONVERSATIONAL_QUERY_RE.match(low):
+        return True
+    # Pure action verbs at start remain commands unless phrased as a question about how/why
+    if _PURE_ACTION_PREFIX_RE.match(low) and not s.endswith("?"):
+        return False
+    if is_casual_greeting_only(low) or is_conversation_done_phrase(low):
+        return True
+    return bool(s.endswith(("?", "？")))
+
+
+def classify_voice_utterance(text: str) -> str:
+    """
+    Classify live spoken/typed input cleanly into:
+    - 'noise': silence, filler, Whisper hallucination
+    - 'conversation': Q&A, discussion, explanation, casual chat, feedback
+    - 'command': actionable desktop, GUI, browser, or OS instruction
+    """
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if is_unclear_stt_noise(clean):
+        return "noise"
+    stripped = _strip_leading_voice_fillers(_strip_leading_voice_fillers(clean))
+    if re.search(
+        r"\b(?:what(?:'s| is)\s+(?:currently\s+)?(?:on|displayed\s+on)\s+(?:my\s+|the\s+)?screen|"
+        r"describe\s+(?:my\s+|the\s+)?screen|what\s+do\s+you\s+see)\b",
+        clean,
+        re.I,
+    ):
+        return "command"
+    if is_conversational_only_utterance(clean):
+        return "conversation"
+    if (
+        _POLITE_IMPERATIVE_ACTION_RE.match(clean)
+        or _POLITE_IMPERATIVE_ACTION_RE.match(stripped)
+        or _PURE_ACTION_PREFIX_RE.match(clean)
+        or _PURE_ACTION_PREFIX_RE.match(stripped)
+    ):
+        return "command"
+    if re.search(r"\b(?:and\s+then|after\s+that|minimize\s+.+\s+to|snap\s+.+\s+to|on\s+(?:the\s+)?(?:left|right|side)|in\s+(?:chrome|brave|edge|firefox|youtube))\b", clean, re.I):
+        return "command"
+    return "conversation"
 
 
 def is_question_or_conversational(user_input: str, reply: str = "") -> bool:
@@ -272,7 +381,7 @@ def is_question_or_conversational(user_input: str, reply: str = "") -> bool:
         return False
     if "?" in s or "क्या" in s or "कैसे" in s or "कौन" in s or "कब" in s or "कहाँ" in s or "काय" in s or "कसं" in s:
         return True
-    if _PURE_ACTION_PREFIX_RE.match(low):
+    if _PURE_ACTION_PREFIX_RE.match(low) or _POLITE_IMPERATIVE_ACTION_RE.match(low):
         # If action explicitly failed or asked user for clarification, wait for follow-up!
         r_low = (reply or "").lower()
         if is_misunderstood_reply(reply) or any(k in r_low for k in ("could not", "couldn't", "which ", "specify", "please tell", "what would you like")):

@@ -89,6 +89,22 @@ let pendingDeepLink: DeepLinkAction | null = null
 let isQuitting = false
 let multitaskOverlayActive = false
 let voiceOverlayActive = false
+let computerOverlayActive = false
+let cameraOverlayActive = false
+let recorderOverlayActive = false
+let manualCardOverlayActive = false
+let computerOverlayClickThrough = true
+
+function anyOverlayActive(): boolean {
+    return (
+        multitaskOverlayActive ||
+        voiceOverlayActive ||
+        computerOverlayActive ||
+        cameraOverlayActive ||
+        recorderOverlayActive ||
+        manualCardOverlayActive
+    )
+}
 let overlayMotionReduced = false
 let overlayCancelSuppressUntil = 0
 let currentVoiceTaskId = ''
@@ -115,7 +131,7 @@ function positionOverlayCardWindow(): void {
 function startOverlayTimers(): void {
     if (!overlayKeepTopTimer) {
         overlayKeepTopTimer = setInterval(() => {
-            if (multitaskOverlayActive || voiceOverlayActive) {
+            if (anyOverlayActive()) {
                 if (overlayWindow && !overlayWindow.isDestroyed() && !overlayWindow.isVisible()) {
                     ensureOverlayOnTop(false)
                 }
@@ -153,6 +169,11 @@ function postBackendVoiceEndpoint(path: string, payload: Record<string, unknown>
 function dismissOverlayImmediately(): void {
     multitaskOverlayActive = false
     voiceOverlayActive = false
+    computerOverlayActive = false
+    cameraOverlayActive = false
+    recorderOverlayActive = false
+    manualCardOverlayActive = false
+    computerOverlayClickThrough = true
     suppressedVoiceTaskId = currentVoiceTaskId
     overlayCancelSuppressUntil = Date.now() + 1800
     if (overlayHideTimer) {
@@ -175,10 +196,10 @@ function dismissOverlayImmediately(): void {
 }
 
 function scheduleOverlayHideIfIdle(delayMs: number): void {
-    if (multitaskOverlayActive || voiceOverlayActive) return
+    if (anyOverlayActive()) return
     if (overlayHideTimer) clearTimeout(overlayHideTimer)
     overlayHideTimer = setTimeout(() => {
-        if (multitaskOverlayActive || voiceOverlayActive) {
+        if (anyOverlayActive()) {
             overlayHideTimer = null
             return
         }
@@ -201,18 +222,133 @@ function scheduleOverlayHideIfIdle(delayMs: number): void {
 const ptyManager = new PtyManager()
 const terminalServer = new TerminalWebSocketServer(8765)
 
+function getVirtualOverlayBounds(): Electron.Rectangle {
+    const displays = screen.getAllDisplays()
+    if (!displays || displays.length === 0) {
+        return screen.getPrimaryDisplay().bounds
+    }
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (const d of displays) {
+        const b = d.bounds
+        minX = Math.min(minX, b.x)
+        minY = Math.min(minY, b.y)
+        maxX = Math.max(maxX, b.x + b.width)
+        maxY = Math.max(maxY, b.y + b.height)
+    }
+    return {
+        x: Number.isFinite(minX) ? minX : 0,
+        y: Number.isFinite(minY) ? minY : 0,
+        width: Math.max(1, Number.isFinite(maxX - minX) ? maxX - minX : 1920),
+        height: Math.max(1, Number.isFinite(maxY - minY) ? maxY - minY : 1080),
+    }
+}
+
+function physicalPointToOverlayLocal(
+    physX: number,
+    physY: number,
+    vb: Electron.Rectangle
+): { x: number; y: number; scale: number } {
+    const primary = screen.getPrimaryDisplay()
+    let scale = primary.scaleFactor || 1
+    let dipX = physX / scale
+    let dipY = physY / scale
+    if (process.platform === 'win32' && typeof screen.screenToDipPoint === 'function') {
+        try {
+            const dip = screen.screenToDipPoint({ x: Math.round(physX), y: Math.round(physY) })
+            dipX = dip.x
+            dipY = dip.y
+            const owner = screen.getDisplayNearestPoint(dip)
+            if (owner && owner.scaleFactor) {
+                scale = owner.scaleFactor
+            }
+        } catch {
+            // Fallback to primary scale conversion above
+        }
+    }
+    return {
+        x: Math.round((dipX - vb.x) * 10) / 10,
+        y: Math.round((dipY - vb.y) * 10) / 10,
+        scale,
+    }
+}
+
+function transformComputerOverlayEvent(event: Record<string, any>): Record<string, any> {
+    const vb = getVirtualOverlayBounds()
+    const mapped: Record<string, any> = {
+        ...event,
+        coord_space: 'dip_local',
+        overlay_bounds: vb,
+    }
+    if (event.cursor && typeof event.cursor === 'object') {
+        const cur = { ...event.cursor }
+        let curScale = 1
+        if (typeof cur.x === 'number' && typeof cur.y === 'number') {
+            const pt = physicalPointToOverlayLocal(cur.x, cur.y, vb)
+            cur.x = pt.x
+            cur.y = pt.y
+            curScale = pt.scale
+        }
+        if (typeof cur.target_x === 'number' && typeof cur.target_y === 'number') {
+            const tpt = physicalPointToOverlayLocal(cur.target_x, cur.target_y, vb)
+            cur.target_x = tpt.x
+            cur.target_y = tpt.y
+        }
+        cur._scale = curScale
+        mapped.cursor = cur
+    }
+    if (Array.isArray(event.annotations)) {
+        mapped.annotations = event.annotations.map((ann: Record<string, any>) => {
+            const next = { ...ann }
+            let annScale = screen.getPrimaryDisplay().scaleFactor || 1
+            if (typeof next.x1 === 'number' && typeof next.y1 === 'number') {
+                const p1 = physicalPointToOverlayLocal(next.x1, next.y1, vb)
+                next.x1 = p1.x
+                next.y1 = p1.y
+                annScale = p1.scale
+            }
+            if (typeof next.x2 === 'number' && typeof next.y2 === 'number') {
+                const p2 = physicalPointToOverlayLocal(next.x2, next.y2, vb)
+                next.x2 = p2.x
+                next.y2 = p2.y
+            }
+            if (Array.isArray(next.points)) {
+                next.points = next.points.map((pt: any) => {
+                    if (Array.isArray(pt) && pt.length >= 2) {
+                        const mappedPt = physicalPointToOverlayLocal(Number(pt[0]), Number(pt[1]), vb)
+                        return [mappedPt.x, mappedPt.y]
+                    }
+                    return pt
+                })
+            }
+            if (typeof next.radius === 'number') {
+                next.radius = Math.round((next.radius / annScale) * 10) / 10
+            }
+            return next
+        })
+    }
+    return mapped
+}
+
 function sendOverlayLayoutVars(): void {
     if (!overlayWindow || overlayWindow.isDestroyed()) return
     const display = screen.getPrimaryDisplay()
-    const b = display.bounds
+    const vb = getVirtualOverlayBounds()
     const w = display.workArea
-    const bottomTaskbar = Math.max(0, (b.y + b.height) - (w.y + w.height))
+    const bottomTaskbar = Math.max(0, (vb.y + vb.height) - (w.y + w.height))
     const vars = {
-        '--ov-cx': `${w.x - b.x + w.width / 2}px`,
+        '--ov-cx': `${w.x - vb.x + w.width / 2}px`,
         '--ov-bottom': `${Math.max(bottomTaskbar + 24, 64)}px`,
-        '--ov-top': `${w.y - b.y + 24}px`,
+        '--ov-top': `${w.y - vb.y + 24}px`,
     }
-    safeSendToWindow(overlayWindow, 'agent:sync', { type: 'overlay_layout', vars })
+    safeSendToWindow(overlayWindow, 'agent:sync', {
+        type: 'overlay_layout',
+        vars,
+        origin: { x: vb.x, y: vb.y },
+        virtualBounds: vb,
+    })
 }
 
 function ensureOverlayOnTop(updateBounds = false): void {
@@ -222,21 +358,21 @@ function ensureOverlayOnTop(updateBounds = false): void {
     if (overlayWindow && !overlayWindow.isDestroyed()) {
         const wasVisible = overlayWindow.isVisible()
         if (updateBounds) {
-            const bounds = screen.getPrimaryDisplay().bounds
+            const bounds = getVirtualOverlayBounds()
             const cur = overlayWindow.getBounds()
             if (cur.x !== bounds.x || cur.y !== bounds.y || cur.width !== bounds.width || cur.height !== bounds.height) {
                 overlayWindow.setBounds(bounds)
             }
             sendOverlayLayoutVars()
         }
-        overlayWindow.setIgnoreMouseEvents(true)
+        overlayWindow.setIgnoreMouseEvents(computerOverlayActive ? computerOverlayClickThrough : true)
         overlayWindow.setAlwaysOnTop(true, 'screen-saver')
         if (!wasVisible) {
             overlayWindow.showInactive()
             overlayWindow.moveTop()
         }
     }
-    if (overlayCardWindow && !overlayCardWindow.isDestroyed()) {
+    if (anyOverlayActive() && overlayCardWindow && !overlayCardWindow.isDestroyed()) {
         const cardWasVisible = overlayCardWindow.isVisible()
         if (updateBounds || !cardWasVisible) {
             positionOverlayCardWindow()
@@ -252,12 +388,13 @@ function ensureOverlayOnTop(updateBounds = false): void {
 }
 
 function createOverlayWindow(): void {
-    const primaryBounds = screen.getPrimaryDisplay().bounds;
+    const virtualBounds = getVirtualOverlayBounds();
     overlayWindow = new BrowserWindow({
-        x: primaryBounds.x,
-        y: primaryBounds.y,
-        width: primaryBounds.width,
-        height: primaryBounds.height,
+        title: 'Sutra Overlay',
+        x: virtualBounds.x,
+        y: virtualBounds.y,
+        width: virtualBounds.width,
+        height: virtualBounds.height,
         transparent: true,
         frame: false,
         thickFrame: false,
@@ -278,7 +415,7 @@ function createOverlayWindow(): void {
             zoomFactor: 1.0,
         }
     });
-    overlayWindow.setBounds(primaryBounds);
+    overlayWindow.setBounds(virtualBounds);
 
     // Border window stays permanently click-through; interactive controls live in overlayCardWindow
     overlayWindow.setIgnoreMouseEvents(true);
@@ -290,6 +427,25 @@ function createOverlayWindow(): void {
                 type: 'overlay_motion',
                 reduced: overlayMotionReduced,
             });
+        }
+    });
+    overlayWindow.webContents.on('render-process-gone', (_event, details) => {
+        console.error(`[Main] overlayWindow render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`);
+        try {
+            if (overlayWindow && !overlayWindow.isDestroyed()) {
+                overlayWindow.destroy();
+            }
+        } catch {
+            // ignore
+        }
+        overlayWindow = null;
+        if (!isQuitting) {
+            setTimeout(() => {
+                if (!isQuitting && (!overlayWindow || overlayWindow.isDestroyed())) {
+                    createOverlayWindow();
+                    ensureOverlayOnTop(true);
+                }
+            }, 150);
         }
     });
 
@@ -304,6 +460,7 @@ function createOverlayWindow(): void {
     const initW = Math.min(724, Math.max(400, w.width - 24));
     const initH = 148;
     overlayCardWindow = new BrowserWindow({
+        title: 'Sutra Overlay',
         x: Math.round(w.x + (w.width - initW) / 2),
         y: Math.round(w.y + w.height - initH - 12),
         width: initW,
@@ -337,6 +494,25 @@ function createOverlayWindow(): void {
                 type: 'overlay_motion',
                 reduced: overlayMotionReduced,
             });
+        }
+    });
+    overlayCardWindow.webContents.on('render-process-gone', (_event, details) => {
+        console.error(`[Main] overlayCardWindow render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`);
+        try {
+            if (overlayCardWindow && !overlayCardWindow.isDestroyed()) {
+                overlayCardWindow.destroy();
+            }
+        } catch {
+            // ignore
+        }
+        overlayCardWindow = null;
+        if (!isQuitting) {
+            setTimeout(() => {
+                if (!isQuitting && (!overlayCardWindow || overlayCardWindow.isDestroyed())) {
+                    createOverlayWindow();
+                    ensureOverlayOnTop(true);
+                }
+            }, 150);
         }
     });
 
@@ -417,7 +593,7 @@ function createWindow(): void {
     mainWindow.on('focus', refreshCompositorOnResume)
     mainWindow.on('show', refreshCompositorOnResume)
     mainWindow.on('blur', () => {
-        if (multitaskOverlayActive) {
+        if (anyOverlayActive()) {
             ensureOverlayOnTop()
         }
     })
@@ -681,6 +857,23 @@ if (!gotSingleInstanceLock) {
             mainWindow.focus()
         } else if (app.isReady()) {
             createWindow()
+
+    const handleDisplayChange = (): void => {
+        if (!overlayWindow || overlayWindow.isDestroyed()) return
+        const active = anyOverlayActive() || overlayWindow.isVisible()
+        if (active) {
+            ensureOverlayOnTop(true)
+        } else {
+            overlayWindow.setBounds(getVirtualOverlayBounds())
+            sendOverlayLayoutVars()
+        }
+        if (overlayCardWindow && !overlayCardWindow.isDestroyed() && (anyOverlayActive() || overlayCardWindow.isVisible())) {
+            positionOverlayCardWindow()
+        }
+    }
+    screen.on('display-added', handleDisplayChange)
+    screen.on('display-removed', handleDisplayChange)
+    screen.on('display-metrics-changed', handleDisplayChange)
         }
     })
 }
@@ -802,10 +995,27 @@ app.whenReady().then(() => {
 
     createWindow()
 
+    const handleDisplayChange = (): void => {
+        if (!overlayWindow || overlayWindow.isDestroyed()) return
+        const active = anyOverlayActive() || overlayWindow.isVisible()
+        if (active) {
+            ensureOverlayOnTop(true)
+        } else {
+            overlayWindow.setBounds(getVirtualOverlayBounds())
+            sendOverlayLayoutVars()
+        }
+        if (overlayCardWindow && !overlayCardWindow.isDestroyed() && (anyOverlayActive() || overlayCardWindow.isVisible())) {
+            positionOverlayCardWindow()
+        }
+    }
+    screen.on('display-added', handleDisplayChange)
+    screen.on('display-removed', handleDisplayChange)
+    screen.on('display-metrics-changed', handleDisplayChange)
+
     ipcMain.removeAllListeners('overlay:setIgnoreMouse')
-    ipcMain.on('overlay:setIgnoreMouse', () => {
+    ipcMain.on('overlay:setIgnoreMouse', (_evt, ignore?: boolean) => {
         if (overlayWindow && !overlayWindow.isDestroyed()) {
-            overlayWindow.setIgnoreMouseEvents(true)
+            overlayWindow.setIgnoreMouseEvents(ignore !== false)
         }
     })
 
@@ -826,8 +1036,30 @@ app.whenReady().then(() => {
         if (metrics.edge === 'top' || metrics.edge === 'bottom') {
             overlayCardEdge = metrics.edge
         }
-        if (overlayCardWindow && !overlayCardWindow.isDestroyed() && (multitaskOverlayActive || voiceOverlayActive || overlayCardWindow.isVisible())) {
+        if (overlayCardWindow && !overlayCardWindow.isDestroyed() && (anyOverlayActive() || overlayCardWindow.isVisible())) {
             positionOverlayCardWindow()
+        }
+    })
+
+    ipcMain.removeAllListeners('overlay:setCardOpen')
+    ipcMain.on('overlay:setCardOpen', (_evt, open?: boolean) => {
+        const wantOpen = open !== undefined ? Boolean(open) : !manualCardOverlayActive
+        manualCardOverlayActive = wantOpen
+        overlayCancelSuppressUntil = 0
+        if (overlayCardWindow && !overlayCardWindow.isDestroyed()) {
+            safeSendToWindow(overlayCardWindow, 'agent:sync', {
+                type: 'overlay_card_manual',
+                open: wantOpen,
+            })
+        }
+        if (wantOpen) {
+            if (overlayHideTimer) {
+                clearTimeout(overlayHideTimer)
+                overlayHideTimer = null
+            }
+            ensureOverlayOnTop(true)
+        } else {
+            scheduleOverlayHideIfIdle(120)
         }
     })
 
@@ -868,7 +1100,7 @@ app.whenReady().then(() => {
 
         ws.on('message', (data: Buffer) => {
             try {
-                const event = JSON.parse(data.toString());
+                let event = JSON.parse(data.toString());
 
                 // Show/hide screen-wide Apple Intelligence border + floating HUD across voice turns AND multitasking
                 if (event.type === 'multitask_start' || event.type === 'multitask_update') {
@@ -922,6 +1154,72 @@ app.whenReady().then(() => {
                         }
                         ensureOverlayOnTop(!wasVisible);
                     }
+                } else if (event.type === 'computer_overlay_sync') {
+                    computerOverlayClickThrough = event.click_through !== false;
+                    const hasAnns = Array.isArray(event.annotations) && event.annotations.length > 0;
+                    const isActiveStatus = typeof event.status === 'string' && event.status !== 'stopped';
+                    const shouldShow = event.visible !== false && (hasAnns || isActiveStatus);
+                    if (shouldShow) {
+                        const wasVisible = overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible();
+                        computerOverlayActive = true;
+                        if (overlayHideTimer) {
+                            clearTimeout(overlayHideTimer);
+                            overlayHideTimer = null;
+                        }
+                        ensureOverlayOnTop(!wasVisible);
+                    } else {
+                        computerOverlayActive = false;
+                        computerOverlayClickThrough = true;
+                        scheduleOverlayHideIfIdle(120);
+                    }
+                } else if (event.type === 'computer_use_state') {
+                    if (typeof event.session_state === 'string') {
+                        computerOverlayActive = event.session_state !== 'stopped';
+                    }
+                    if (event.live_camera && typeof event.live_camera.active === 'boolean') {
+                        cameraOverlayActive = event.live_camera.active;
+                    }
+                    if (event.recorder && typeof event.recorder.recording === 'boolean') {
+                        recorderOverlayActive = event.recorder.recording;
+                    }
+                    if (anyOverlayActive()) {
+                        const wasVisible = overlayCardWindow && !overlayCardWindow.isDestroyed() && overlayCardWindow.isVisible();
+                        if (overlayHideTimer) {
+                            clearTimeout(overlayHideTimer);
+                            overlayHideTimer = null;
+                        }
+                        ensureOverlayOnTop(!wasVisible);
+                    } else {
+                        scheduleOverlayHideIfIdle(120);
+                    }
+                } else if (event.type === 'camera_overlay_sync') {
+                    cameraOverlayActive = Boolean(event.active);
+                    if (cameraOverlayActive) {
+                        const wasVisible = overlayCardWindow && !overlayCardWindow.isDestroyed() && overlayCardWindow.isVisible();
+                        if (overlayHideTimer) {
+                            clearTimeout(overlayHideTimer);
+                            overlayHideTimer = null;
+                        }
+                        ensureOverlayOnTop(!wasVisible);
+                    } else {
+                        scheduleOverlayHideIfIdle(120);
+                    }
+                } else if (event.type === 'automation_recorder_state') {
+                    recorderOverlayActive = Boolean(event.recording);
+                    if (recorderOverlayActive) {
+                        const wasVisible = overlayCardWindow && !overlayCardWindow.isDestroyed() && overlayCardWindow.isVisible();
+                        if (overlayHideTimer) {
+                            clearTimeout(overlayHideTimer);
+                            overlayHideTimer = null;
+                        }
+                        ensureOverlayOnTop(!wasVisible);
+                    } else {
+                        scheduleOverlayHideIfIdle(550);
+                    }
+                }
+
+                if (event.type === 'computer_overlay_sync') {
+                    event = transformComputerOverlayEvent(event)
                 }
 
                 for (const win of BrowserWindow.getAllWindows()) {

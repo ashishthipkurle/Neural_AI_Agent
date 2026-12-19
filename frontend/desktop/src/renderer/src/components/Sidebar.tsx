@@ -69,7 +69,7 @@ const AGENT_ITEMS: AgentItemConfig[] = [
   { id: 'hacking', label: 'Vajra', color: '#C62828', Icon: HackingIcon },
   { id: 'coding', label: 'Shilpi', color: '#5B3DF5', Icon: CodingIcon },
   { id: 'general', label: 'Indra', color: '#1B7F4B', Icon: GeneralIcon, badge: 'HOME' },
-  { id: 'computer_control', label: 'Vayu', color: '#B45309', Icon: CpuIcon },
+  { id: 'computer_control', label: 'Vayu', color: '#B45309', Icon: CpuIcon, badge: 'OS AI' },
   { id: 'workflow', label: 'Setu', color: '#A16207', Icon: SparkIcon },
   { id: 'content_creator', label: 'Vani', color: '#BE185D', Icon: PenIcon },
 ];
@@ -261,6 +261,7 @@ export default function Sidebar({
                       '--i': index,
                     } as React.CSSProperties
                   }
+                  title={item.id === 'computer_control' ? 'Vayu — Indra Real-Time Computer Use' : item.label}
                   aria-current={isSelected ? 'page' : undefined}
                 >
                   <span className="ic">

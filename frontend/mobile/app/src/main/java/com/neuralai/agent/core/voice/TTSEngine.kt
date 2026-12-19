@@ -3,37 +3,47 @@ package com.neuralai.agent.core.voice
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Text-to-Speech engine with support for in-call audio.
+ * Text-to-Speech engine with Desktop-parity British male voice & optional PC /api/tts streaming,
+ * falling back cleanly to offline Android Google TTS male voices.
  */
 @Singleton
 class TTSEngine @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val okHttpClient: OkHttpClient
 ) {
     companion object {
         private const val TAG = "TTSEngine"
         private const val TTS_TIMEOUT_MS = 30000L // 30 second safety timeout
-        private const val DEFAULT_SPEECH_RATE = 1.20f
+        private const val BACKEND_BACKOFF_MS = 30000L
+        private const val DEFAULT_SPEECH_RATE = 1.16f
         private const val MALE_VOICE_PITCH = 0.96f
         private const val FALLBACK_PITCH = 0.94f
 
@@ -42,12 +52,30 @@ class TTSEngine @Inject constructor(
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val prefs = context.getSharedPreferences("neural_settings", Context.MODE_PRIVATE)
+    private val pcTtsClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(550, TimeUnit.MILLISECONDS)
+            .readTimeout(4500, TimeUnit.MILLISECONDS)
+            .callTimeout(5500, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
 
     private var tts: TextToSpeech? = null
     private var isInitialized = false
     private var selectedMaleVoice: Voice? = null
     private var selectedMaleVoiceName: String? = null
     private var currentLocaleTag: String = "en"
+
+    @Volatile
+    private var backendBackoffUntilMs: Long = 0L
+
+    @Volatile
+    private var activeMediaPlayer: MediaPlayer? = null
+
+    @Volatile
+    private var speechGeneration: Long = 0L
 
     init {
         tts = TextToSpeech(context) { status ->
@@ -115,15 +143,15 @@ class TTSEngine @Inject constructor(
             "en-gb-x-gbd", "en-gb-x-gbb", "en-gb-x-rjs",
             // Google TTS US Male
             "en-us-x-tpd", "en-us-x-iom", "en-us-x-iol",
-            // Google TTS Indian & Australian English Male
-            "en-in-x-enc", "en-in-x-ene", "en-au-x-aub", "en-au-x-aud",
+            // Google TTS Indian & Australian English Male (verified: end/ene = male, enc/ena = female)
+            "en-in-x-end", "en-in-x-ene", "en-au-x-aub", "en-au-x-aud",
             // Named male engines (Samsung/RHVoice/Alan/Daniel/Arthur/Ryan)
             "alan", "ryan", "arthur", "daniel", "oliver", "george", "brian", "russell"
         )
         val knownFemaleIds = listOf(
             "en-gb-x-gba", "en-gb-x-gbc", "en-gb-x-gbg", "en-gb-x-fis",
-            "en-us-x-sfg", "en-us-x-iob", "en-us-x-tpc", "en-us-x-tpf",
-            "en-in-x-ena", "en-in-x-end", "en-au-x-aua", "en-au-x-auc",
+            "en-us-x-sfg", "en-us-x-iob", "en-us-x-iog", "en-us-x-tpc", "en-us-x-tpf",
+            "en-in-x-ena", "en-in-x-enc", "en-au-x-aua", "en-au-x-auc",
             "female", "woman", "samantha", "karen", "serena", "jenny", "amy", "emma"
         )
 
@@ -142,22 +170,20 @@ class TTSEngine @Inject constructor(
             var score = 0
             val matchedMaleIdx = knownMaleIds.indexOfFirst { name.contains(it) }
             if (matchedMaleIdx >= 0) {
-                score += 600 - matchedMaleIdx * 12
+                score += 650 - matchedMaleIdx * 12
             } else if (feat.contains("gender=male") || feat.contains("male") || name.contains("male")) {
-                score += 360
+                score += 380
             } else {
                 return -500
             }
 
-            // Strongly prefer offline (-local) voices to avoid network streaming stalls/pauses per word
+            // Prefer offline (-local) voices without disqualifying -network British male voices
             if (!v.isNetworkConnectionRequired && !name.contains("network")) {
-                score += 1000
-            } else {
-                score -= 800
+                score += 350
             }
-            if (country == "GB") score += 120
-            else if (country == "IN") score += 70
-            else if (country == "US") score += 50
+            if (country == "GB") score += 160
+            else if (country == "IN") score += 80
+            else if (country == "US") score += 60
 
             if (v.quality >= Voice.QUALITY_HIGH) score += 25
             return score
@@ -168,6 +194,31 @@ class TTSEngine @Inject constructor(
             .filter { it.second > 0 }
             .maxByOrNull { it.second }
             ?.first
+    }
+
+    private fun scoreNonFemaleVoice(v: Voice, targetCountry: String): Int {
+        val name = v.name.lowercase(Locale.ROOT)
+        val feat = v.features.orEmpty().joinToString(",").lowercase(Locale.ROOT)
+        if (feat.contains("notinstalled")) return -2000
+        val femaleIds = listOf(
+            "en-gb-x-gba", "en-gb-x-gbc", "en-gb-x-gbg", "en-gb-x-fis",
+            "en-us-x-sfg", "en-us-x-iob", "en-us-x-iog", "en-us-x-tpc", "en-us-x-tpf",
+            "en-in-x-ena", "en-in-x-enc", "en-au-x-aua", "en-au-x-auc",
+            "female", "woman", "samantha", "karen", "serena", "jenny", "amy", "emma"
+        )
+        if (femaleIds.any { name.contains(it) || feat.contains("female") }) return -1000
+        val maleIds = listOf(
+            "en-gb-x-gbd", "en-gb-x-gbb", "en-gb-x-rjs",
+            "en-us-x-tpd", "en-us-x-iom", "en-us-x-iol",
+            "en-in-x-end", "en-in-x-ene", "en-au-x-aub", "en-au-x-aud",
+            "alan", "ryan", "arthur", "daniel", "oliver", "george", "brian", "russell"
+        )
+        var score = if (!v.isNetworkConnectionRequired && !name.contains("network")) 350 else 0
+        if (maleIds.any { name.contains(it) } || feat.contains("male") || name.contains("male")) score += 600
+        if (v.locale?.country.equals(targetCountry, ignoreCase = true)) score += 120
+        if (v.locale?.country.equals("GB", ignoreCase = true)) score += 40
+        score += v.quality
+        return score
     }
 
     private fun detectSpeechLocale(text: String, preferredLangTag: String? = null): Locale {
@@ -228,14 +279,15 @@ class TTSEngine @Inject constructor(
         val targetTag = targetLocale.toLanguageTag()
         if (currentLocaleTag != targetTag) {
             val bestLocalVoice = try {
-                engine.voices?.filter { v ->
+                val langVoices = engine.voices?.filter { v ->
                     v.locale?.language.equals(targetLang, ignoreCase = true) &&
                         v.features.orEmpty().none { it.equals("notInstalled", ignoreCase = true) }
-                }?.sortedByDescending { v ->
-                    (if (!v.isNetworkConnectionRequired && !v.name.contains("network", true)) 1000 else 0) +
-                        (if (v.locale?.country.equals(targetLocale.country, ignoreCase = true)) 100 else 0) +
-                        v.quality
-                }?.firstOrNull()
+                }.orEmpty()
+                val scoped = langVoices
+                    .filter { v -> scoreNonFemaleVoice(v, targetLocale.country) > -500 }
+                    .filter { v -> targetLang != "en" || v.locale?.country.equals(targetLocale.country, ignoreCase = true) }
+                val pool = if (scoped.isNotEmpty()) scoped else langVoices.filter { v -> scoreNonFemaleVoice(v, targetLocale.country) > -500 }
+                pool.maxByOrNull { v -> scoreNonFemaleVoice(v, targetLocale.country) }
             } catch (_: Exception) {
                 null
             }
@@ -250,14 +302,130 @@ class TTSEngine @Inject constructor(
         engine.setSpeechRate(DEFAULT_SPEECH_RATE)
     }
 
+    private fun resolvePcTtsBaseUrl(): String? {
+        val raw = (prefs.getString("trading_api_url", "") ?: "").trim().trimEnd('/')
+        if (raw.isBlank()) return null
+        return raw
+    }
+
     /**
-     * Normal speak — fire and forget. Uses default audio stream.
+     * Streams Desktop Piper (en_GB-alan-medium) / Edge Neural (/api/tts) audio when the PC backend
+     * is reachable so Mobile matches Desktop voice 1:1. Returns false immediately when offline/unreachable.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun synthesizeAndPlayFromPc(
+        cleanText: String,
+        preferredLangTag: String?,
+        duringCall: Boolean,
+        myGen: Long
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        if (now < backendBackoffUntilMs) return false
+        val baseUrl = resolvePcTtsBaseUrl() ?: return false
+
+        val langArg = preferredLangTag?.trim().orEmpty().ifBlank { "auto" }
+        val encodedText = try {
+            URLEncoder.encode(cleanText, "UTF-8")
+        } catch (_: Exception) {
+            return false
+        }
+        val encodedLang = try {
+            URLEncoder.encode(langArg, "UTF-8")
+        } catch (_: Exception) {
+            "auto"
+        }
+        val url = "$baseUrl/api/tts?text=$encodedText&lang=$encodedLang"
+
+        val tmpFile: File? = withContext(Dispatchers.IO) {
+            try {
+                val req = Request.Builder().url(url).get().build()
+                pcTtsClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        backendBackoffUntilMs = System.currentTimeMillis() + BACKEND_BACKOFF_MS
+                        return@withContext null
+                    }
+                    val body = resp.body ?: return@withContext null
+                    val bytes = body.bytes()
+                    if (bytes.size < 64) return@withContext null
+                    val ctype = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
+                    val ext = if (ctype.contains("wav")) ".wav" else ".mp3"
+                    val out = File.createTempFile("sutra_tts_", ext, context.cacheDir)
+                    out.writeBytes(bytes)
+                    out
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "PC /api/tts unreachable (${e.message}); using offline Android male voice")
+                backendBackoffUntilMs = System.currentTimeMillis() + BACKEND_BACKOFF_MS
+                null
+            }
+        }
+
+        if (tmpFile == null) return false
+        if (speechGeneration != myGen) {
+            try { tmpFile.delete() } catch (_: Exception) {}
+            return false
+        }
+
+        return try {
+            withTimeoutOrNull(TTS_TIMEOUT_MS) {
+                suspendCancellableCoroutine { cont ->
+                    val player = MediaPlayer()
+                    activeMediaPlayer = player
+                    try {
+                        player.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(if (duringCall) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_ASSISTANT)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        player.setDataSource(tmpFile.absolutePath)
+                        player.setOnCompletionListener { mp ->
+                            _isSpeakingFlow.value = false
+                            if (activeMediaPlayer === mp) activeMediaPlayer = null
+                            try { mp.release() } catch (_: Exception) {}
+                            if (cont.isActive) cont.resume(true, onCancellation = null)
+                        }
+                        player.setOnErrorListener { mp, _, _ ->
+                            _isSpeakingFlow.value = false
+                            if (activeMediaPlayer === mp) activeMediaPlayer = null
+                            try { mp.release() } catch (_: Exception) {}
+                            if (cont.isActive) cont.resume(false, onCancellation = null)
+                            true
+                        }
+                        player.prepare()
+                        _isSpeakingFlow.value = true
+                        player.start()
+                        cont.invokeOnCancellation {
+                            _isSpeakingFlow.value = false
+                            if (activeMediaPlayer === player) activeMediaPlayer = null
+                            try {
+                                if (player.isPlaying) player.stop()
+                            } catch (_: Exception) {}
+                            try { player.release() } catch (_: Exception) {}
+                        }
+                    } catch (e: Exception) {
+                        _isSpeakingFlow.value = false
+                        if (activeMediaPlayer === player) activeMediaPlayer = null
+                        try { player.release() } catch (_: Exception) {}
+                        if (cont.isActive) cont.resume(false, onCancellation = null)
+                    }
+                }
+            } ?: false
+        } finally {
+            try { tmpFile.delete() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Normal speak — fire and forget. Prefers Desktop /api/tts if reachable, else offline Android male voice.
      */
     fun speak(text: String, preferredLangTag: String? = null) {
-        if (!isInitialized) return
         val cleanText = prepareForSpeech(text)
         if (cleanText.isBlank()) return
+        val myGen = ++speechGeneration
         serviceScope.launch {
+            val playedFromPc = synthesizeAndPlayFromPc(cleanText, preferredLangTag, duringCall = false, myGen = myGen)
+            if (playedFromPc || speechGeneration != myGen || !isInitialized) return@launch
             configureEngineForText(cleanText, preferredLangTag)
             _isSpeakingFlow.value = true
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -285,16 +453,9 @@ class TTSEngine @Inject constructor(
         duringCall: Boolean = false,
         preferredLangTag: String? = null
     ): Boolean {
-        if (!isInitialized) {
-            Log.w(TAG, "TTS not initialized, cannot speak")
-            return false
-        }
-
         val cleanText = prepareForSpeech(text)
         if (cleanText.isBlank()) return true
-        configureEngineForText(cleanText, preferredLangTag)
-
-        Log.d(TAG, "Speaking (duringCall=$duringCall, lang=$currentLocaleTag): ${cleanText.take(100)}...")
+        val myGen = ++speechGeneration
 
         // During a call, max out STREAM_MUSIC volume so the mic picks it up
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -309,6 +470,17 @@ class TTSEngine @Inject constructor(
                 Log.w(TAG, "Failed to set volume: ${e.message}")
             }
         }
+
+        if (synthesizeAndPlayFromPc(cleanText, preferredLangTag, duringCall = duringCall, myGen = myGen)) {
+            return true
+        }
+        if (speechGeneration != myGen || !isInitialized) {
+            if (!isInitialized) Log.w(TAG, "TTS not initialized, cannot speak")
+            return false
+        }
+
+        configureEngineForText(cleanText, preferredLangTag)
+        Log.d(TAG, "Speaking (duringCall=$duringCall, lang=$currentLocaleTag): ${cleanText.take(100)}...")
 
         val result = withTimeoutOrNull(TTS_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
@@ -367,16 +539,24 @@ class TTSEngine @Inject constructor(
     }
 
     fun stopSpeaking() {
+        speechGeneration++
+        activeMediaPlayer?.let { mp ->
+            try {
+                if (mp.isPlaying) mp.stop()
+            } catch (_: Exception) {}
+            try { mp.release() } catch (_: Exception) {}
+            activeMediaPlayer = null
+        }
         if (tts?.isSpeaking == true) {
             tts?.stop()
-            _isSpeakingFlow.value = false
         }
+        _isSpeakingFlow.value = false
     }
 
-    fun isSpeaking(): Boolean = tts?.isSpeaking == true
+    fun isSpeaking(): Boolean = (activeMediaPlayer?.isPlaying == true) || (tts?.isSpeaking == true)
 
     fun shutdown() {
-        tts?.stop()
+        stopSpeaking()
         tts?.shutdown()
     }
 

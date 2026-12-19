@@ -66,6 +66,7 @@ class VoiceManager:
             wake_words=[
                 "hey indra", "hii indra", "hi indra", "indra",
                 "hey sutra", "hii sutra", "hi sutra", "sutra",
+                "hey vayu", "hii vayu", "hi vayu", "ok vayu", "vayu",
                 "hey bro", "hii bro", "hi bro", "hey brother",
                 "hey neural", "neural", "new role", "new rule", "neutral", 
             ],

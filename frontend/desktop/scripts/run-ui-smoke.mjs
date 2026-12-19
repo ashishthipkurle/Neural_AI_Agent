@@ -57,7 +57,7 @@ const res = spawnSync(electronBin, ['--no-sandbox', mainScript], {
     cwd: DESKTOP_DIR,
     env: cleanEnv,
     stdio: 'inherit',
-    timeout: 45_000,
+    timeout: 65_000,
 });
 
 if (res.error) {

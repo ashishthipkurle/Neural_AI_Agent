@@ -342,6 +342,12 @@ class OSTools:
         """
         raw_input = (app_name or "").strip().strip('"')
         cleaned_name = re.sub(r'^(?:the|my|a|an)\s+', '', raw_input.lower())
+        cleaned_name = re.sub(
+            r'\s+(?:(?:on|to|at|by|in)\s+(?:the\s+)?(?:left|right|top|bottom|side|half)(?:\s+(?:side|half|edge|corner))?|'
+            r'side\s+by\s+side|next\s+to\s+(?:it|this|me)|beside\s+(?:it|this)|on\s+(?:a|one)\s+side)\b[!.]*$',
+            '',
+            cleaned_name,
+        ).strip()
         cleaned_name = re.sub(r'\s+\b(?:app|application|program|software)\b$', '', cleaned_name).strip() or cleaned_name
 
         app_map = {
@@ -399,11 +405,48 @@ class OSTools:
                 self.logger.info(f"Resolved Chrome profile '{requested_name}' to '{profile_dir}'")
             else:
                 return f"Error: Could not find Chrome profile named '{requested_name}'"
-        elif extra_args:
-            args_list.append(str(extra_args))
+        else:
+            if "chrome" in cleaned_name and (not extra_args or "--profile-directory" not in str(extra_args)):
+                default_profile_dir = self._resolve_default_chrome_profile()
+                if default_profile_dir:
+                    args_list.append(f'--profile-directory={default_profile_dir}')
+            if extra_args:
+                args_list.append(str(extra_args))
 
         if not target:
             target = raw_input or cleaned_name
+
+        browser_exe_map = {
+            "brave": "brave.exe",
+            "brave browser": "brave.exe",
+            "chrome": "chrome.exe",
+            "google chrome": "chrome.exe",
+            "edge": "msedge.exe",
+            "microsoft edge": "msedge.exe",
+            "msedge": "msedge.exe",
+            "firefox": "firefox.exe",
+            "mozilla firefox": "firefox.exe",
+        }
+        want_exe = browser_exe_map.get(cleaned_name)
+        if want_exe and not extra_args and "_spawn_detached" not in getattr(self, "__dict__", {}):
+            try:
+                from agent.computer_use.capture_worker import list_windows
+                from agent.computer_use.input_controller import get_computer_use_input_controller
+
+                existing = [
+                    w for w in list_windows(include_minimized=True)
+                    if (w.process_name or "").lower() == want_exe
+                ]
+                if existing:
+                    ctrl = get_computer_use_input_controller()
+                    ctrl.activate_window(hwnd=existing[0].hwnd, allow_in_assist=True)
+                    await asyncio.sleep(0.14)
+                    ctrl.hotkey(["ctrl", "t"], allow_in_assist=True)
+                    await asyncio.sleep(0.12)
+                    self.logger.info(f"Reused existing browser window '{existing[0].title}' ({want_exe}) + Ctrl+T")
+                    return f"Focused existing {cleaned_name}".strip()
+            except Exception:
+                pass
 
         description = f"Launch application {target}"
         if not self.permissions.request_permission(description):
@@ -451,6 +494,37 @@ class OSTools:
             return None
         except Exception as e:
             self.logger.error(f"Error resolving Chrome profile: {e}")
+            return None
+
+    def _resolve_default_chrome_profile(self) -> str:
+        """Return Chrome's last-used or Default profile directory so Chrome opens directly instead of stalling on the profile picker."""
+        import json
+        try:
+            local_app_data = os.environ.get("LOCALAPPDATA")
+            if not local_app_data:
+                return None
+            state_path = os.path.join(local_app_data, r"Google\Chrome\User Data\Local State")
+            if not os.path.exists(state_path):
+                return None
+            with open(state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            prof = data.get("profile", {}) if isinstance(data, dict) else {}
+            info_cache = prof.get("info_cache", {}) if isinstance(prof, dict) else {}
+            last_used = str(prof.get("last_used") or "").strip()
+            if last_used and (not info_cache or last_used in info_cache):
+                return last_used
+            last_active = prof.get("last_active_profiles") or []
+            if isinstance(last_active, list):
+                for p in last_active:
+                    ps = str(p or "").strip()
+                    if ps and (not info_cache or ps in info_cache):
+                        return ps
+            if isinstance(info_cache, dict) and info_cache:
+                if "Default" in info_cache:
+                    return "Default"
+                return str(next(iter(info_cache.keys())))
+            return None
+        except Exception:
             return None
             
     def _find_browser_path(self, exe_name: str) -> str:

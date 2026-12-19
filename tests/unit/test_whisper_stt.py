@@ -122,3 +122,117 @@ def test_stt_hotswap_translate_and_file_transcription(monkeypatch, tmp_path):
     missing = engine.transcribe_file_detailed(str(tmp_path / "missing.wav"))
     assert missing["ok"] is False
     assert missing["text"] == ""
+
+
+def test_live_stt_prevents_cpu_hallucination_loop_and_lock_deadlock(monkeypatch):
+    import numpy as np
+
+    class _LoopingWhisperModel:
+        calls = []
+
+        def __init__(self, model_size, device="cpu", compute_type="int8", cpu_threads=4):
+            self.model_size = model_size
+
+        def transcribe(self, audio_input, **kwargs):
+            self.calls.append((len(audio_input), kwargs))
+            segs = [
+                SimpleNamespace(
+                    start=0.0,
+                    end=2.0,
+                    text="2-3L of the battery. 2-3L of the battery. 2-3L of the battery. 2-3L of the battery.",
+                    no_speech_prob=0.1,
+                    avg_logprob=-1.35,
+                )
+            ]
+            info = SimpleNamespace(language="nn", language_probability=0.35, duration=2.0, all_language_probs=[("nn", 0.35)])
+            return iter(segs), info
+
+    monkeypatch.setattr(stt_mod, "WhisperModel", _LoopingWhisperModel)
+    engine = SpeechToText(model_size="base", device="cpu", language="auto")
+
+    # Noisy 15-second PCM buffer gets capped to 10s (160000 samples) & repetitive 'nn' noise is dropped
+    tone = (np.sin(np.linspace(0, 500, 16000 * 15)) * 4000).astype(np.int16).tobytes()
+    assert engine._transcribe(tone) == ""
+    n_samples, kw = _LoopingWhisperModel.calls[-1]
+    assert n_samples == 160000
+    assert kw["temperature"] == 0.0
+    assert kw["compression_ratio_threshold"] == 2.2
+    assert kw["no_repeat_ngram_size"] == 3
+    assert kw["max_new_tokens"] == 96
+    assert kw["without_timestamps"] is True
+
+    # transcribe_partial MUST NOT deadlock on non-reentrant _model_lock
+    part = engine.transcribe_partial(tone[: 16000 * 2 * 8])
+    assert isinstance(part, str)
+    assert _LoopingWhisperModel.calls[-1][0] == 96000
+    assert engine._model_lock.acquire(blocking=False) is True
+    engine._model_lock.release()
+
+
+def test_listen_handles_rlock_without_attribute_error(monkeypatch):
+    import numpy as np
+
+    class _SimpleWhisperModel:
+        def __init__(self, model_size, device="cpu", compute_type="int8", cpu_threads=4):
+            self.model_size = model_size
+
+        def transcribe(self, audio_input, **kwargs):
+            segs = [SimpleNamespace(start=0.0, end=1.0, text=" Open Chrome", no_speech_prob=0.05, avg_logprob=-0.2)]
+            info = SimpleNamespace(language="en", language_probability=0.98, duration=1.0, all_language_probs=[("en", 0.98)])
+            return iter(segs), info
+
+    monkeypatch.setattr(stt_mod, "WhisperModel", _SimpleWhisperModel)
+    engine = SpeechToText(model_size="base", device="cpu", language="en")
+    fake_pcm = (np.sin(np.linspace(0, 120, 16000)) * 5000).astype(np.int16).tobytes()
+    monkeypatch.setattr(engine, "_capture_segment", lambda *a, **kw: fake_pcm)
+
+    class _DummyAudio:
+        def start(self):
+            return True
+
+        def clear_buffer(self):
+            pass
+
+    assert engine.listen(_DummyAudio(), timeout=1.0, silence_limit=0.5) == "Open Chrome"
+
+
+def test_listen_collects_slow_early_transcriber_instead_of_dropping(monkeypatch):
+    import time as _t
+    import numpy as np
+
+    class _SlowEarlyWhisperModel:
+        def __init__(self, model_size, device="cpu", compute_type="int8", cpu_threads=4):
+            self.model_size = model_size
+
+        def transcribe(self, audio_input, **kwargs):
+            _t.sleep(1.75)  # Exceeds old 1.5s collect timeout
+            segs = [SimpleNamespace(start=0.0, end=1.0, text=" Open Chrome", no_speech_prob=0.05, avg_logprob=-0.2)]
+            info = SimpleNamespace(language="en", language_probability=0.98, duration=1.0, all_language_probs=[("en", 0.98)])
+            return iter(segs), info
+
+    monkeypatch.setattr(stt_mod, "WhisperModel", _SlowEarlyWhisperModel)
+    engine = SpeechToText(model_size="base", device="cpu", language="en")
+    fake_pcm = (np.sin(np.linspace(0, 120, 16000)) * 5000).astype(np.int16).tobytes()
+
+    def _fake_capture(stream, **kw):
+        et = kw.get("early_transcriber")
+        assert et is not None
+        et.maybe_start(pcm_bytes=fake_pcm, voiced_frames=12, silence_ms=300.0)
+        _t.sleep(0.05)
+        return fake_pcm
+
+    monkeypatch.setattr(engine, "_capture_segment", _fake_capture)
+
+    class _DummyAudio:
+        def start(self):
+            return True
+
+        def clear_buffer(self):
+            pass
+
+    got = engine.listen(_DummyAudio(), timeout=2.0, silence_limit=0.5)
+    assert got == "Open Chrome"
+    assert engine.last_early_hit is True
+
+
+

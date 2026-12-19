@@ -1,4 +1,6 @@
 @echo off
+setlocal EnableExtensions
+set "ROOT_DIR=%~dp0"
 title Neural AI Agent - All Servers
 echo ============================================
 echo   Starting AI Agent Services
@@ -8,6 +10,9 @@ echo.
 :: Enable AMD/Vulkan GPU acceleration for Ollama and clear Electron node-mode override
 set "OLLAMA_VULKAN=1"
 set "ELECTRON_RUN_AS_NODE="
+set "PY_EXE=%SHILPI_PYTHON%"
+if not defined PY_EXE call :resolve_python
+
 if /I "%~1"=="/dry-run" goto :dry_done
 
 :: Start Ollama LLM server (GPU-accelerated via Vulkan)
@@ -30,14 +35,15 @@ timeout /t 2 /nobreak > nul
 
 :: Start Python API server in new window
 echo [3/3] Starting Python API server (Indra) on port 8000...
-start "Python API Server" /D "%~dp0backend" cmd /k "set OLLAMA_VULKAN=1 && python -m agent.api_server"
+echo       Python: %PY_EXE%
+start "Python API Server" /D "%ROOT_DIR%backend" cmd /k "set OLLAMA_VULKAN=1 && "%PY_EXE%" -m agent.api_server"
 
 :: Wait a moment for Python to start
 timeout /t 5 /nobreak > nul
 
 :: Start React frontend in new window (Python backend is managed by the terminal above)
 echo Starting React frontend on port 5173...
-start "React Frontend" /D "%~dp0frontend\desktop" cmd /k "set SHILPI_NO_AUTO_BACKEND=1 && npm run dev"
+start "React Frontend" /D "%ROOT_DIR%frontend\desktop" cmd /k "set SHILPI_NO_AUTO_BACKEND=1 && npm run dev"
 
 echo.
 echo ============================================
@@ -51,8 +57,34 @@ echo.
 echo Open http://localhost:5173 in your browser!
 echo.
 pause
+endlocal
+goto :eof
+
+:check_python_deps
+set "CAND=%~1"
+if not exist "%CAND%" goto :eof
+"%CAND%" -c "import cv2, fastapi, uvicorn" >NUL 2>&1
+if not errorlevel 1 set "PY_EXE=%CAND%"
+goto :eof
+
+:resolve_python
+if exist "%ROOT_DIR%backend\venv\Scripts\python.exe" call :check_python_deps "%ROOT_DIR%backend\venv\Scripts\python.exe"
+if not defined PY_EXE if exist "%ROOT_DIR%.venv\Scripts\python.exe" call :check_python_deps "%ROOT_DIR%.venv\Scripts\python.exe"
+if not defined PY_EXE (
+    for /f "delims=" %%P in ('where python 2^>NUL') do (
+        if not defined PY_EXE (
+            echo %%P | find /I "WindowsApps\python.exe" >NUL || call :check_python_deps "%%P"
+        )
+    )
+)
+if not defined PY_EXE call :check_python_deps "D:\CLASS\Artificial Intelligence\Anaconda\python.exe"
+if not defined PY_EXE call :check_python_deps "%USERPROFILE%\anaconda3\python.exe"
+if not defined PY_EXE call :check_python_deps "%LOCALAPPDATA%\anaconda3\python.exe"
+if not defined PY_EXE call :check_python_deps "%USERPROFILE%\miniconda3\python.exe"
+if not defined PY_EXE set "PY_EXE=python"
 goto :eof
 
 :dry_done
-echo [DRY-RUN] start-all.bat syntax OK.
+echo [DRY-RUN] start-all.bat syntax OK. ROOT_DIR=%ROOT_DIR% PY_EXE=%PY_EXE%
+endlocal
 goto :eof

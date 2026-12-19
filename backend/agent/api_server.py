@@ -533,7 +533,7 @@ async def lifespan(app: FastAPI):
                                 return
                             await broadcast_event("stt", "user", command)
                             await broadcast_event("status", "system", "Processing...")
-                            res = await agent.process_input(command, source="local", cancel_epoch=dispatch_epoch)
+                            res = await agent.process_input(command, source="local", cancel_epoch=dispatch_epoch, modality="voice")
                             if isinstance(res, dict):
                                 response_text = str(res.get("response") or res.get("plan_text") or res.get("message") or "")
                             else:
@@ -589,6 +589,12 @@ async def lifespan(app: FastAPI):
                 agent._voice_manager.on_voice_state = broadcast_vm_voice_state
 
             logger.info("✅ Agent initialized with Voice-Chat Bridge")
+            try:
+                from agent.computer_use.manager import get_computer_use_coordinator
+
+                get_computer_use_coordinator().bind_runtime(agent=agent, event_loop=loop, ws_manager=manager)
+            except Exception as cu_err:
+                logger.warning(f"⚠ ComputerUse runtime bind failed: {cu_err}")
 
             await agent.start_services()
             logger.info("✅ Background services started")
@@ -659,6 +665,12 @@ async def lifespan(app: FastAPI):
             agent.shutdown()
         except Exception:
             pass
+    try:
+        from agent.computer_use.manager import shutdown_computer_use
+
+        shutdown_computer_use()
+    except Exception:
+        pass
     logger.info("👋 Agent API Server shutdown")
 
 # Create FastAPI app
@@ -822,6 +834,15 @@ async def toggle_mute(request: MuteRequest):
 @app.post("/api/stop")
 def stop_agent_speech():
     """Stop active speech/voice playback and cancel any running task sequence immediately (off event loop)."""
+    try:
+        from agent.computer_use.manager import get_computer_use_coordinator
+
+        get_computer_use_coordinator().takeover.trigger_manual_stop(
+            reason="manual_stop",
+            detail="Global stop requested via /api/stop",
+        )
+    except Exception:
+        pass
     if agent:
         if hasattr(agent, "request_cancel"):
             agent.request_cancel()
@@ -5064,6 +5085,14 @@ try:
     logger.info("Trading API routes registered (/api/trading/*; loop warms up in background)")
 except Exception as e:
     logger.warning(f"Trading API routes not registered: {e}")
+
+try:
+    from agent.computer_use.router import router as computer_use_router
+
+    app.include_router(computer_use_router)
+    logger.info("Computer Use API & binary stream registered (/api/computer/*)")
+except Exception as e:
+    logger.warning(f"Computer Use routes not registered: {e}")
 
 
 # Run with uvicorn when executed directly
